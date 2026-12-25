@@ -13,7 +13,8 @@ http.request(method, url, body?, params?)
 ```
 
 - `body`: string, or object (serialized as JSON with `Content-Type: application/json`).
-- `params`: `{ headers: {}, timeout: 5000 /* ms */, tags: {}, name: 'metric name' }`.
+- `params`: `{ headers: {}, timeout: 5000 /* ms */, tags: {}, name: 'metric name' }`,
+  and [more with `loadr/http`](#more-in-loadrhttp-v8).
 - Relative URLs join `defaults.http.base_url`. Requests use the VU's cookie
   jar, connection pool and TLS settings, and emit the full `http_*` metric
   family.
@@ -33,6 +34,39 @@ Response object:
   protocol: 'HTTP/2'
 }
 ```
+
+### More in `loadr/http` (V8)
+
+On V8, the client imported from `loadr` or `loadr/http` can also do the following.
+The global `http` and QuickJS have only what is above.
+
+```js
+import http from 'loadr/http';
+
+const [a, b] = http.batch(['https://a/', ['POST', 'https://b/', { id: 1 }]]);
+const res = await http.asyncRequest('GET', 'https://a/');
+http.post(url, { note: 'hi', photo: http.file(open('./p.png', 'b'), 'p.png', 'image/png') });
+http.get(http.url`https://a/users/${id}`);   // one metric name for every id
+
+res.json('items.0.name');      // also items.#, items.#.name, items.#(price>5).name
+res.html('h1').text();
+res.submitForm({ formSelector: '#login', fields: { user: 'ada' } });
+res.clickLink({ selector: 'a.next' });
+```
+
+- `batch` sends up to 20 requests at once, 6 per host, and takes an array or an
+  object. `asyncRequest` calls made together are sent together.
+- More `params`: `cookies`, `jar`, `redirects` (maximum), `auth: 'digest'` (with
+  `https://user:password@host/`; basic is the default), `responseType` (`'text'`,
+  `'binary'`, `'none'`), `throw` and `responseCallback`.
+- `http.expectedStatuses(404, { min: 200, max: 299 })` says which statuses are not
+  failures in `http_req_failed`. Pass it as `responseCallback`, or to
+  `http.setResponseCallback()` for every request.
+- `http.cookieJar()` is the VU's jar and `new http.CookieJar()` a separate one:
+  `set(url, name, value, options?)`, `cookiesForURL(url)`, `delete(url, name)` and
+  `clear(url)`.
+- The response also has `cookies`, `request`, `error_code`, and `timings` without
+  the `_ms` endings. `headers` can be read in any case.
 
 ## `check(value, conditions, tags?)`
 
@@ -110,16 +144,47 @@ encoding.b64encode('hello')        // 'aGVsbG8='
 encoding.b64decode('aGVsbG8=')     // 'hello'
 ```
 
+## More modules (V8)
+
+```js
+import { SharedArray } from 'loadr/data';
+import exec from 'loadr/execution';
+import { parseHTML } from 'loadr/html';
+import secrets from 'loadr/secrets';
+import { setTimeout } from 'loadr/timers';
+import { fail, randomSeed } from 'loadr';
+import { createHash, createHMAC } from 'loadr/crypto';
+
+// Loaded once and shared by all VUs, read-only.
+const users = new SharedArray('users', () => JSON.parse(open('./users.json')));
+
+export default async function () {
+  const user = users[exec.scenario.iterationInTest % users.length];
+  const key = await secrets.get('api_key');   // `secrets:` in YAML, or the environment
+  exec.vu.tags.plan = user.plan;              // on everything this VU measures from now on
+  if (!key) exec.test.abort('no API key');
+}
+```
+
+- `exec.vu`: `idInTest`, `iterationInScenario`, `iterationInInstance`, `tags`.
+  `exec.scenario`: `name`, `executor`, `startTime`, `iterationInTest`.
+  `exec.instance`: `currentTestRunDuration`. In distributed runs
+  `iterationInTest` counts per agent.
+- `parseHTML(text)` returns a selection with jQuery-like methods: `find`, `first`,
+  `eq`, `filter`, `each`, `map`, `attr`, `text`, `html`, `val`, `children`,
+  `parent`, `next`, `serializeObject` and so on.
+
 ## Environment & files
 
 ```js
 __ENV.MY_VAR                       // process environment (string | undefined)
+__VU, __ITER                       // VU id (from 1), iteration (from 0)
 open('./payload.json')             // file contents as string
 open('./blob.bin', 'b')            // as bytes
 ```
 
 `open()` resolves relative to the test file's directory and refuses to read
-outside it.
+outside it. On V8, `open()` and `__ENV` also work at the top level of the script.
 
 ## `console`
 

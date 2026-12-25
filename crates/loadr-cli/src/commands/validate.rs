@@ -32,7 +32,14 @@ pub fn execute(args: ValidateArgs) -> anyhow::Result<i32> {
         opts.check_files = !args.no_check_files;
         opts.deny_errors = false;
 
-        let diagnostics = match loadr_config::load_file(file, &opts) {
+        let loaded = if crate::script_test::is_script(file) {
+            crate::script_test::load(file, None, None, &opts).map(|(loaded, _)| loaded)
+        } else {
+            loadr_config::load_file(file, &opts).map_err(anyhow::Error::from)
+        };
+        // Diagnostics are reported one by one, anything else as a whole.
+        let loaded = loaded.map_err(|e| e.downcast::<loadr_config::ConfigError>());
+        let diagnostics = match loaded {
             Ok(loaded) => {
                 if args.format == "text" {
                     let errors = loaded
@@ -52,9 +59,10 @@ pub fn execute(args: ValidateArgs) -> anyhow::Result<i32> {
                 }
                 loaded.diagnostics
             }
-            Err(loadr_config::ConfigError::Deserialize(diag)) => vec![diag],
-            Err(loadr_config::ConfigError::Invalid(diags)) => diags,
+            Err(Ok(loadr_config::ConfigError::Deserialize(diag))) => vec![diag],
+            Err(Ok(loadr_config::ConfigError::Invalid(diags))) => diags,
             Err(e) => {
+                let e = e.map_or_else(|other| other, anyhow::Error::from);
                 total_errors += 1;
                 if args.format == "json" {
                     json_out.push(serde_json::json!({

@@ -1,8 +1,11 @@
 //! Node-style module resolution for the V8 engine: relative files, JSON and
 //! npm packages found in `node_modules`.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use serde_json::Value;
 
 use crate::source::Sources;
@@ -61,8 +64,14 @@ pub struct Resolver {
     /// Imports are confined to this directory and the `node_modules` of it and
     /// its ancestors.
     root: PathBuf,
+    /// Directory of the test, which `open()` may read from.
+    pub base_dir: PathBuf,
     /// Contents of what was imported, shared by all VUs.
     pub sources: Sources,
+    /// `SharedArray` items as JSON, by name.
+    pub arrays: Mutex<HashMap<String, Arc<[String]>>>,
+    /// Kinds of the metrics that scripts created, by name.
+    pub metrics: Mutex<BTreeMap<String, String>>,
 }
 
 impl Resolver {
@@ -81,7 +90,10 @@ impl Resolver {
         Resolver {
             entry_dir: canonical(entry_dir),
             root,
+            base_dir: base_dir.to_path_buf(),
             sources: Sources::default(),
+            arrays: Mutex::default(),
+            metrics: Mutex::default(),
         }
     }
 

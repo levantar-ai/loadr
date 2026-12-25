@@ -2,7 +2,7 @@
 
 # loadr
 
-**A modern load testing platform in a single Rust binary — everything k6 does, everything JMeter does, with a cleaner developer experience.**
+**A modern load testing platform in a single Rust binary — declarative tests, full scripting and distributed runs, with a cleaner developer experience.**
 
 [![CI](https://github.com/levantar-ai/loadr/actions/workflows/ci.yml/badge.svg)](https://github.com/levantar-ai/loadr/actions/workflows/ci.yml)
 [![Release](https://github.com/levantar-ai/loadr/actions/workflows/release.yml/badge.svg)](https://github.com/levantar-ai/loadr/releases/latest)

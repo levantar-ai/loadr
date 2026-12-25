@@ -34,6 +34,19 @@ pub fn convert_k6(js: &str) -> Result<Conversion, ConvertError> {
     })
 }
 
+/// Test plan for the `options` a script exports (`None`: no such export), and
+/// what could not be carried over. Scenarios have no flow yet.
+pub fn plan_from_options(
+    options: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> (TestPlan, Vec<ConversionWarning>) {
+    let mut cv = K6Converter::default();
+    match options {
+        Some(options) => cv.map_options(options),
+        None => cv.single_iteration(),
+    }
+    (cv.plan, cv.warnings)
+}
+
 #[derive(Default)]
 struct K6Converter {
     original: String,
@@ -107,16 +120,7 @@ impl K6Converter {
     fn apply_options(&mut self) -> Result<(), ConvertError> {
         let re = static_regex(r"export\s+(?:const|let|var)\s+options\s*=\s*");
         let Some(m) = re.find(&self.stripped) else {
-            // No options: k6 default is 1 VU x 1 iteration.
-            self.plan.scenarios.insert(
-                "default".into(),
-                Scenario {
-                    executor: ExecutorKind::PerVuIterations,
-                    vus: Some(1),
-                    iterations: Some(1),
-                    ..Default::default()
-                },
-            );
+            self.single_iteration();
             self.warn(
                 "options",
                 "no `export const options` found; defaulting to 1 VU, 1 iteration",
@@ -137,7 +141,24 @@ impl K6Converter {
             .as_object()
             .cloned()
             .ok_or_else(|| ConvertError::Options("options is not an object".into()))?;
+        self.map_options(&obj);
+        Ok(())
+    }
 
+    /// The default without options: 1 VU x 1 iteration.
+    fn single_iteration(&mut self) {
+        self.plan.scenarios.insert(
+            "default".into(),
+            Scenario {
+                executor: ExecutorKind::PerVuIterations,
+                vus: Some(1),
+                iterations: Some(1),
+                ..Default::default()
+            },
+        );
+    }
+
+    fn map_options(&mut self, obj: &serde_json::Map<String, serde_json::Value>) {
         // Thresholds first (independent of executors).
         if let Some(thresholds) = obj.get("thresholds").and_then(|v| v.as_object()) {
             for (metric, spec) in thresholds {
@@ -172,6 +193,9 @@ impl K6Converter {
                 scenario.executor = ExecutorKind::SharedIterations;
                 scenario.vus = Some(vus.unwrap_or(1));
                 scenario.iterations = Some(iterations);
+                scenario.max_duration = obj
+                    .get("duration")
+                    .and_then(|v| self.dur_field("options.duration", v));
             } else if let Some(duration) = obj.get("duration") {
                 scenario.executor = ExecutorKind::ConstantVus;
                 scenario.vus = Some(vus.unwrap_or(1));
@@ -191,16 +215,43 @@ impl K6Converter {
             self.plan.scenarios.insert("default".into(), scenario);
         }
 
-        for key in obj.keys() {
+        for (key, value) in obj {
+            let http = &mut self.plan.defaults.http;
             match key.as_str() {
                 "vus" | "duration" | "iterations" | "stages" | "scenarios" | "thresholds" => {}
+                // Only about services and time limits that loadr does not have.
+                "cloud" | "ext" | "setupTimeout" | "teardownTimeout" => {}
+                _ if value.is_null() || value == false => {}
+                "tags" => {
+                    for (name, tag) in value.as_object().into_iter().flatten() {
+                        let tag = json_to_plain_string(tag);
+                        self.plan.defaults.tags.insert(name.clone(), tag);
+                    }
+                }
+                "hosts" => {
+                    for (host, address) in value.as_object().into_iter().flatten() {
+                        let address = json_to_plain_string(address);
+                        http.hosts.insert(host.clone(), address);
+                    }
+                }
+                "userAgent" => {
+                    let agent = json_to_plain_string(value);
+                    http.headers.insert("User-Agent".to_string(), agent);
+                }
+                "maxRedirects" if value.is_u64() => {
+                    let max = value.as_u64().unwrap_or_default();
+                    http.max_redirects = u32::try_from(max).unwrap_or(u32::MAX);
+                    http.follow_redirects = max > 0;
+                }
+                "insecureSkipTLSVerify" => http.tls.insecure_skip_verify = value == true,
+                "discardResponseBodies" => http.discard_response_bodies = value == true,
+                "noConnectionReuse" | "noVUConnectionReuse" => http.keep_alive = value != true,
                 other => self.warn(
                     format!("options.{other}"),
                     "option is not supported by the converter; review manually",
                 ),
             }
         }
-        Ok(())
     }
 
     fn threshold_list(&mut self, metric: &str, spec: &serde_json::Value) -> Option<ThresholdList> {
@@ -344,7 +395,8 @@ impl K6Converter {
             serde_json::Value::Number(n) => n
                 .as_f64()
                 .filter(|v| *v >= 0.0)
-                .map(|secs| Dur::from(std::time::Duration::from_secs_f64(secs))),
+                // Plain numbers are milliseconds.
+                .map(|ms| Dur::from(std::time::Duration::from_secs_f64(ms / 1000.0))),
             _ => {
                 self.warn(path.to_string(), "expected a duration string; skipped");
                 None
@@ -986,6 +1038,7 @@ impl K6Converter {
                 timeout: None,
                 memory_limit_mb: None,
                 engine: None,
+                standalone: false,
             });
         }
     }

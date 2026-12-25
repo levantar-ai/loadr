@@ -8,13 +8,16 @@ use base64::prelude::{Engine as _, BASE64_STANDARD};
 use clap::Args;
 use owo_colors::OwoColorize;
 
+use crate::script_test;
+
 #[derive(Args)]
 pub struct RunArgs {
-    /// Test definition file
+    /// Test definition file (YAML), or a JavaScript/TypeScript test
     pub test: PathBuf,
-    /// Environment override (`env.<name>` block)
+    /// Environment override (`env.<name>` block), or `KEY=VALUE` to set a
+    /// variable for this run. Repeatable.
     #[arg(short, long)]
-    pub env: Option<String>,
+    pub env: Vec<String>,
     /// Override VU count (single-scenario tests only)
     #[arg(long)]
     pub vus: Option<u64>,
@@ -227,12 +230,13 @@ pub fn build_engine(
     Ok((engine, services))
 }
 
-async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
-    let mut opts = loadr_config::LoadOptions::new();
-    opts.env = args.env.clone();
-    opts.check_files = true;
-    let loaded = match loadr_config::load_file(&args.test, &opts) {
-        Ok(l) => l,
+/// Load a YAML test, printing what is wrong with it.
+fn load_yaml(
+    path: &Path,
+    opts: &loadr_config::LoadOptions,
+) -> anyhow::Result<loadr_config::Loaded> {
+    match loadr_config::load_file(path, opts) {
+        Ok(loaded) => Ok(loaded),
         Err(loadr_config::ConfigError::Invalid(diags)) => {
             for d in &diags {
                 eprintln!("{}", d.to_string().red());
@@ -243,7 +247,20 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
             eprintln!("{}", d.to_string().red());
             anyhow::bail!("test definition failed to parse");
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
+    let mut opts = loadr_config::LoadOptions::new();
+    opts.env = script_test::apply_env(&args.env)?;
+    opts.check_files = true;
+    let (loaded, yaml) = if script_test::is_script(&args.test) {
+        let duration = args.duration.as_deref();
+        script_test::load(&args.test, args.vus, duration, &opts)?
+    } else {
+        let yaml = std::fs::read_to_string(&args.test).unwrap_or_default();
+        (load_yaml(&args.test, &opts)?, yaml)
     };
     for d in &loaded.diagnostics {
         if d.severity == loadr_config::Severity::Warning && !quiet {
@@ -348,7 +365,7 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         let backend = Arc::new(SingleRunBackend {
             handle: handle.clone(),
             name: args.test.display().to_string(),
-            yaml: std::fs::read_to_string(&args.test).unwrap_or_default(),
+            yaml,
             summary: parking_lot::Mutex::new(None),
             started_ms: loadr_core::metrics::now_millis(),
         });
@@ -450,6 +467,12 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         print!("{}", colorize_summary(&result.summary.render_console()));
     }
 
+    for (path, content) in &result.summary_files {
+        script_test::write_summary(path, content, Path::new("."), &loaded.base_dir)
+            .map_err(|e| anyhow::anyhow!("handleSummary() cannot write {path}: {e}"))?;
+        eprintln!("{} summary written to {path}", "✓".green());
+    }
+
     if let (Some(path), Some(profile)) = (&args.profile, &profile) {
         std::fs::write(path, profile.to_json())?;
         eprintln!("slowest script lines (one VU, not counting sleeps and requests):");
@@ -507,7 +530,20 @@ fn colorize_summary(text: &str) -> String {
 
 /// Submit the test to a controller's REST API and stream its progress.
 async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> {
-    let yaml = std::fs::read_to_string(&args.test)?;
+    anyhow::ensure!(
+        !args.env.iter().any(|entry| entry.contains('=')),
+        "-e KEY=VALUE is not sent to agents; set the variable where they run"
+    );
+    let mut load_opts = loadr_config::LoadOptions::new();
+    load_opts.env = script_test::apply_env(&args.env)?;
+    let (plan, yaml) = if script_test::is_script(&args.test) {
+        let duration = args.duration.as_deref();
+        let (loaded, yaml) = script_test::load(&args.test, args.vus, duration, &load_opts)?;
+        (loaded.plan, yaml)
+    } else {
+        let yaml = std::fs::read_to_string(&args.test)?;
+        (loadr_config::load_str(&yaml, &load_opts)?.plan, yaml)
+    };
     let base = if controller.starts_with("http") {
         controller.trim_end_matches('/').to_string()
     } else {
@@ -515,9 +551,6 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
     };
     let client = crate::commands::controller::http_client();
 
-    let mut load_opts = loadr_config::LoadOptions::new();
-    load_opts.env = args.env.clone();
-    let plan = loadr_config::load_str(&yaml, &load_opts)?.plan;
     let dir = args.test.parent().unwrap_or(Path::new("")).join(".");
     let files = crate::commands::controller::collect_files(&plan, &[dir])
         .map_err(|e| anyhow::anyhow!(e))?;
@@ -529,7 +562,7 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
     let body = serde_json::json!({
         "name": args.test.file_stem().and_then(|s| s.to_str()),
         "yaml": yaml,
-        "env": args.env,
+        "env": load_opts.env,
         "files": files,
     });
     let resp = crate::commands::controller::http_json(

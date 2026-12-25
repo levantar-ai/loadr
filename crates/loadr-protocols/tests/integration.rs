@@ -53,6 +53,7 @@ fn vu() -> VuContext {
         registry: Arc::new(MetricRegistry::with_builtins()),
         base_dir: ".".into(),
         setup_data: parking_lot::RwLock::new(serde_json::Value::Null),
+        started: std::time::Instant::now(),
     });
     let (bus, _rx) = MetricsBus::new();
     VuContext::new(1, Arc::from("t"), Arc::new(Tags::new()), bus, run, true)

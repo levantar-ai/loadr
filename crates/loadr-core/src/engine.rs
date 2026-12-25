@@ -69,6 +69,8 @@ pub struct RunResult {
     pub aborted: Option<String>,
     /// Text returned by the JS `handleSummary(data)` hook, if exported (k6).
     pub custom_summary: Option<String>,
+    /// Files returned by `handleSummary()`: (path, content).
+    pub summary_files: Vec<(String, String)>,
 }
 
 /// Cloneable live handle: snapshots, status, stop/pause/scale.
@@ -165,6 +167,7 @@ pub struct Engine {
     builtins: Arc<BuiltinMetrics>,
     snapshot_interval: Duration,
     http_defaults: Arc<loadr_config::HttpDefaults>,
+    standalone: bool,
     // Handle plumbing.
     handle: RunHandle,
     snapshots_tx: watch::Sender<Arc<Snapshot>>,
@@ -245,6 +248,7 @@ impl Engine {
             registry,
             base_dir: base_dir.clone(),
             setup_data: parking_lot::RwLock::new(serde_json::Value::Null),
+            started: std::time::Instant::now(),
         });
 
         // Thresholds.
@@ -327,6 +331,7 @@ impl Engine {
             builtins,
             snapshot_interval: opts.snapshot_interval,
             http_defaults: Arc::new(plan.defaults.http.clone()),
+            standalone: plan.js.as_ref().is_some_and(|js| js.standalone),
             handle,
             snapshots_tx,
             thresholds_tx,
@@ -391,6 +396,10 @@ impl Engine {
             }),
             http: self.http_defaults.clone(),
             cookies_auto: self.http_defaults.cookies,
+            standalone: self.standalone,
+            executor: Default::default(),
+            start_time: Duration::ZERO,
+            iterations: Default::default(),
         });
         let lifecycle_runner = Arc::new(FlowRunner {
             program: lifecycle_program,
@@ -568,6 +577,7 @@ impl Engine {
 
         // handleSummary(data): let JS produce a custom end-of-run report (k6).
         let mut custom_summary = None;
+        let mut summary_files = Vec::new();
         if let Some(script) = &self.script {
             if script.has_function("handleSummary") {
                 match script.instantiate() {
@@ -583,13 +593,32 @@ impl Engine {
                             self.run_ctx.clone(),
                             self.http_defaults.cookies,
                         );
-                        let data = summary.to_json();
+                        let data = if self.standalone {
+                            let setup_data = self.run_ctx.setup_data.read().clone();
+                            summary.to_script_json(setup_data)
+                        } else {
+                            summary.to_json()
+                        };
                         let result = crate::flow::with_host(&lifecycle_runner, &mut vu, |host| {
                             vu_script.call_function(host, "handleSummary", &[data])
                         });
                         match result {
                             Ok(serde_json::Value::String(s)) => custom_summary = Some(s),
                             Ok(serde_json::Value::Null) => {}
+                            Ok(serde_json::Value::Object(outputs)) if self.standalone => {
+                                let mut text = String::new();
+                                for (target, content) in outputs {
+                                    let content = match content {
+                                        serde_json::Value::String(s) => s,
+                                        other => other.to_string(),
+                                    };
+                                    match target.as_str() {
+                                        "stdout" | "stderr" => text.push_str(&content),
+                                        _ => summary_files.push((target, content)),
+                                    }
+                                }
+                                custom_summary = Some(text);
+                            }
                             Ok(other) => {
                                 custom_summary =
                                     Some(serde_json::to_string_pretty(&other).unwrap_or_default())
@@ -609,6 +638,7 @@ impl Engine {
             summary,
             aborted,
             custom_summary,
+            summary_files,
         })
     }
 }

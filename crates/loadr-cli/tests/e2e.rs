@@ -615,3 +615,108 @@ fn profile_flag_reports_slow_lines_and_writes_a_file() {
     let output = run(&["--inspect=0.0.0.0:0"]);
     assert!(!output.status.success());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn script_runs_on_its_own() {
+    let server = loadr_testserver::HttpTestServer::spawn()
+        .await
+        .expect("server");
+    let dir = tempfile::tempdir().expect("tmp");
+    std::fs::write(
+        dir.path().join("users.json"),
+        r#"[{"n":"ada"},{"n":"bob"}]"#,
+    )
+    .expect("write");
+    let script = r#"
+import http from 'loadr/http';
+import { check } from 'loadr';
+import { SharedArray } from 'loadr/data';
+import { Counter } from 'loadr/metrics';
+import exec from 'loadr/execution';
+
+const users: { n: string }[] = new SharedArray('users', () => JSON.parse(open('users.json')));
+const seen = new Counter('seen');
+export const options = {
+  scenarios: {
+    shop: { executor: 'shared-iterations', vus: 2, iterations: 6, exec: 'shop' },
+  },
+  thresholds: { seen: ['count==6'], 'http_reqs{kind:batch}': ['count==60'] },
+};
+
+export function shop() {
+  const base = __ENV.BASE;
+  const jar = http.cookieJar();
+  const fresh = Object.keys(jar.cookiesForURL(base)).length === 0;
+  jar.set(base, 'user', users[exec.scenario.iterationInTest % users.length].n);
+  const started = Date.now();
+  const all = http.batch(
+    Array.from({ length: 10 }, () => ['GET', `${base}/delay/100`, null, { tags: { kind: 'batch' } }])
+  );
+  check(all, {
+    'all fine': (all) => all.every((r) => r.status === 200),
+    'in parallel': () => Date.now() - started < 900,
+    'no cookies from the last iteration': () => fresh,
+  });
+  seen.add(1);
+}
+
+export function handleSummary(data) {
+  return {
+    stdout: `iterations: ${data.metrics.iterations.values.count}\n`,
+    [`${__ENV.OUT}/summary.json`]: JSON.stringify(data.metrics.seen),
+  };
+}
+"#;
+    let test = write_test(dir.path(), "shop.ts", script);
+    let output = Command::new(BIN)
+        .args([
+            "run",
+            "--quiet",
+            "-e",
+            &format!("BASE={}", server.base_url()),
+        ])
+        .args(["-e", &format!("OUT={}", dir.path().display())])
+        .arg(&test)
+        .output()
+        .expect("run loadr");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_eq!(stdout, "iterations: 6\n", "stderr: {stderr}");
+    let written = std::fs::read_to_string(dir.path().join("summary.json")).expect("summary file");
+    let seen: serde_json::Value = serde_json::from_str(&written).expect("json");
+    assert_eq!(seen["values"]["count"], serde_json::json!(6));
+    assert_eq!(
+        seen["thresholds"]["count==6"]["ok"],
+        serde_json::json!(true)
+    );
+
+    // The command line replaces the script's own load, and a script can stop
+    // the whole test.
+    let script = "import exec from 'loadr/execution';
+        export const options = { stages: [{ duration: '1h', target: 5 }] };
+        export default () => { if (__ITER === 2) exec.test.abort('enough'); }";
+    let test = write_test(dir.path(), "abort.js", script);
+    let output = Command::new(BIN)
+        .args(["run", "--quiet", "--vus", "1", "--duration", "20s"])
+        .arg(&test)
+        .output()
+        .expect("run loadr");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(99), "stdout: {stdout}");
+    assert!(stdout.contains("enough"), "stdout: {stdout}");
+
+    // `validate` reads scripts too, and names what is missing.
+    let test = write_test(dir.path(), "none.js", "export function other() {}");
+    let output = Command::new(BIN)
+        .args(["validate"])
+        .arg(&test)
+        .output()
+        .expect("validate");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("does not export"), "stderr: {stderr}");
+}

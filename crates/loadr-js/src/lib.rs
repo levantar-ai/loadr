@@ -20,6 +20,7 @@ mod globals;
 mod host_bridge;
 mod modules;
 mod node_resolve;
+mod remote;
 mod ship;
 mod signing;
 mod source;
@@ -73,6 +74,8 @@ pub struct JsEngine {
     timeout: Duration,
     memory_limit: usize,
     functions: HashSet<String>,
+    /// The script's `options` export (V8 only).
+    options: serde_json::Value,
     runtime: JsRuntime,
     /// Resolves file and npm imports (V8 only).
     resolver: Arc<node_resolve::Resolver>,
@@ -114,6 +117,7 @@ impl JsEngine {
             timeout,
             memory_limit,
             functions: HashSet::new(),
+            options: serde_json::Value::Null,
             runtime: config.engine.unwrap_or_default(),
             resolver: Arc::new(resolver(config, base_dir)),
             devtools: Mutex::new(None),
@@ -122,9 +126,24 @@ impl JsEngine {
         // runs top-level code and collects the exported function names.
         engine.functions = match engine.runtime {
             JsRuntime::Quickjs => engine.build_quickjs()?.functions,
-            JsRuntime::V8 => engine.build_v8(None)?.functions.clone(),
+            JsRuntime::V8 => {
+                let vu = engine.build_v8(None)?;
+                engine.options = vu.export("options")?;
+                vu.functions.clone()
+            }
         };
         Ok(engine)
+    }
+
+    /// What the script exports as `options`, `Null` if nothing.
+    pub fn options(&self) -> &serde_json::Value {
+        &self.options
+    }
+
+    /// Name and kind (`counter`, `gauge`, `rate` or `trend`) of every metric
+    /// the script creates at its top level.
+    pub fn metrics(&self) -> Vec<(String, String)> {
+        self.resolver.metrics.lock().clone().into_iter().collect()
     }
 
     fn build_vu(&self) -> Result<Box<dyn VuScript>, ScriptError> {
@@ -511,6 +530,7 @@ mod tests {
             timeout: None,
             memory_limit_mb: None,
             engine: None,
+            standalone: false,
         };
         let err = load_source(&config, Path::new(".")).expect_err("must fail");
         assert!(matches!(err, ScriptError::Runtime(_)));
@@ -519,6 +539,7 @@ mod tests {
     #[test]
     fn load_source_prefers_inline_script() {
         let config = JsConfig {
+            standalone: false,
             file: Some("missing.js".into()),
             script: Some("export default function () {}".into()),
             timeout: None,
@@ -538,6 +559,7 @@ mod tests {
             timeout: None,
             memory_limit_mb: None,
             engine: None,
+            standalone: false,
         };
         let err = JsEngine::new(&config, Path::new("/nonexistent-dir")).expect_err("must fail");
         let text = err.to_string();
@@ -555,6 +577,7 @@ mod tests {
             timeout: None,
             memory_limit_mb: None,
             engine: None,
+            standalone: false,
         };
         let err = JsEngine::new(&config, Path::new(".")).expect_err("syntax error");
         assert!(

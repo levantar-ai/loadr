@@ -58,6 +58,13 @@ pub struct ScenarioProgram {
     pub tags: Arc<Tags>,
     pub http: Arc<HttpDefaults>,
     pub cookies_auto: bool,
+    /// `js.standalone`: clear cookies before each iteration.
+    pub standalone: bool,
+    pub executor: loadr_config::ExecutorKind,
+    /// Delay before the scenario starts.
+    pub start_time: Duration,
+    /// Iterations started in this scenario.
+    pub iterations: std::sync::atomic::AtomicU64,
 }
 
 /// A token-bucket-style request-rate limiter shared across a scenario's VUs.
@@ -247,6 +254,13 @@ impl ScenarioProgram {
             tags: Arc::new(tags),
             http: Arc::new(plan.defaults.http.clone()),
             cookies_auto: plan.defaults.http.cookies,
+            standalone: plan.js.as_ref().is_some_and(|js| js.standalone),
+            executor: scenario.executor,
+            start_time: scenario
+                .start_time
+                .map(|d| d.as_duration())
+                .unwrap_or_default(),
+            iterations: Default::default(),
         })
     }
 }
@@ -532,6 +546,13 @@ impl FlowRunner {
                 }
             }
         }
+        vu.scenario_iteration = self
+            .program
+            .iterations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.program.standalone {
+            vu.cookies.clear();
+        }
         let started = Instant::now();
         let mut outcome = self.run_steps(&self.program.steps, vu, script).await;
 
@@ -550,10 +571,14 @@ impl FlowRunner {
                         vu_script.as_mut(),
                         ScriptInvocation::Call(exec.clone(), vec![setup, context]),
                     );
-                    if let Err(e) = result {
+                    if let (Err(e), None) = (result, &vu.abort) {
                         tracing::warn!(scenario = %self.program.name, error = %e, "exec function failed");
-                        let tags = vu.sample_tags(&[("scenario_fn", exec)]);
-                        vu.metrics.rate(&self.builtins.http_req_failed, true, &tags);
+                        // A standalone script records its own requests, and an
+                        // error in it is not one of those.
+                        if !self.program.standalone {
+                            let tags = vu.sample_tags(&[("scenario_fn", exec)]);
+                            vu.metrics.rate(&self.builtins.http_req_failed, true, &tags);
+                        }
                         self.record_exception(vu, "exec", &e.to_string());
                     }
                 } else {
@@ -572,7 +597,10 @@ impl FlowRunner {
             started.elapsed().as_secs_f64() * 1000.0,
             &tags,
         );
-        outcome
+        match vu.abort.take() {
+            Some(reason) => IterationOutcome::AbortTest(reason),
+            None => outcome,
+        }
     }
 
     /// Run the per-VU `on_stop` hook (Locust on_stop), once when the VU retires.
@@ -2101,16 +2129,54 @@ struct HostBridge<'a> {
     handle: tokio::runtime::Handle,
 }
 
+/// Limits for parallel requests of one VU.
+const BATCH: usize = 20;
+const BATCH_PER_HOST: usize = 6;
+
+/// State a VU keeps for scripts between calls.
+#[derive(Default)]
+struct ScriptState {
+    /// Contexts that parallel requests run on, kept for their connections.
+    batch: Vec<VuContext>,
+    /// Extra cookie jars created by the script.
+    jars: std::collections::HashMap<u32, crate::cookies::CookieJar>,
+}
+
 impl HostBridge<'_> {
-    fn emit_http_metrics(&mut self, request: &PreparedRequest, response: &ProtocolResponse) {
+    fn emit_http_metrics(
+        &mut self,
+        req: &HostHttpRequest,
+        request: &PreparedRequest,
+        response: &ProtocolResponse,
+    ) {
         let b = &self.builtins;
         let status = response.status.to_string();
-        let tags = self.vu.sample_tags(&[
-            ("name", &request.name),
-            ("method", &request.method),
-            ("status", &status),
+        let mut extra: Vec<(&str, &str)> = req
+            .tags
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        extra.extend([
+            ("name", request.name.as_str()),
+            ("method", request.method.as_str()),
+            ("status", status.as_str()),
             ("proto", "http"),
         ]);
+        let failed = match &req.expected_statuses {
+            None => Some(response.failed()),
+            Some(ranges) if ranges.is_empty() => None,
+            Some(ranges) => Some(
+                response.error.is_some()
+                    || !ranges
+                        .iter()
+                        .any(|(low, high)| (*low..=*high).contains(&response.status)),
+            ),
+        };
+        let expected = failed.map(|failed| (!failed).to_string());
+        if let (Some(expected), true) = (&expected, self.program.standalone) {
+            extra.push(("expected_response", expected));
+        }
+        let tags = self.vu.sample_tags(&extra);
         let m = &self.vu.metrics;
         let t = &response.timings;
         m.counter(&b.http_reqs, 1.0, &tags);
@@ -2121,14 +2187,14 @@ impl HostBridge<'_> {
         m.trend(&b.http_req_sending, t.sending_ms, &tags);
         m.trend(&b.http_req_waiting, t.waiting_ms, &tags);
         m.trend(&b.http_req_receiving, t.receiving_ms, &tags);
-        m.rate(&b.http_req_failed, response.failed(), &tags);
+        if let Some(failed) = failed {
+            m.rate(&b.http_req_failed, failed, &tags);
+        }
         m.counter(&b.data_sent, response.bytes_sent as f64, &tags);
         m.counter(&b.data_received, response.bytes_received as f64, &tags);
     }
-}
 
-impl ScriptHost for HostBridge<'_> {
-    fn http_request(&mut self, req: HostHttpRequest) -> HostHttpResponse {
+    fn prepare(&self, req: &mut HostHttpRequest) -> PreparedRequest {
         let http = &self.program.http;
         let mut url = req.url.clone();
         if !url.contains("://") {
@@ -2149,49 +2215,229 @@ impl ScriptHost for HostBridge<'_> {
             headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
             headers.push((k.clone(), v.clone()));
         }
-        let prepared = PreparedRequest {
+        PreparedRequest {
             name: req.name.clone().unwrap_or_else(|| req.url.clone()),
             protocol: "http".to_string(),
             method: req.method.to_ascii_uppercase(),
             url,
             headers,
-            body: req.body.map(Bytes::from).unwrap_or_default(),
+            body: req.body.take().map(Bytes::from).unwrap_or_default(),
             timeout: req
                 .timeout_ms
-                .map(|ms| Duration::from_secs_f64(ms / 1000.0))
+                .map(|ms| Duration::from_secs_f64(ms.max(0.0) / 1000.0))
                 .unwrap_or(http.timeout.as_duration()),
-            follow_redirects: http.follow_redirects,
-            max_redirects: http.max_redirects,
+            follow_redirects: match req.max_redirects {
+                Some(max) => max > 0,
+                None => http.follow_redirects,
+            },
+            max_redirects: req.max_redirects.unwrap_or(http.max_redirects),
             options: RequestOptions::default(),
-        };
-        let Some(handler) = self.protocols.get("http") else {
-            return HostHttpResponse {
-                error: Some("no http protocol handler registered".to_string()),
-                ..Default::default()
-            };
-        };
-        let response = self.handle.block_on(async {
-            match handler.execute(self.vu, &prepared).await {
-                Ok(r) => r,
-                Err(e) => ProtocolResponse {
-                    error: Some(e.to_string()),
-                    url: prepared.url.clone(),
-                    ..Default::default()
-                },
-            }
-        });
-        self.emit_http_metrics(&prepared, &response);
+        }
+    }
+
+    /// Record the metrics of a finished request and hand it to the script.
+    fn finish(
+        &mut self,
+        req: &HostHttpRequest,
+        prepared: &PreparedRequest,
+        response: ProtocolResponse,
+    ) -> HostHttpResponse {
+        self.emit_http_metrics(req, prepared, &response);
+        let discard = req
+            .discard_body
+            .unwrap_or(self.program.standalone && self.program.http.discard_response_bodies);
         HostHttpResponse {
             status: response.status,
-            status_text: response.status_text.clone(),
-            headers: response.headers.clone(),
-            body: response.body.to_vec(),
+            status_text: response.status_text,
+            headers: response.headers,
+            body: if discard {
+                Vec::new()
+            } else {
+                response.body.to_vec()
+            },
             duration_ms: response.timings.duration_ms,
             timings: response.timings,
-            error: response.error.clone(),
-            url: response.url.clone(),
-            protocol_version: response.protocol_version.clone(),
+            error: response.error,
+            url: response.url,
+            protocol_version: response.protocol_version,
         }
+    }
+
+    fn state(&mut self) -> &mut ScriptState {
+        self.vu.extensions.get_or_insert_with(ScriptState::default)
+    }
+
+    /// Run `f` with the script's jar `jar` in place of the VU's.
+    fn with_jar<R>(&mut self, jar: Option<u32>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(id) = jar else { return f(self) };
+        let theirs = self
+            .state()
+            .jars
+            .remove(&id)
+            .unwrap_or_else(|| crate::cookies::CookieJar::new(true));
+        let own = std::mem::replace(&mut self.vu.cookies, theirs);
+        let result = f(self);
+        let theirs = std::mem::replace(&mut self.vu.cookies, own);
+        let jars = &mut self.state().jars;
+        jars.insert(id, theirs);
+        // shortcut: scripts cannot tell when a jar is garbage, so only the
+        // newest 100 are kept; raise it if a VU ever needs more at once.
+        if jars.len() > 100 {
+            if let Some(oldest) = jars.keys().min().copied() {
+                jars.remove(&oldest);
+            }
+        }
+        result
+    }
+}
+
+async fn execute_http(
+    handler: &dyn crate::protocol::ProtocolHandler,
+    vu: &mut VuContext,
+    prepared: &PreparedRequest,
+) -> ProtocolResponse {
+    match handler.execute(vu, prepared).await {
+        Ok(response) => response,
+        Err(e) => ProtocolResponse {
+            error: Some(e.to_string()),
+            url: prepared.url.clone(),
+            ..Default::default()
+        },
+    }
+}
+
+fn no_http_handler() -> HostHttpResponse {
+    HostHttpResponse {
+        error: Some("no http protocol handler registered".to_string()),
+        ..Default::default()
+    }
+}
+
+impl ScriptHost for HostBridge<'_> {
+    fn http_request(&mut self, mut req: HostHttpRequest) -> HostHttpResponse {
+        let prepared = self.prepare(&mut req);
+        let Some(handler) = self.protocols.get("http") else {
+            return no_http_handler();
+        };
+        let response = self.with_jar(req.jar, |host| {
+            host.handle
+                .block_on(execute_http(&*handler, host.vu, &prepared))
+        });
+        self.finish(&req, &prepared, response)
+    }
+
+    fn http_batch(&mut self, mut reqs: Vec<HostHttpRequest>) -> Vec<HostHttpResponse> {
+        let Some(handler) = self.protocols.get("http") else {
+            return reqs.iter().map(|_| no_http_handler()).collect();
+        };
+        // Parallel requests share the VU's jar, so one with its own goes alone.
+        if reqs.len() < 2 || reqs.iter().any(|req| req.jar.is_some()) {
+            return reqs.into_iter().map(|r| self.http_request(r)).collect();
+        }
+        let prepared: Vec<_> = reqs.iter_mut().map(|req| self.prepare(req)).collect();
+        let mut hosts = std::collections::HashMap::new();
+        let limits: Vec<_> = prepared
+            .iter()
+            .map(|p| {
+                let host = url::Url::parse(&p.url)
+                    .ok()
+                    .and_then(|url| Some(url.host_str()?.to_string()));
+                let limit = || Arc::new(tokio::sync::Semaphore::new(BATCH_PER_HOST));
+                Arc::clone(hosts.entry(host).or_insert_with(limit))
+            })
+            .collect();
+
+        let mut workers = std::mem::take(&mut self.state().batch);
+        while workers.len() < BATCH.min(prepared.len()) {
+            workers.push(VuContext::new(
+                self.vu.vu_id,
+                self.vu.scenario.clone(),
+                self.vu.base_tags.clone(),
+                self.vu.metrics.clone(),
+                self.vu.run.clone(),
+                self.vu.cookies.auto,
+            ));
+        }
+        let before = self.vu.cookies.clone();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (next, prepared_ref, limits, handler) = (&next, &prepared, &limits, &handler);
+        let running = workers.iter_mut().map(|worker| {
+            worker.cookies = before.clone();
+            async move {
+                let mut done = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(prepared) = prepared_ref.get(i) else {
+                        return done;
+                    };
+                    let _permit = limits[i].acquire().await;
+                    done.push((i, execute_http(&**handler, worker, prepared).await));
+                }
+            }
+        });
+        let mut done: Vec<_> = self
+            .handle
+            .block_on(futures::future::join_all(running))
+            .into_iter()
+            .flatten()
+            .collect();
+        done.sort_by_key(|(i, _)| *i);
+        for worker in &workers {
+            self.vu.cookies.merge_changes(&before, &worker.cookies);
+        }
+        self.state().batch = workers;
+        done.into_iter()
+            .map(|(i, response)| self.finish(&reqs[i], &prepared[i], response))
+            .collect()
+    }
+
+    fn jar_header(&mut self, jar: Option<u32>, url: &str) -> Option<String> {
+        let url = url::Url::parse(url).ok()?;
+        self.with_jar(jar, |host| host.vu.cookies.header_for(&url))
+    }
+
+    fn jar_store(&mut self, jar: Option<u32>, url: &str, set_cookie: &str) {
+        if let Ok(url) = url::Url::parse(url) {
+            self.with_jar(jar, |host| {
+                host.vu.cookies.store_from_header(&url, set_cookie)
+            });
+        }
+    }
+
+    fn jar_remove(&mut self, jar: Option<u32>, url: &str, name: Option<&str>) {
+        if let Ok(url) = url::Url::parse(url) {
+            self.with_jar(jar, |host| host.vu.cookies.remove(&url, name));
+        }
+    }
+
+    fn execution(&self) -> serde_json::Value {
+        let iteration = self.vu.iteration.saturating_sub(1);
+        serde_json::json!({
+            "vu": self.vu.vu_id,
+            "iteration": iteration,
+            "scenario": self.vu.scenario.as_ref(),
+            "executor": self.program.executor,
+            "scenario_iteration": self.vu.scenario_iteration,
+            "scenario_start_ms": self.program.start_time.as_secs_f64() * 1000.0,
+            "elapsed_ms": self.vu.run.started.elapsed().as_secs_f64() * 1000.0,
+            "tags": *self.vu.base_tags,
+        })
+    }
+
+    fn set_vu_tag(&mut self, name: &str, value: Option<&str>) {
+        let tags = Arc::make_mut(&mut self.vu.base_tags);
+        match value {
+            Some(value) => tags.insert(name.to_string(), value.to_string()),
+            None => tags.remove(name),
+        };
+    }
+
+    fn abort(&mut self, reason: &str) {
+        self.vu.abort = Some(reason.to_string());
+    }
+
+    fn secret(&self, name: &str) -> Option<String> {
+        self.vu.run.secrets.get(name).cloned()
     }
 
     fn sleep(&mut self, seconds: f64) {
@@ -2200,8 +2446,11 @@ impl ScriptHost for HostBridge<'_> {
         }
     }
 
-    fn check(&mut self, name: &str, pass: bool) {
-        let tags = self.vu.sample_tags(&[("check", name)]);
+    fn check(&mut self, name: &str, pass: bool, tags: &[(String, String)]) {
+        let mut extra: Vec<(&str, &str)> =
+            tags.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        extra.push(("check", name));
+        let tags = self.vu.sample_tags(&extra);
         self.vu.metrics.rate(&self.builtins.checks, pass, &tags);
     }
 
@@ -2249,28 +2498,7 @@ impl ScriptHost for HostBridge<'_> {
     }
 
     fn open_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        let p = std::path::Path::new(path);
-        let resolved = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            self.vu.run.base_dir.join(p)
-        };
-        // Restrict reads to the test definition directory (security posture).
-        let canonical = resolved
-            .canonicalize()
-            .map_err(|e| format!("open({path}): {e}"))?;
-        let base = self
-            .vu
-            .run
-            .base_dir
-            .canonicalize()
-            .map_err(|e| format!("open({path}): {e}"))?;
-        if !canonical.starts_with(&base) {
-            return Err(format!(
-                "open({path}): refusing to read outside the test directory"
-            ));
-        }
-        std::fs::read(&canonical).map_err(|e| format!("open({path}): {e}"))
+        crate::script::read_test_file(&self.vu.run.base_dir, path)
     }
 
     fn get_var(&self, name: &str) -> Option<serde_json::Value> {

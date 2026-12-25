@@ -150,7 +150,7 @@ mod tests {
         fn sleep(&mut self, seconds: f64) {
             self.sleeps.push(seconds);
         }
-        fn check(&mut self, _name: &str, _pass: bool) {}
+        fn check(&mut self, _name: &str, _pass: bool, _tags: &[(String, String)]) {}
         fn metric_add(
             &mut self,
             _metric: &str,

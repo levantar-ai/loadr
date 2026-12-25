@@ -24,6 +24,8 @@ Global flags: `-q/--quiet` (errors only), `-v/--verbose` (repeat for more),
 ```bash
 loadr run test.yaml                         # run locally
 loadr run -e staging test.yaml              # apply the env.staging overrides
+loadr run shop.js                           # a JavaScript/TypeScript test, no YAML
+loadr run -e BASE_URL=http://localhost shop.js   # set a variable for this run (repeatable)
 loadr run --vus 50 --duration 2m test.yaml  # override single-scenario load
 loadr run --ui test.yaml                    # serve the live web UI during the run
 loadr run --summary-export out.json test.yaml

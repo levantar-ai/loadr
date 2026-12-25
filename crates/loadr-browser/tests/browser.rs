@@ -42,6 +42,7 @@ fn run_ctx() -> Arc<RunContext> {
         registry: Arc::new(MetricRegistry::with_builtins()),
         base_dir: ".".into(),
         setup_data: parking_lot::RwLock::new(serde_json::Value::Null),
+        started: std::time::Instant::now(),
     })
 }
 

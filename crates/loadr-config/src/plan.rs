@@ -2001,6 +2001,11 @@ pub struct JsConfig {
     /// JS engine to run scripts on (default `v8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<JsRuntime>,
+    /// The script defines the whole test, as with `loadr run script.js`, which
+    /// sets this. Each iteration starts without cookies, and `handleSummary`
+    /// gets metrics by name and may return files to write.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub standalone: bool,
 }
 
 /// Which embedded JavaScript engine executes scripts.

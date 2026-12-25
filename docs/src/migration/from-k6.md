@@ -56,7 +56,7 @@ the `js:` block and listed as a warning, so the converted test **always runs**.
 - **Trend values**: loadr's `res.duration_ms` ≈ k6's `res.timings.duration`.
   The converter rewrites the common forms; review custom timing math.
 - **Async**: k6 scripts using top-level `await`/`http.asyncRequest` need
-  restructuring into synchronous calls (QuickJS resolves returned promises,
+  restructuring into synchronous calls (loadr resolves returned promises,
   but the blocking API is the model).
 - **Cookies**: automatic jars per VU, same as k6; the `http.cookieJar()` API
   is replaced by `session.cookieGet/Set/Clear`.

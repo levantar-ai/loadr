@@ -1,6 +1,6 @@
 # Embedded JavaScript overview
 
-loadr embeds its JavaScript engines (QuickJS and V8) so dynamic logic lives next to the
+loadr embeds its JavaScript engines (V8 and QuickJS) so dynamic logic lives next to the
 declarative YAML. JS is usable three ways:
 
 ## 1. Inline expressions
@@ -34,7 +34,7 @@ js:
   file: ./script.js          # or  script: |  (inline source)
   timeout: 10s               # per-call wall-clock limit (default 10s)
   memory_limit_mb: 64        # per-VU heap limit (default 64)
-  engine: v8                 # or quickjs (default: chosen by what is imported)
+  engine: v8                 # or quickjs (default v8)
 ```
 
 The module is an ES module that imports loadr's built-in standard library:
@@ -54,14 +54,13 @@ export function afterRequest(res) { /* ... */ }
 ## Choosing an engine
 
 Both engines are compiled into the `loadr` binary and run the same scripts with
-the same standard library; there is nothing else to install. Unless you set
-`js.engine`, loadr picks V8 for scripts that import files or npm packages and
-QuickJS for all others.
+the same standard library; there is nothing else to install.
 
-- `quickjs` — a small interpreter with very little cost per VU. Best for high VU
-  counts and scripts that mostly wait on the network.
-- `v8` — JIT-compiled, for CPU-heavy scripts, and the only engine that can import
-  your own files and npm packages. Each VU uses more memory.
+- `v8` (default) — JIT-compiled, and the only engine that can import your own
+  files and npm packages.
+- `quickjs` — a small interpreter. A VU with a simple script needs about
+  0.2 MB instead of 1.2 MB, so set `js.engine: quickjs` for very high
+  VU counts.
 
 ### Importing files and npm packages (V8)
 

@@ -583,26 +583,19 @@ fn debugger_pauses_inspects_and_resumes() {
 }
 
 #[test]
-fn engine_is_chosen_by_what_the_script_imports() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    std::fs::write(dir.path().join("a.js"), "export default 1;").expect("write");
-    // Only V8 has timers.
-    let body = "export default () => typeof setTimeout === 'function';";
-    let on_v8 = |import: &str, engine| {
-        let config = loadr_config::JsConfig {
-            file: None,
-            script: Some(format!("{import}\n{body}")),
-            timeout: None,
-            memory_limit_mb: None,
-            engine,
-        };
-        let engine = JsEngine::new(&config, dir.path()).expect("engine");
+fn v8_is_the_default_engine() {
+    let config = |engine| loadr_config::JsConfig {
+        // Only V8 has timers.
+        script: Some("export default () => typeof setTimeout === 'function';".to_string()),
+        engine,
+        ..Default::default()
+    };
+    let on_v8 = |engine| {
+        let engine = JsEngine::new(&config(engine), std::path::Path::new(".")).expect("engine");
         let mut vu = engine.instantiate().expect("instantiate");
         vu.call_function(&mut MockHost::new(), "default", &[])
             .expect("call")
     };
-    assert_eq!(on_v8("import a from './a.js';", None), json!(true));
-    assert_eq!(on_v8("import { check } from 'loadr';", None), json!(false));
-    assert_eq!(on_v8("import 'k6/http';", None), json!(false));
-    assert_eq!(on_v8("", Some(ENGINE)), json!(true));
+    assert_eq!(on_v8(None), json!(true));
+    assert_eq!(on_v8(Some(loadr_config::JsRuntime::Quickjs)), json!(false));
 }

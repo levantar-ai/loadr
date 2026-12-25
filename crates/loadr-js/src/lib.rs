@@ -95,7 +95,6 @@ impl JsEngine {
     /// compiles and evaluates, and record its exported functions.
     pub fn new(config: &JsConfig, base_dir: &Path) -> Result<JsEngine, ScriptError> {
         let (source, module_name) = load_source(config, base_dir)?;
-        let runtime = ship::runtime(config, &source);
         let timeout = config
             .timeout
             .map(|d| d.as_duration())
@@ -115,7 +114,7 @@ impl JsEngine {
             timeout,
             memory_limit,
             functions: HashSet::new(),
-            runtime,
+            runtime: config.engine.unwrap_or_default(),
             resolver: Arc::new(resolver(config, base_dir)),
             devtools: Mutex::new(None),
         };

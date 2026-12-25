@@ -1,4 +1,4 @@
-//! Script engine abstraction. `loadr-js` implements these traits with QuickJS;
+//! Script engine abstraction. `loadr-js` implements these traits with V8 and QuickJS;
 //! the engine only sees trait objects, keeping the runtime swappable.
 
 use crate::error::ScriptError;

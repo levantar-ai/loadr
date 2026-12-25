@@ -57,8 +57,8 @@ is rejected.
 per run after encoding. For runs started any other way, the controller reads
 them from its storage directory.
 
-With `js.engine: v8` this includes the local files and npm packages the script
-imports. Local files must be in or below the plan's directory; `node_modules`
+This includes the local files and npm packages the script imports, but not files
+it reads with `open()`; those must exist in the agent's working directory. Local files must be in or below the plan's directory; `node_modules`
 may also be in a parent directory. pnpm needs `node-linker=hoisted`.
 
 ## Operating notes

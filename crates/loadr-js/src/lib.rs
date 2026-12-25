@@ -1,8 +1,9 @@
-//! QuickJS-backed implementation of loadr's script engine traits.
+//! JavaScript implementation of loadr's script engine traits, on QuickJS (the
+//! default) or V8 (`js.engine: v8`, see [`v8_engine`]).
 //!
 //! [`JsEngine`] loads an ES module (inline source or file), validates it and
 //! records its exports. [`ScriptEngine::instantiate`] creates one fully
-//! isolated QuickJS runtime + context per VU, with a memory limit and a
+//! isolated JS runtime + context per VU, with a memory limit and a
 //! wall-clock deadline enforced through the engine's interrupt handler.
 //!
 //! Scripts get loadr's built-in standard library (`http`, `check`, `sleep`,
@@ -17,6 +18,8 @@ mod convert;
 mod globals;
 mod host_bridge;
 mod modules;
+mod node_resolve;
+mod v8_engine;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -24,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use loadr_config::JsConfig;
+use loadr_config::{JsConfig, JsRuntime};
 use loadr_core::error::ScriptError;
 use loadr_core::script::{ScriptEngine, ScriptHost, VuScript};
 use parking_lot::Mutex;
@@ -52,7 +55,7 @@ const DEFAULT_MEMORY_LIMIT_MB: u64 = 64;
 // JsEngine
 // ---------------------------------------------------------------------------
 
-/// QuickJS script engine: factory for per-VU [`JsVuScript`] instances.
+/// Script engine: factory for per-VU script instances.
 #[derive(Debug)]
 pub struct JsEngine {
     source: String,
@@ -60,6 +63,9 @@ pub struct JsEngine {
     timeout: Duration,
     memory_limit: usize,
     functions: HashSet<String>,
+    runtime: JsRuntime,
+    /// Resolves file and npm imports (V8 only).
+    resolver: Arc<node_resolve::Resolver>,
 }
 
 impl JsEngine {
@@ -80,22 +86,49 @@ impl JsEngine {
         let memory_limit =
             usize::try_from(memory_limit_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
 
+        let entry_dir = match &config.file {
+            Some(file) if config.script.is_none() => base_dir.join(file),
+            _ => base_dir.join("test.js"),
+        };
+        let entry_dir = entry_dir.parent().unwrap_or(base_dir);
+
         let mut engine = JsEngine {
             source,
             module_name,
             timeout,
             memory_limit,
             functions: HashSet::new(),
+            runtime: config.engine.unwrap_or_default(),
+            resolver: Arc::new(node_resolve::Resolver::new(entry_dir, base_dir)),
         };
         // Validate the module by instantiating once; this compiles the source,
         // runs top-level code and collects the exported function names.
-        let probe = engine.build_vu()?;
-        engine.functions = probe.functions;
+        engine.functions = match engine.runtime {
+            JsRuntime::Quickjs => engine.build_quickjs()?.functions,
+            JsRuntime::V8 => engine.build_v8()?.functions,
+        };
         Ok(engine)
     }
 
+    fn build_vu(&self) -> Result<Box<dyn VuScript>, ScriptError> {
+        Ok(match self.runtime {
+            JsRuntime::Quickjs => Box::new(self.build_quickjs()?),
+            JsRuntime::V8 => Box::new(self.build_v8()?),
+        })
+    }
+
+    fn build_v8(&self) -> Result<v8_engine::V8VuScript, ScriptError> {
+        v8_engine::V8VuScript::new(
+            &self.source,
+            &self.module_name,
+            Arc::clone(&self.resolver),
+            self.timeout,
+            self.memory_limit,
+        )
+    }
+
     /// Build a fresh, isolated runtime + context and evaluate the module in it.
-    fn build_vu(&self) -> Result<JsVuScript, ScriptError> {
+    fn build_quickjs(&self) -> Result<JsVuScript, ScriptError> {
         let runtime = Runtime::new()
             .map_err(|e| ScriptError::Runtime(format!("failed to create JS runtime: {e}")))?;
         runtime.set_memory_limit(self.memory_limit);
@@ -158,7 +191,7 @@ impl ScriptEngine for JsEngine {
     }
 
     fn instantiate(&self) -> Result<Box<dyn VuScript>, ScriptError> {
-        Ok(Box::new(self.build_vu()?))
+        self.build_vu()
     }
 
     fn has_function(&self, name: &str) -> bool {
@@ -438,6 +471,7 @@ mod tests {
     fn engine_is_send_sync_and_vu_is_send() {
         assert_send_sync::<JsEngine>();
         assert_send::<JsVuScript>();
+        assert_send::<v8_engine::V8VuScript>();
     }
 
     #[test]
@@ -447,6 +481,7 @@ mod tests {
             script: None,
             timeout: None,
             memory_limit_mb: None,
+            engine: None,
         };
         let err = load_source(&config, Path::new(".")).expect_err("must fail");
         assert!(matches!(err, ScriptError::Runtime(_)));
@@ -459,6 +494,7 @@ mod tests {
             script: Some("export default function () {}".into()),
             timeout: None,
             memory_limit_mb: None,
+            engine: None,
         };
         let (source, name) = load_source(&config, Path::new(".")).expect("inline source");
         assert_eq!(name, "test.js");
@@ -472,6 +508,7 @@ mod tests {
             script: None,
             timeout: None,
             memory_limit_mb: None,
+            engine: None,
         };
         let err = JsEngine::new(&config, Path::new("/nonexistent-dir")).expect_err("must fail");
         let text = err.to_string();
@@ -488,6 +525,7 @@ mod tests {
             script: Some("export default function ( {".into()),
             timeout: None,
             memory_limit_mb: None,
+            engine: None,
         };
         let err = JsEngine::new(&config, Path::new(".")).expect_err("syntax error");
         assert!(

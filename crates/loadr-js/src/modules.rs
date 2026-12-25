@@ -81,7 +81,7 @@ pub const ALIAS_MODULES: &[(&str, &str)] = &[
     ("k6/encoding", M_ENCODING),
 ];
 
-fn builtin_source(name: &str) -> Option<&'static str> {
+pub(crate) fn builtin_source(name: &str) -> Option<&'static str> {
     BUILTIN_MODULES
         .iter()
         .chain(ALIAS_MODULES.iter())
@@ -93,7 +93,8 @@ fn known_modules_hint() -> String {
     // Point users at the loadr-native names only; the k6 aliases stay quiet.
     let names: Vec<&str> = BUILTIN_MODULES.iter().map(|(n, _)| *n).collect();
     format!(
-        "unknown module; loadr's built-in modules are: {}",
+        "unknown module; loadr's built-in modules are: {} \
+         (set `js.engine: v8` to import local files and npm packages)",
         names.join(", ")
     )
 }

@@ -1,0 +1,1089 @@
+//! V8 implementation of [`VuScript`], selected with `js.engine: v8`.
+//!
+//! Each VU owns one isolate. VUs migrate between tokio workers, so the isolate
+//! is a [`v8::SharedIsolate`]: every call takes its `v8::Locker`, which moves
+//! V8's per-thread state (stack limit included) onto the calling thread.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once, Weak};
+use std::time::{Duration, Instant};
+
+use loadr_core::error::ScriptError;
+use loadr_core::script::{HostHttpRequest, HostHttpResponse, ScriptHost, VuScript};
+use parking_lot::Mutex;
+use serde_json::json;
+
+use crate::globals;
+use crate::host_bridge::HostCell;
+use crate::modules;
+use crate::node_resolve::{self, Format, Resolver};
+
+/// How often the watchdog looks for calls past their deadline.
+const WATCHDOG_TICK: Duration = Duration::from_millis(10);
+
+/// Extra heap granted once a VU hits its limit, so V8 can unwind the script
+/// instead of aborting the whole process. Larger than any single V8 allocation.
+const OOM_HEADROOM: usize = 2 << 30;
+
+type Value<'s> = v8::Local<'s, v8::Value>;
+
+// ---------------------------------------------------------------------------
+// limits
+// ---------------------------------------------------------------------------
+
+/// Deadline and heap-limit state for one isolate.
+struct Watch {
+    handle: v8::IsolateHandle,
+    deadline: Mutex<Deadline>,
+    out_of_memory: AtomicBool,
+    heap_limit: usize,
+}
+
+#[derive(Default)]
+struct Deadline {
+    at: Option<Instant>,
+    expired: bool,
+}
+
+// shortcut: one thread scans every VU each tick, switch to a deadline queue if
+// it shows up in profiles at very high VU counts.
+static WATCHES: Mutex<Vec<Weak<Watch>>> = Mutex::new(Vec::new());
+
+fn watchdog() {
+    loop {
+        std::thread::sleep(WATCHDOG_TICK);
+        let now = Instant::now();
+        WATCHES.lock().retain(|watch| {
+            let Some(watch) = watch.upgrade() else {
+                return false;
+            };
+            // Terminating under the lock keeps a late tick from killing the
+            // VU's next call.
+            let mut deadline = watch.deadline.lock();
+            if deadline.at.is_some_and(|at| now > at) {
+                deadline.at = None;
+                deadline.expired = true;
+                watch.handle.terminate_execution();
+            }
+            true
+        });
+    }
+}
+
+unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, _initial: usize) -> usize {
+    // SAFETY: `data` is the `Watch` registered in `V8VuScript::new`, which the
+    // VU keeps alive for as long as its isolate.
+    let watch = unsafe { &*(data as *const Watch) };
+    watch.out_of_memory.store(true, Ordering::SeqCst);
+    watch.handle.terminate_execution();
+    current.saturating_add(OOM_HEADROOM)
+}
+
+fn init_v8() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        // "Unprotected" because tokio's workers already exist: with memory
+        // protection keys on, V8 segfaults on threads older than itself.
+        let platform = v8::new_unprotected_default_platform(0, false).make_shared();
+        // V8 15.8 ignores `terminate_execution` in some hot loops (for example
+        // `new Array(1000).fill(1.5)`) once they are swapped to concurrently
+        // compiled code, which defeats both limits. Covered by the test
+        // `vu_survives_timeout_and_out_of_memory`; retry when bumping `v8`.
+        v8::V8::set_flags_from_string("--no-concurrent-osr");
+        v8::V8::initialize_platform(platform);
+        v8::V8::initialize();
+        std::thread::spawn(watchdog);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// V8VuScript
+// ---------------------------------------------------------------------------
+
+/// One VU's V8 isolate.
+pub struct V8VuScript {
+    context: v8::Global<v8::Context>,
+    exports: v8::Global<v8::Object>,
+    /// Declared before `watch`: the isolate's heap callback points into it.
+    isolate: v8::SharedIsolate,
+    watch: Arc<Watch>,
+    host: HostCell,
+    timeout: Duration,
+    pub(crate) functions: HashSet<String>,
+}
+
+impl V8VuScript {
+    /// Create an isolate, install the standard library and evaluate the module.
+    // shortcut: ArrayBuffer contents live outside V8's heap and are not counted
+    // against `memory_limit`, add a counting allocator if scripts need it.
+    pub fn new(
+        source: &str,
+        name: &str,
+        resolver: Arc<Resolver>,
+        timeout: Duration,
+        memory_limit: usize,
+    ) -> Result<Self, ScriptError> {
+        init_v8();
+        let params = v8::CreateParams::default().heap_limits(0, memory_limit);
+        let host = HostCell::new();
+        let mut isolate = v8::Isolate::new(params);
+        isolate.set_slot(host.clone());
+        isolate.set_slot(ModuleGraph {
+            resolver,
+            loaded: HashMap::new(),
+            edges: HashMap::new(),
+        });
+        isolate.set_host_import_module_dynamically_callback(import_dynamically);
+        let watch = Arc::new(Watch {
+            handle: isolate.thread_safe_handle(),
+            deadline: Mutex::default(),
+            out_of_memory: AtomicBool::new(false),
+            heap_limit: memory_limit,
+        });
+        isolate.add_near_heap_limit_callback(near_heap_limit, Arc::as_ptr(&watch) as *mut c_void);
+        // SAFETY: the state attached to the isolate is the `HostCell` and
+        // `ModuleGraph` slots, both `Send`, and no `Global` has been opened.
+        let isolate = unsafe { isolate.try_into_shared() }
+            .map_err(|e| ScriptError::Runtime(format!("failed to create V8 isolate: {e}")))?;
+        WATCHES.lock().push(Arc::downgrade(&watch));
+
+        let (context, exports, functions) = run_guarded(&isolate, &watch, timeout, |isolate| {
+            v8::scope!(let scope, isolate);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            v8::tc_scope!(let tc, scope);
+            let Some((exports, functions)) = init_module(tc, source, name)? else {
+                return Err(caught(tc));
+            };
+            Ok((
+                v8::Global::new(tc, context),
+                v8::Global::new(tc, exports),
+                functions,
+            ))
+        })?;
+        Ok(V8VuScript {
+            context,
+            exports,
+            isolate,
+            watch,
+            host,
+            timeout,
+            functions,
+        })
+    }
+}
+
+impl VuScript for V8VuScript {
+    fn call_function(
+        &mut self,
+        host: &mut dyn ScriptHost,
+        name: &str,
+        args: &[serde_json::Value],
+    ) -> Result<serde_json::Value, ScriptError> {
+        if !self.functions.contains(name) {
+            return Err(ScriptError::NoSuchFunction(name.to_string()));
+        }
+        // SAFETY: the guard outlives the script execution and the host borrow
+        // outlives the guard; scripts only run on this thread under `&mut self`.
+        let _guard = unsafe { self.host.attach(host) };
+        run_guarded(&self.isolate, &self.watch, self.timeout, |isolate| {
+            v8::scope_with_context!(let scope, isolate, &self.context);
+            v8::tc_scope!(let tc, scope);
+            let exports = v8::Local::new(tc, &self.exports);
+            let returned = (|| {
+                let key = v8::String::new(tc, name)?;
+                let function: v8::Local<v8::Function> =
+                    exports.get(tc, key.into())?.try_into().ok()?;
+                let args = args
+                    .iter()
+                    .map(|arg| json_to_js(tc, arg).ok())
+                    .collect::<Option<Vec<_>>>()?;
+                let this = v8::undefined(tc).into();
+                function.call(tc, this, &args)
+            })();
+            match returned {
+                Some(value) => settle(tc, value),
+                None => Err(caught(tc)),
+            }
+        })
+    }
+
+    fn eval(
+        &mut self,
+        host: &mut dyn ScriptHost,
+        code: &str,
+    ) -> Result<serde_json::Value, ScriptError> {
+        // SAFETY: as in `call_function`.
+        let _guard = unsafe { self.host.attach(host) };
+        run_guarded(&self.isolate, &self.watch, self.timeout, |isolate| {
+            v8::scope_with_context!(let scope, isolate, &self.context);
+            v8::tc_scope!(let tc, scope);
+            // First try the snippet as a single expression so its value is
+            // returned; fall back to statement form if it does not parse.
+            let mut script = compile(
+                tc,
+                &format!(
+                    "(function(response){{ return (\n{code}\n); }})(globalThis.__loadr_eval_response())"
+                ),
+            );
+            if script.is_none() && !tc.has_terminated() {
+                tc.reset();
+                script = compile(
+                    tc,
+                    &format!(
+                        "(function(response){{\n{code}\n}})(globalThis.__loadr_eval_response())"
+                    ),
+                );
+            }
+            match script.and_then(|script| script.run(tc)) {
+                Some(value) => settle(tc, value),
+                None => Err(caught(tc)),
+            }
+        })
+    }
+
+    fn has_function(&self, name: &str) -> bool {
+        self.functions.contains(name)
+    }
+}
+
+/// Lock the isolate and run `f` with the wall-clock deadline armed, mapping a
+/// forced termination to the limit that caused it.
+fn run_guarded<R>(
+    isolate: &v8::SharedIsolate,
+    watch: &Watch,
+    timeout: Duration,
+    f: impl FnOnce(&mut v8::Isolate) -> Result<R, ScriptError>,
+) -> Result<R, ScriptError> {
+    let mut isolate = isolate.lock();
+    *watch.deadline.lock() = Deadline {
+        at: Some(Instant::now() + timeout),
+        expired: false,
+    };
+    let result = f(&mut isolate);
+    let expired = std::mem::take(&mut *watch.deadline.lock()).expired;
+    // Leave the isolate usable for the VU's next call.
+    isolate.cancel_terminate_execution();
+    let out_of_memory = watch.out_of_memory.swap(false, Ordering::SeqCst);
+    if out_of_memory {
+        isolate.low_memory_notification();
+        isolate.remove_near_heap_limit_callback(near_heap_limit, watch.heap_limit);
+        let data = watch as *const Watch as *mut c_void;
+        isolate.add_near_heap_limit_callback(near_heap_limit, data);
+    }
+    match result {
+        Err(_) if out_of_memory => Err(ScriptError::OutOfMemory),
+        Err(_) if expired => Err(ScriptError::Timeout(timeout)),
+        result => result,
+    }
+}
+
+/// Install the standard library and evaluate the user module, returning its
+/// namespace and function-valued exports. `None` means a JS exception is pending.
+#[allow(clippy::type_complexity)]
+fn init_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: &str,
+    name: &str,
+) -> Result<Option<(v8::Local<'s, v8::Object>, HashSet<String>)>, ScriptError> {
+    let evaluated = (|| {
+        let global = scope.get_current_context().global(scope);
+        for (index, native) in NATIVES.iter().enumerate() {
+            let data = v8::Integer::new_from_unsigned(scope, index as u32);
+            let function = v8::Function::builder(call_native)
+                .data(data.into())
+                .build(scope)?;
+            let key = v8::String::new(scope, native)?;
+            global.set(scope, key.into(), function.into())?;
+        }
+        compile(scope, crate::PRELUDE)?.run(scope)?;
+        compile(scope, include_str!("require.js"))?.run(scope)?;
+        let module = load_module(scope, name, source)?;
+        module.instantiate_module(scope, resolve_module)?;
+        Some((module, module.evaluate(scope)?))
+    })();
+    let Some((module, promise)) = evaluated else {
+        return Ok(None);
+    };
+    if let Ok(promise) = v8::Local::<v8::Promise>::try_from(promise) {
+        match promise.state() {
+            v8::PromiseState::Fulfilled => {}
+            v8::PromiseState::Rejected => {
+                let reason = promise.result(scope);
+                return Err(exception_to_err(scope, reason));
+            }
+            v8::PromiseState::Pending => {
+                return Err(ScriptError::Runtime(
+                    "module evaluation did not complete; top-level await on values that \
+                     never resolve is not supported"
+                        .to_string(),
+                ))
+            }
+        }
+    }
+    Ok((|| {
+        let namespace = module.get_module_namespace().to_object(scope)?;
+        let names = namespace.get_own_property_names(scope, Default::default())?;
+        let mut functions = HashSet::new();
+        for i in 0..names.length() {
+            let key = names.get_index(scope, i)?;
+            if namespace.get(scope, key)?.is_function() {
+                functions.insert(key.to_rust_string_lossy(scope));
+            }
+        }
+        Some((namespace, functions))
+    })())
+}
+
+fn compile<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    source: &str,
+) -> Option<v8::Local<'s, v8::Script>> {
+    let source = v8::String::new(scope, source)?;
+    v8::Script::compile(scope, source, None)
+}
+
+fn compile_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+    source: &str,
+) -> Option<v8::Local<'s, v8::Module>> {
+    let name = v8::String::new(scope, name)?.into();
+    let source = v8::String::new(scope, source)?;
+    let origin = v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, true, None);
+    let mut source = v8::script_compiler::Source::new(source, Some(&origin));
+    v8::script_compiler::compile_module(scope, &mut source)
+}
+
+// ---------------------------------------------------------------------------
+// imports
+// ---------------------------------------------------------------------------
+
+/// Every module a VU has loaded, kept in an isolate slot. Modules are keyed by
+/// built-in name or absolute path.
+struct ModuleGraph {
+    resolver: Arc<Resolver>,
+    loaded: HashMap<String, v8::Global<v8::Module>>,
+    /// (importing script id, specifier) -> key in `loaded`.
+    edges: HashMap<(i32, String), String>,
+}
+
+fn graph<'a>(scope: &'a mut v8::PinScope<'_, '_>) -> Result<&'a mut ModuleGraph, Thrown> {
+    scope
+        .get_slot_mut::<ModuleGraph>()
+        .ok_or_else(|| Thrown::Error("module graph is missing".to_string()))
+}
+
+/// Compile a module and, recursively, everything it imports. The whole graph
+/// is loaded before linking because V8 forbids running CommonJS during it.
+/// `None` means a JS exception is pending.
+fn load_module<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+    source: &str,
+) -> Option<v8::Local<'s, v8::Module>> {
+    let module = compile_module(scope, name, source)?;
+    let script_id = module.script_id()?;
+    let global = v8::Global::new(scope, module);
+    // Registered before its imports are followed, so cycles terminate.
+    scope
+        .get_slot_mut::<ModuleGraph>()?
+        .loaded
+        .insert(name.to_string(), global);
+    let requests = module.get_module_requests();
+    for i in 0..requests.length() {
+        let request = requests.get(scope, i)?.cast::<v8::ModuleRequest>();
+        let specifier = request.get_specifier().to_rust_string_lossy(scope);
+        match import(scope, &specifier, name) {
+            Ok(key) => {
+                let edges = &mut scope.get_slot_mut::<ModuleGraph>()?.edges;
+                edges.insert((script_id, specifier), key);
+            }
+            Err(thrown) => {
+                thrown.throw(scope);
+                return None;
+            }
+        }
+    }
+    Some(module)
+}
+
+/// Make sure what `specifier` refers to is loaded, and return its key.
+fn import(
+    scope: &mut v8::PinScope<'_, '_>,
+    specifier: &str,
+    referrer: &str,
+) -> Result<String, Thrown> {
+    let builtin = modules::builtin_source(specifier);
+    let key = match builtin {
+        Some(_) => specifier.to_string(),
+        None => resolve_path(scope, specifier, referrer, false)?,
+    };
+    if graph(scope)?.loaded.contains_key(&key) {
+        return Ok(key);
+    }
+    let source = match builtin {
+        Some(source) => source.to_string(),
+        None => file_as_module(scope, &key)?,
+    };
+    load_module(scope, &key, &source).ok_or(Thrown::Pending)?;
+    Ok(key)
+}
+
+fn resolve_path(
+    scope: &mut v8::PinScope<'_, '_>,
+    specifier: &str,
+    referrer: &str,
+    require: bool,
+) -> Result<String, Thrown> {
+    let path = graph(scope)?
+        .resolver
+        .resolve(specifier, referrer, require)
+        .map_err(Thrown::Error)?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|path| Thrown::Error(format!("module path is not valid UTF-8: {path:?}")))
+}
+
+fn read_module(path: &str) -> Result<String, Thrown> {
+    let source = std::fs::read_to_string(path)
+        .map_err(|e| Thrown::Error(format!("cannot read module {path}: {e}")))?;
+    // CLI entry points of packages start with a shebang.
+    Ok(match source.strip_prefix("#!") {
+        Some(rest) => format!("//{rest}"),
+        None => source,
+    })
+}
+
+/// A file's source as an ES module. CommonJS and JSON are run here and wrapped
+/// in a module that re-exports `module.exports` and its keys, like Node does.
+fn file_as_module(scope: &mut v8::PinScope<'_, '_>, path: &str) -> Result<String, Thrown> {
+    let esm = match node_resolve::format(Path::new(path)) {
+        Format::Esm => true,
+        Format::CommonJs => false,
+        Format::Detect => {
+            let source = read_module(path)?;
+            v8::tc_scope!(let tc, scope);
+            // `import`/`export` do not parse inside a function.
+            compile(tc, &format!("(function () {{{source}\n}})")).is_none()
+        }
+    };
+    if esm {
+        return read_module(path);
+    }
+    let key = string(scope, "__loadr_require")?;
+    let global = scope.get_current_context().global(scope);
+    let load: v8::Local<v8::Function> = global
+        .get(scope, key)
+        .and_then(|f| f.try_into().ok())
+        .ok_or(Thrown::Pending)?;
+    let argument = string(scope, path)?;
+    let exports = load
+        .call(scope, global.into(), &[argument])
+        .ok_or(Thrown::Pending)?;
+    let mut source = format!(
+        "const m = globalThis.__loadr_require({});\nexport default m;\n",
+        json!(path)
+    );
+    if let (false, Ok(exports)) = (
+        exports.is_array(),
+        v8::Local::<v8::Object>::try_from(exports),
+    ) {
+        let names = exports
+            .get_own_property_names(scope, Default::default())
+            .ok_or(Thrown::Pending)?;
+        for i in 0..names.length() {
+            let name = names.get_index(scope, i).ok_or(Thrown::Pending)?;
+            let name = json!(to_string(scope, name)?);
+            if name != "default" {
+                source.push_str(&format!(
+                    "const _{i} = m[{name}];\nexport {{ _{i} as {name} }};\n"
+                ));
+            }
+        }
+    }
+    Ok(source)
+}
+
+/// Link-time callback: everything was loaded by `load_module` already.
+fn resolve_module<'s>(
+    context: v8::Local<'s, v8::Context>,
+    specifier: v8::Local<'s, v8::String>,
+    _attributes: v8::Local<'s, v8::FixedArray>,
+    referrer: v8::Local<'s, v8::Module>,
+) -> Option<v8::Local<'s, v8::Module>> {
+    v8::callback_scope!(unsafe scope, context);
+    let specifier = specifier.to_rust_string_lossy(scope);
+    let graph = scope.get_slot::<ModuleGraph>()?;
+    let key = graph.edges.get(&(referrer.script_id()?, specifier))?;
+    let module = graph.loaded.get(key)?.clone();
+    Some(v8::Local::new(scope, module))
+}
+
+/// `import(specifier)`.
+fn import_dynamically<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    _options: v8::Local<'s, v8::Data>,
+    referrer: v8::Local<'s, v8::Value>,
+    specifier: v8::Local<'s, v8::String>,
+    _attributes: v8::Local<'s, v8::FixedArray>,
+) -> Option<v8::Local<'s, v8::Promise>> {
+    let referrer = referrer.to_rust_string_lossy(scope);
+    let specifier = specifier.to_rust_string_lossy(scope);
+    v8::tc_scope!(let tc, scope);
+    let promise = match import(tc, &specifier, &referrer) {
+        Ok(key) => (|| {
+            let module = tc.get_slot::<ModuleGraph>()?.loaded.get(&key)?.clone();
+            let module = v8::Local::new(tc, module);
+            module.instantiate_module(tc, resolve_module)?;
+            let evaluated: v8::Local<v8::Promise> = module.evaluate(tc)?.try_into().ok()?;
+            // Settles with the namespace once evaluation has finished.
+            let namespace = v8::Function::builder(
+                |_: &mut v8::PinScope<'_, '_>,
+                 args: v8::FunctionCallbackArguments<'_>,
+                 mut rv: v8::ReturnValue<'_, v8::Value>| rv.set(args.data()),
+            )
+            .data(module.get_module_namespace())
+            .build(tc)?;
+            evaluated.then(tc, namespace)
+        })(),
+        Err(thrown) => {
+            thrown.throw(tc);
+            None
+        }
+    };
+    if promise.is_some() || tc.has_terminated() {
+        return promise;
+    }
+    let reason = tc.exception()?;
+    tc.reset();
+    let resolver = v8::PromiseResolver::new(tc)?;
+    resolver.reject(tc, reason);
+    Some(resolver.get_promise(tc))
+}
+
+// ---------------------------------------------------------------------------
+// results & errors
+// ---------------------------------------------------------------------------
+
+/// Resolve a returned value (unwrapping a settled promise) to JSON. V8 has
+/// already drained the microtask queue when the outermost call returned.
+fn settle(
+    tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
+    value: Value<'_>,
+) -> Result<serde_json::Value, ScriptError> {
+    // A termination inside a microtask does not fail the outer call.
+    if tc.is_execution_terminating() {
+        return Err(terminated());
+    }
+    let mut value = v8::Local::new(tc, value);
+    if let Ok(promise) = v8::Local::<v8::Promise>::try_from(value) {
+        value = promise.result_if_settled(tc)?;
+    }
+    js_to_json(tc, value).map_err(|_| caught(tc))
+}
+
+trait SettledResult<'s> {
+    fn result_if_settled(&self, scope: &mut v8::PinScope<'s, '_>)
+        -> Result<Value<'s>, ScriptError>;
+}
+
+impl<'s> SettledResult<'s> for v8::Local<'_, v8::Promise> {
+    fn result_if_settled(
+        &self,
+        scope: &mut v8::PinScope<'s, '_>,
+    ) -> Result<Value<'s>, ScriptError> {
+        match self.state() {
+            v8::PromiseState::Fulfilled => Ok(self.result(scope)),
+            v8::PromiseState::Rejected => {
+                let reason = self.result(scope);
+                Err(exception_to_err(scope, reason))
+            }
+            v8::PromiseState::Pending => Err(ScriptError::Runtime(
+                "async result is still pending: the returned promise never resolved \
+                 (only promise chains that complete without external I/O are supported)"
+                    .to_string(),
+            )),
+        }
+    }
+}
+
+/// Placeholder that `run_guarded` replaces with the limit that was hit.
+fn terminated() -> ScriptError {
+    ScriptError::Runtime("script execution was terminated".to_string())
+}
+
+/// Map the exception held by a `TryCatch` to a `ScriptError`.
+fn caught(tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) -> ScriptError {
+    if tc.has_terminated() {
+        return terminated();
+    }
+    let Some(exception) = tc.exception() else {
+        return ScriptError::Runtime("script failed without an exception".to_string());
+    };
+    let location = tc.message().and_then(|message| {
+        let line = message.get_line_number(tc)?;
+        let name = message.get_script_resource_name(tc)?;
+        Some(format!("{}:{line}", name.to_rust_string_lossy(tc)))
+    });
+    tc.reset();
+    let error = exception_to_err(tc, exception);
+    match (error, location) {
+        // Syntax errors have no stack frames, so say where they are.
+        (ScriptError::Exception(text), Some(location)) if !text.contains('\n') => {
+            ScriptError::Exception(format!("{text}\n    at {location}"))
+        }
+        (error, _) => error,
+    }
+}
+
+fn exception_to_err(scope: &mut v8::PinScope<'_, '_>, exception: Value<'_>) -> ScriptError {
+    v8::tc_scope!(let tc, scope);
+    if exception.is_native_error() {
+        // V8's `stack` already starts with "Name: message".
+        let stack = v8::String::new(tc, "stack")
+            .and_then(|key| exception.to_object(tc)?.get(tc, key.into()))
+            .filter(|stack| stack.is_string())
+            .unwrap_or(exception);
+        return ScriptError::Exception(stack.to_rust_string_lossy(tc).trim_end().to_string());
+    }
+    let description = v8::json::stringify(tc, exception)
+        .map(|text| text.to_rust_string_lossy(tc))
+        .unwrap_or_else(|| exception.type_repr().to_string());
+    ScriptError::Exception(format!("uncaught value: {description}"))
+}
+
+// ---------------------------------------------------------------------------
+// native functions
+// ---------------------------------------------------------------------------
+
+/// A failure inside a native function.
+enum Thrown {
+    Error(String),
+    Type(String),
+    Range(String),
+    /// V8 already has an exception (or termination) pending.
+    Pending,
+}
+
+impl Thrown {
+    fn throw(self, scope: &mut v8::PinScope<'_, '_>) {
+        let (text, build): (_, for<'s> fn(&v8::PinScope<'s, '_>, _) -> Value<'s>) = match self {
+            Thrown::Error(text) => (text, v8::Exception::error),
+            Thrown::Type(text) => (text, v8::Exception::type_error),
+            Thrown::Range(text) => (text, v8::Exception::range_error),
+            Thrown::Pending => return,
+        };
+        if let Some(text) = v8::String::new(scope, &text) {
+            let exception = build(scope, text);
+            scope.throw_exception(exception);
+        }
+    }
+}
+
+fn string<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> Result<Value<'s>, Thrown> {
+    v8::String::new(scope, text)
+        .map(Into::into)
+        .ok_or_else(|| Thrown::Range("string is too long for V8".to_string()))
+}
+
+fn json_to_js<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    value: &serde_json::Value,
+) -> Result<Value<'s>, Thrown> {
+    if value.is_null() {
+        return Ok(v8::null(scope).into());
+    }
+    let text = string(scope, &value.to_string())?.cast::<v8::String>();
+    v8::json::parse(scope, text).ok_or(Thrown::Pending)
+}
+
+/// Same contract as [`crate::convert::js_to_json`]: anything JSON cannot
+/// represent becomes `Null`. Only a termination is an error.
+fn js_to_json(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: Value<'_>,
+) -> Result<serde_json::Value, Thrown> {
+    if value.is_null_or_undefined() {
+        return Ok(serde_json::Value::Null);
+    }
+    v8::tc_scope!(let tc, scope);
+    match v8::json::stringify(tc, value) {
+        Some(text) => Ok(serde_json::from_str(&text.to_rust_string_lossy(tc)).unwrap_or_default()),
+        None if tc.has_terminated() => {
+            tc.rethrow();
+            Err(Thrown::Pending)
+        }
+        None => {
+            if tc.has_caught() {
+                tracing::warn!("script value could not be converted to JSON");
+            }
+            Ok(serde_json::Value::Null)
+        }
+    }
+}
+
+fn to_string(scope: &mut v8::PinScope<'_, '_>, value: Value<'_>) -> Result<String, Thrown> {
+    let text = value.to_string(scope).ok_or(Thrown::Pending)?;
+    Ok(text.to_rust_string_lossy(scope))
+}
+
+/// `None` for a missing, `undefined` or `null` argument.
+fn opt_string(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: Value<'_>,
+) -> Result<Option<String>, Thrown> {
+    if value.is_null_or_undefined() {
+        return Ok(None);
+    }
+    to_string(scope, value).map(Some)
+}
+
+/// Raw bytes of a string, byte array, typed array or `ArrayBuffer`.
+fn to_bytes(scope: &mut v8::PinScope<'_, '_>, value: Value<'_>) -> Result<Vec<u8>, Thrown> {
+    if value.is_string() {
+        return Ok(value.to_rust_string_lossy(scope).into_bytes());
+    }
+    if let Ok(array) = v8::Local::<v8::Array>::try_from(value) {
+        return (0..array.length())
+            .map(|i| {
+                let item = array.get_index(scope, i).ok_or(Thrown::Pending)?;
+                let n = item.number_value(scope).ok_or(Thrown::Pending)?;
+                if (0.0..=255.0).contains(&n) {
+                    Ok(n as u8)
+                } else {
+                    Err(Thrown::Type(globals::BAD_BYTE.to_string()))
+                }
+            })
+            .collect();
+    }
+    let view = if let Ok(buffer) = v8::Local::<v8::ArrayBuffer>::try_from(value) {
+        v8::Uint8Array::new(scope, buffer, 0, buffer.byte_length()).map(Into::into)
+    } else {
+        v8::Local::<v8::ArrayBufferView>::try_from(value).ok()
+    };
+    let view: v8::Local<v8::ArrayBufferView> =
+        view.ok_or_else(|| Thrown::Type(globals::NOT_BYTES.to_string()))?;
+    let mut bytes = vec![0; view.byte_length()];
+    view.copy_contents(&mut bytes);
+    Ok(bytes)
+}
+
+fn from_bytes<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: Vec<u8>) -> Result<Value<'s>, Thrown> {
+    let len = bytes.len();
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    v8::Uint8Array::new(scope, buffer, 0, len)
+        .map(Into::into)
+        .ok_or(Thrown::Pending)
+}
+
+/// Own enumerable properties as string pairs; empty for `undefined`/`null`.
+fn string_pairs(
+    scope: &mut v8::PinScope<'_, '_>,
+    value: Value<'_>,
+) -> Result<Vec<(String, String)>, Thrown> {
+    if value.is_null_or_undefined() {
+        return Ok(Vec::new());
+    }
+    let object = value.to_object(scope).ok_or(Thrown::Pending)?;
+    let names = object
+        .get_own_property_names(scope, Default::default())
+        .ok_or(Thrown::Pending)?;
+    (0..names.length())
+        .map(|i| {
+            let key = names.get_index(scope, i).ok_or(Thrown::Pending)?;
+            let value = object.get(scope, key).ok_or(Thrown::Pending)?;
+            Ok((to_string(scope, key)?, to_string(scope, value)?))
+        })
+        .collect()
+}
+
+fn get<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    object: v8::Local<'_, v8::Object>,
+    key: &str,
+) -> Result<Value<'s>, Thrown> {
+    let key = string(scope, key)?;
+    object.get(scope, key).ok_or(Thrown::Pending)
+}
+
+/// The natives `prelude.js` builds on; a function's index is its `data`.
+const NATIVES: &[&str] = &[
+    "__loadr_sleep",
+    "__loadr_check",
+    "__loadr_group_push",
+    "__loadr_group_pop",
+    "__loadr_metric_add",
+    "__loadr_log",
+    "__loadr_env",
+    "__loadr_open",
+    "__loadr_get_var",
+    "__loadr_set_var",
+    "__loadr_cookie_get",
+    "__loadr_cookie_set",
+    "__loadr_cookies_clear",
+    "__loadr_vu_info",
+    "__loadr_data_row",
+    "__loadr_http",
+    "__loadr_digest",
+    "__loadr_hmac",
+    "__loadr_random_bytes",
+    "__loadr_uuidv4",
+    "__loadr_b64encode",
+    "__loadr_b64decode",
+    "__loadr_resolve",
+    "__loadr_read",
+];
+
+fn call_native<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: v8::FunctionCallbackArguments<'s>,
+    mut rv: v8::ReturnValue<'s, v8::Value>,
+) {
+    let name = args
+        .data()
+        .uint32_value(scope)
+        .and_then(|index| NATIVES.get(index as usize));
+    let Some(name) = name else { return };
+    match native(scope, name, &args) {
+        Ok(value) => rv.set(value),
+        Err(thrown) => thrown.throw(scope),
+    }
+}
+
+fn native<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+    args: &v8::FunctionCallbackArguments<'s>,
+) -> Result<Value<'s>, Thrown> {
+    let cell = scope.get_slot::<HostCell>().cloned().unwrap_or_default();
+    let no_host = |_| Thrown::Error(globals::NO_HOST.to_string());
+    match name {
+        "__loadr_sleep" => {
+            let seconds = args.get(0).number_value(scope).ok_or(Thrown::Pending)?;
+            cell.with_host(|h| h.sleep(seconds)).map_err(no_host)?;
+        }
+        "__loadr_check" => {
+            let name = to_string(scope, args.get(0))?;
+            let pass = args.get(1).boolean_value(scope);
+            cell.with_host(|h| h.check(&name, pass)).map_err(no_host)?;
+        }
+        "__loadr_group_push" => {
+            let name = to_string(scope, args.get(0))?;
+            cell.with_host(|h| h.group_push(&name)).map_err(no_host)?;
+        }
+        "__loadr_group_pop" => cell.with_host(|h| h.group_pop()).map_err(no_host)?,
+        "__loadr_metric_add" => {
+            let name = to_string(scope, args.get(0))?;
+            let kind = to_string(scope, args.get(1))?;
+            let kind = globals::parse_metric_kind(&kind).map_err(Thrown::Type)?;
+            let value = args.get(2).number_value(scope).ok_or(Thrown::Pending)?;
+            let tags = string_pairs(scope, args.get(3))?;
+            cell.with_host(|h| h.metric_add(&name, kind, value, &tags))
+                .map_err(no_host)?
+                .map_err(Thrown::Error)?;
+        }
+        "__loadr_log" => {
+            let level = to_string(scope, args.get(0))?;
+            let message = to_string(scope, args.get(1))?;
+            globals::script_log(&cell, &level, &message);
+        }
+        "__loadr_env" => {
+            // `undefined` without a host: init-context reads of `__ENV` are fine.
+            let name = to_string(scope, args.get(0))?;
+            if let Ok(Some(value)) = cell.with_host(|h| h.env_var(&name)) {
+                return string(scope, &value);
+            }
+        }
+        "__loadr_open" => {
+            let path = to_string(scope, args.get(0))?;
+            let mode = opt_string(scope, args.get(1))?;
+            let bytes = cell
+                .with_host(|h| h.open_file(&path))
+                .map_err(no_host)?
+                .map_err(Thrown::Error)?;
+            return if mode.as_deref() == Some("b") {
+                from_bytes(scope, bytes)
+            } else {
+                string(scope, &String::from_utf8_lossy(&bytes))
+            };
+        }
+        "__loadr_get_var" => {
+            let name = to_string(scope, args.get(0))?;
+            if let Some(value) = cell.with_host(|h| h.get_var(&name)).map_err(no_host)? {
+                return json_to_js(scope, &value);
+            }
+        }
+        "__loadr_set_var" => {
+            let name = to_string(scope, args.get(0))?;
+            let value = js_to_json(scope, args.get(1))?;
+            cell.with_host(|h| h.set_var(&name, value))
+                .map_err(no_host)?;
+        }
+        "__loadr_cookie_get" => {
+            let url = to_string(scope, args.get(0))?;
+            let name = to_string(scope, args.get(1))?;
+            let cookie = cell.with_host(|h| h.cookie_get(&url, &name));
+            if let Some(value) = cookie.map_err(no_host)? {
+                return string(scope, &value);
+            }
+        }
+        "__loadr_cookie_set" => {
+            let url = to_string(scope, args.get(0))?;
+            let name = to_string(scope, args.get(1))?;
+            let value = to_string(scope, args.get(2))?;
+            cell.with_host(|h| h.cookie_set(&url, &name, &value))
+                .map_err(no_host)?;
+        }
+        "__loadr_cookies_clear" => cell.with_host(|h| h.cookies_clear()).map_err(no_host)?,
+        "__loadr_vu_info" => {
+            let (vu, iteration, scenario) = cell.with_host(|h| h.vu_info()).map_err(no_host)?;
+            let info = json!({ "vu": vu, "iteration": iteration, "scenario": scenario });
+            return json_to_js(scope, &info);
+        }
+        "__loadr_data_row" => {
+            let source = to_string(scope, args.get(0))?;
+            let row = cell
+                .with_host(|h| h.data_row(&source))
+                .map_err(no_host)?
+                .map_err(Thrown::Error)?;
+            return json_to_js(scope, &row);
+        }
+        "__loadr_http" => {
+            let request = http_request(scope, args)?;
+            let response = cell
+                .with_host(|h| h.http_request(request))
+                .map_err(no_host)?;
+            return http_response(scope, response);
+        }
+        "__loadr_digest" => {
+            let algo = to_string(scope, args.get(0))?;
+            let digest = globals::digest_bytes(&algo, &to_bytes(scope, args.get(1))?);
+            let encoding = opt_string(scope, args.get(2))?;
+            let text = globals::encode_digest(&algo, digest, encoding.as_deref());
+            return string(scope, &text.map_err(Thrown::Type)?);
+        }
+        "__loadr_hmac" => {
+            let algo = to_string(scope, args.get(0))?;
+            let key = to_bytes(scope, args.get(1))?;
+            let digest = globals::hmac_bytes(&algo, &key, &to_bytes(scope, args.get(2))?);
+            let encoding = opt_string(scope, args.get(3))?;
+            let text = globals::encode_digest(&algo, digest, encoding.as_deref());
+            return string(scope, &text.map_err(Thrown::Type)?);
+        }
+        "__loadr_random_bytes" => {
+            let n = args.get(0).number_value(scope).ok_or(Thrown::Pending)?;
+            let bytes = globals::random_bytes(n).map_err(Thrown::Range)?;
+            return from_bytes(scope, bytes);
+        }
+        "__loadr_uuidv4" => return string(scope, &uuid::Uuid::new_v4().to_string()),
+        "__loadr_b64encode" => {
+            let data = to_bytes(scope, args.get(0))?;
+            let variant = opt_string(scope, args.get(1))?;
+            let text = globals::b64_encode(&data, variant.as_deref()).map_err(Thrown::Type)?;
+            return string(scope, &text);
+        }
+        "__loadr_b64decode" => {
+            let data = to_string(scope, args.get(0))?;
+            let variant = opt_string(scope, args.get(1))?;
+            let text = globals::b64_decode(&data, variant.as_deref()).map_err(Thrown::Type)?;
+            return string(scope, &text);
+        }
+        "__loadr_resolve" => {
+            let specifier = to_string(scope, args.get(0))?;
+            let referrer = to_string(scope, args.get(1))?;
+            let path = resolve_path(scope, &specifier, &referrer, true)?;
+            return string(scope, &path);
+        }
+        "__loadr_read" => {
+            // Scripts can call this directly, so it re-applies the path rules.
+            let path = to_string(scope, args.get(0))?;
+            let path = resolve_path(scope, &path, &path, true)?;
+            return string(scope, &read_module(&path)?);
+        }
+        other => return Err(Thrown::Error(format!("unknown native function {other}"))),
+    }
+    Ok(v8::undefined(scope).into())
+}
+
+fn http_request<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments<'s>,
+) -> Result<HostHttpRequest, Thrown> {
+    let mut request = HostHttpRequest {
+        method: to_string(scope, args.get(0))?,
+        url: to_string(scope, args.get(1))?,
+        ..Default::default()
+    };
+    if !args.get(2).is_null_or_undefined() {
+        request.body = Some(to_bytes(scope, args.get(2))?);
+    }
+    if let Ok(params) = v8::Local::<v8::Object>::try_from(args.get(3)) {
+        let headers = get(scope, params, "headers")?;
+        request.headers = string_pairs(scope, headers)?;
+        let tags = get(scope, params, "tags")?;
+        request.tags = string_pairs(scope, tags)?;
+        let name = get(scope, params, "name")?;
+        request.name = opt_string(scope, name)?;
+        let timeout = get(scope, params, "timeout")?;
+        request.timeout_ms = if timeout.is_null_or_undefined() {
+            None
+        } else if timeout.is_number() {
+            timeout.number_value(scope)
+        } else if timeout.is_string() {
+            let text = timeout.to_rust_string_lossy(scope);
+            Some(globals::duration_ms(&text).map_err(Thrown::Type)?)
+        } else {
+            return Err(Thrown::Type(globals::BAD_TIMEOUT.to_string()));
+        };
+    }
+    Ok(request)
+}
+
+fn http_response<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    response: HostHttpResponse,
+) -> Result<Value<'s>, Thrown> {
+    let mut headers = serde_json::Map::new();
+    for (key, value) in response.headers {
+        let key = key.to_ascii_lowercase();
+        let merged = match headers.get(&key).and_then(|v| v.as_str()) {
+            Some(existing) => format!("{existing}, {value}"),
+            None => value,
+        };
+        headers.insert(key, merged.into());
+    }
+    let timings = &response.timings;
+    let value = json_to_js(
+        scope,
+        &json!({
+            "status": response.status,
+            "status_text": response.status_text,
+            "headers": headers,
+            "duration_ms": response.duration_ms,
+            "timings": {
+                "dns_ms": timings.dns_ms,
+                "connect_ms": timings.connect_ms,
+                "tls_ms": timings.tls_ms,
+                "sending_ms": timings.sending_ms,
+                "waiting_ms": timings.waiting_ms,
+                "receiving_ms": timings.receiving_ms,
+                "duration_ms": timings.duration_ms,
+                "blocked_ms": timings.blocked_ms,
+            },
+            "error": response.error,
+            "url": response.url,
+            "protocol": response.protocol_version,
+        }),
+    )?;
+    // Set directly rather than through JSON: bodies can be large.
+    let object = value.to_object(scope).ok_or(Thrown::Pending)?;
+    let key = string(scope, "body")?;
+    let body = string(scope, &String::from_utf8_lossy(&response.body))?;
+    object.set(scope, key, body).ok_or(Thrown::Pending)?;
+    Ok(value)
+}

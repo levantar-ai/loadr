@@ -21,19 +21,18 @@ use crate::host_bridge::HostCell;
 /// Maximum byte count accepted by `crypto.randomBytes`.
 const MAX_RANDOM_BYTES: usize = 1024 * 1024;
 
+/// Message thrown when a host-backed API is used from module top-level code.
+pub(crate) const NO_HOST: &str = "this API is only available while a test is executing (no host \
+     attached; move the call out of module top-level code)";
+
 /// Run a host operation, converting a missing host into a JS exception.
 fn host_call<'js, R>(
     ctx: &Ctx<'js>,
     cell: &HostCell,
     f: impl FnOnce(&mut dyn ScriptHost) -> R,
 ) -> rquickjs::Result<R> {
-    cell.with_host(f).map_err(|_| {
-        Exception::throw_message(
-            ctx,
-            "this API is only available while a test is executing (no host attached; \
-             move the call out of module top-level code)",
-        )
-    })
+    cell.with_host(f)
+        .map_err(|_| Exception::throw_message(ctx, NO_HOST))
 }
 
 /// Register every native function on the context's global object.
@@ -85,7 +84,7 @@ pub fn register<'js>(ctx: &Ctx<'js>, host: &HostCell) -> rquickjs::Result<()> {
                   value: f64,
                   tags: Opt<Value<'js>>|
                   -> rquickjs::Result<()> {
-                let kind = parse_metric_kind(&cx, &kind)?;
+                let kind = parse_metric_kind(&kind).map_err(|e| Exception::throw_type(&cx, &e))?;
                 let tags = match opt_defined::<Object>(&cx, tags)? {
                     Some(obj) => string_pairs(&obj)?,
                     None => Vec::new(),
@@ -96,25 +95,11 @@ pub fn register<'js>(ctx: &Ctx<'js>, host: &HostCell) -> rquickjs::Result<()> {
         ),
     )?;
 
-    // Falls back to `tracing` when no host is attached so that module
-    // top-level `console.log` calls during instantiation still work.
     let h = host.clone();
     globals.set(
         "__loadr_log",
         Func::from(move |level: String, message: String| {
-            let level = parse_log_level(&level);
-            if h.with_host(|host| host.log(level, &message)).is_err() {
-                match level {
-                    ScriptLogLevel::Debug => {
-                        tracing::debug!(target: "loadr_js::script", "{message}")
-                    }
-                    ScriptLogLevel::Info => tracing::info!(target: "loadr_js::script", "{message}"),
-                    ScriptLogLevel::Warn => tracing::warn!(target: "loadr_js::script", "{message}"),
-                    ScriptLogLevel::Error => {
-                        tracing::error!(target: "loadr_js::script", "{message}")
-                    }
-                }
-            }
+            script_log(&h, &level, &message);
         }),
     )?;
 
@@ -279,9 +264,8 @@ pub fn register<'js>(ctx: &Ctx<'js>, host: &HostCell) -> rquickjs::Result<()> {
                   -> rquickjs::Result<String> {
                 let enc = opt_defined::<String>(&cx, enc)?;
                 let bytes = value_to_bytes(&cx, &data)?;
-                let digest =
-                    digest_bytes(&algo, &bytes).ok_or_else(|| throw_unknown_algo(&cx, &algo))?;
-                encode_digest(&cx, &digest, enc.as_deref())
+                encode_digest(&algo, digest_bytes(&algo, &bytes), enc.as_deref())
+                    .map_err(|e| Exception::throw_type(&cx, &e))
             },
         ),
     )?;
@@ -298,9 +282,8 @@ pub fn register<'js>(ctx: &Ctx<'js>, host: &HostCell) -> rquickjs::Result<()> {
                 let enc = opt_defined::<String>(&cx, enc)?;
                 let key = value_to_bytes(&cx, &secret)?;
                 let payload = value_to_bytes(&cx, &data)?;
-                let digest = hmac_bytes(&algo, &key, &payload)
-                    .ok_or_else(|| throw_unknown_algo(&cx, &algo))?;
-                encode_digest(&cx, &digest, enc.as_deref())
+                encode_digest(&algo, hmac_bytes(&algo, &key, &payload), enc.as_deref())
+                    .map_err(|e| Exception::throw_type(&cx, &e))
             },
         ),
     )?;
@@ -309,14 +292,7 @@ pub fn register<'js>(ctx: &Ctx<'js>, host: &HostCell) -> rquickjs::Result<()> {
         "__loadr_random_bytes",
         Func::from(
             move |cx: Ctx<'js>, n: f64| -> rquickjs::Result<TypedArray<'js, u8>> {
-                if !n.is_finite() || n < 0.0 || n > MAX_RANDOM_BYTES as f64 {
-                    return Err(Exception::throw_range(
-                        &cx,
-                        &format!("randomBytes size must be between 0 and {MAX_RANDOM_BYTES}"),
-                    ));
-                }
-                let mut buf = vec![0u8; n as usize];
-                rand::rng().fill_bytes(&mut buf);
+                let buf = random_bytes(n).map_err(|e| Exception::throw_range(&cx, &e))?;
                 TypedArray::new(cx.clone(), buf)
             },
         ),
@@ -336,8 +312,7 @@ pub fn register<'js>(ctx: &Ctx<'js>, host: &HostCell) -> rquickjs::Result<()> {
                   -> rquickjs::Result<String> {
                 let variant = opt_defined::<String>(&cx, variant)?;
                 let bytes = value_to_bytes(&cx, &data)?;
-                let engine = b64_engine(&cx, variant.as_deref())?;
-                Ok(engine.encode(bytes))
+                b64_encode(&bytes, variant.as_deref()).map_err(|e| Exception::throw_type(&cx, &e))
             },
         ),
     )?;
@@ -350,11 +325,7 @@ pub fn register<'js>(ctx: &Ctx<'js>, host: &HostCell) -> rquickjs::Result<()> {
                   variant: Opt<Value<'js>>|
                   -> rquickjs::Result<String> {
                 let variant = opt_defined::<String>(&cx, variant)?;
-                let engine = b64_engine(&cx, variant.as_deref())?;
-                let bytes = engine.decode(data.trim()).map_err(|e| {
-                    Exception::throw_type(&cx, &format!("invalid base64 input: {e}"))
-                })?;
-                Ok(String::from_utf8_lossy(&bytes).into_owned())
+                b64_decode(&data, variant.as_deref()).map_err(|e| Exception::throw_type(&cx, &e))
             },
         ),
     )?;
@@ -403,16 +374,29 @@ fn string_pairs(obj: &Object<'_>) -> rquickjs::Result<Vec<(String, String)>> {
     Ok(pairs)
 }
 
-fn parse_metric_kind<'js>(ctx: &Ctx<'js>, kind: &str) -> rquickjs::Result<MetricKind> {
+pub(crate) fn parse_metric_kind(kind: &str) -> Result<MetricKind, String> {
     match kind {
         "counter" => Ok(MetricKind::Counter),
         "gauge" => Ok(MetricKind::Gauge),
         "rate" => Ok(MetricKind::Rate),
         "trend" => Ok(MetricKind::Trend),
-        other => Err(Exception::throw_type(
-            ctx,
-            &format!("unknown metric kind `{other}` (expected counter, gauge, rate or trend)"),
+        other => Err(format!(
+            "unknown metric kind `{other}` (expected counter, gauge, rate or trend)"
         )),
+    }
+}
+
+/// Falls back to `tracing` when no host is attached so that module top-level
+/// `console.log` calls during instantiation still work.
+pub(crate) fn script_log(cell: &HostCell, level: &str, message: &str) {
+    let level = parse_log_level(level);
+    if cell.with_host(|host| host.log(level, message)).is_err() {
+        match level {
+            ScriptLogLevel::Debug => tracing::debug!(target: "loadr_js::script", "{message}"),
+            ScriptLogLevel::Info => tracing::info!(target: "loadr_js::script", "{message}"),
+            ScriptLogLevel::Warn => tracing::warn!(target: "loadr_js::script", "{message}"),
+            ScriptLogLevel::Error => tracing::error!(target: "loadr_js::script", "{message}"),
+        }
     }
 }
 
@@ -423,6 +407,14 @@ fn parse_log_level(level: &str) -> ScriptLogLevel {
         "error" => ScriptLogLevel::Error,
         _ => ScriptLogLevel::Info,
     }
+}
+
+pub(crate) const BAD_TIMEOUT: &str =
+    "timeout must be a number of milliseconds or a duration string like \"30s\"";
+
+/// Parse a duration string into milliseconds.
+pub(crate) fn duration_ms(text: &str) -> Result<f64, String> {
+    Ok(loadr_config::Dur::parse(text)?.as_duration().as_secs_f64() * 1000.0)
 }
 
 /// Parse a `timeout` request parameter: a number is milliseconds, a string is
@@ -436,14 +428,15 @@ fn parse_timeout<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<Op
     }
     if let Some(s) = value.as_string() {
         let text = s.to_string()?;
-        let dur = loadr_config::Dur::parse(&text).map_err(|e| Exception::throw_type(ctx, &e))?;
-        return Ok(Some(dur.as_duration().as_secs_f64() * 1000.0));
+        return duration_ms(&text)
+            .map(Some)
+            .map_err(|e| Exception::throw_type(ctx, &e));
     }
-    Err(Exception::throw_type(
-        ctx,
-        "timeout must be a number of milliseconds or a duration string like \"30s\"",
-    ))
+    Err(Exception::throw_type(ctx, BAD_TIMEOUT))
 }
+
+pub(crate) const BAD_BYTE: &str = "array elements must be byte values (0-255)";
+pub(crate) const NOT_BYTES: &str = "expected a string, byte array, Uint8Array or ArrayBuffer";
 
 /// Convert a JS value into raw bytes: strings (UTF-8), `Uint8Array`,
 /// `ArrayBuffer` and plain arrays of byte values are supported.
@@ -456,10 +449,7 @@ fn value_to_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<V
         for i in 0..array.len() {
             let n: f64 = array.get(i)?;
             if !(0.0..=255.0).contains(&n) {
-                return Err(Exception::throw_type(
-                    ctx,
-                    "array elements must be byte values (0-255)",
-                ));
+                return Err(Exception::throw_type(ctx, BAD_BYTE));
             }
             bytes.push(n as u8);
         }
@@ -477,10 +467,7 @@ fn value_to_bytes<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> rquickjs::Result<V
             }
         }
     }
-    Err(Exception::throw_type(
-        ctx,
-        "expected a string, byte array, Uint8Array or ArrayBuffer",
-    ))
+    Err(Exception::throw_type(ctx, NOT_BYTES))
 }
 
 fn response_to_js<'js>(ctx: &Ctx<'js>, resp: HostHttpResponse) -> rquickjs::Result<Object<'js>> {
@@ -522,15 +509,6 @@ fn response_to_js<'js>(ctx: &Ctx<'js>, resp: HostHttpResponse) -> rquickjs::Resu
     Ok(obj)
 }
 
-fn throw_unknown_algo(ctx: &Ctx<'_>, algo: &str) -> rquickjs::Error {
-    Exception::throw_type(
-        ctx,
-        &format!(
-            "unsupported hash algorithm `{algo}` (expected sha256, sha384, sha512, sha1 or md5)"
-        ),
-    )
-}
-
 pub(crate) fn digest_bytes(algo: &str, data: &[u8]) -> Option<Vec<u8>> {
     match algo {
         "sha256" => Some(Sha256::digest(data).to_vec()),
@@ -570,36 +548,57 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn encode_digest<'js>(
-    ctx: &Ctx<'js>,
-    bytes: &[u8],
+/// Encode a digest; `None` means `algo` was not recognised.
+pub(crate) fn encode_digest(
+    algo: &str,
+    digest: Option<Vec<u8>>,
     encoding: Option<&str>,
-) -> rquickjs::Result<String> {
+) -> Result<String, String> {
+    let bytes = digest.ok_or_else(|| {
+        format!(
+            "unsupported hash algorithm `{algo}` (expected sha256, sha384, sha512, sha1 or md5)"
+        )
+    })?;
     match encoding.unwrap_or("hex") {
-        "hex" => Ok(hex_encode(bytes)),
+        "hex" => Ok(hex_encode(&bytes)),
         "base64" => Ok(STANDARD.encode(bytes)),
-        other => Err(Exception::throw_type(
-            ctx,
-            &format!("unsupported output encoding `{other}` (expected \"hex\" or \"base64\")"),
+        other => Err(format!(
+            "unsupported output encoding `{other}` (expected \"hex\" or \"base64\")"
         )),
     }
 }
 
-fn b64_engine<'js>(
-    ctx: &Ctx<'js>,
-    variant: Option<&str>,
-) -> rquickjs::Result<&'static base64::engine::GeneralPurpose> {
+pub(crate) fn random_bytes(n: f64) -> Result<Vec<u8>, String> {
+    if !n.is_finite() || n < 0.0 || n > MAX_RANDOM_BYTES as f64 {
+        return Err(format!(
+            "randomBytes size must be between 0 and {MAX_RANDOM_BYTES}"
+        ));
+    }
+    let mut buf = vec![0u8; n as usize];
+    rand::rng().fill_bytes(&mut buf);
+    Ok(buf)
+}
+
+pub(crate) fn b64_encode(data: &[u8], variant: Option<&str>) -> Result<String, String> {
+    Ok(b64_engine(variant)?.encode(data))
+}
+
+pub(crate) fn b64_decode(data: &str, variant: Option<&str>) -> Result<String, String> {
+    let bytes = b64_engine(variant)?
+        .decode(data.trim())
+        .map_err(|e| format!("invalid base64 input: {e}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn b64_engine(variant: Option<&str>) -> Result<&'static base64::engine::GeneralPurpose, String> {
     match variant {
         // "s" is k6's "return a string" format flag; we always return strings.
         None | Some("std") | Some("s") => Ok(&STANDARD),
         Some("rawstd") => Ok(&STANDARD_NO_PAD),
         Some("url") => Ok(&URL_SAFE),
         Some("rawurl") => Ok(&URL_SAFE_NO_PAD),
-        Some(other) => Err(Exception::throw_type(
-            ctx,
-            &format!(
-                "unsupported base64 variant `{other}` (expected std, rawstd, url, rawurl or s)"
-            ),
+        Some(other) => Err(format!(
+            "unsupported base64 variant `{other}` (expected std, rawstd, url, rawurl or s)"
         )),
     }
 }

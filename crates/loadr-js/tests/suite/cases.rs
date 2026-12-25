@@ -1,4 +1,5 @@
-//! End-to-end tests for the QuickJS script engine, driven through a MockHost.
+// End-to-end script engine tests, driven through a MockHost. Included by
+// `quickjs.rs` and `v8.rs`, which each define `ENGINE`.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -169,6 +170,7 @@ fn engine(script: &str) -> JsEngine {
         script: Some(script.to_string()),
         timeout: None,
         memory_limit_mb: None,
+        engine: Some(ENGINE),
     };
     JsEngine::new(&config, Path::new(".")).expect("engine builds")
 }
@@ -701,6 +703,7 @@ fn unknown_import_is_a_clean_error() {
         script: Some("import x from 'left-pad';\nexport default function () {}".to_string()),
         timeout: None,
         memory_limit_mb: None,
+        engine: Some(ENGINE),
     };
     let err = JsEngine::new(&config, Path::new(".")).expect_err("unknown module");
     let text = err.to_string();
@@ -765,6 +768,7 @@ fn infinite_loop_times_out() {
         script: Some("export default function () { while (true) {} }".to_string()),
         timeout: Some(loadr_config::Dur::from_millis(200)),
         memory_limit_mb: None,
+        engine: Some(ENGINE),
     };
     let engine = JsEngine::new(&config, Path::new(".")).expect("engine");
     let mut vu = engine.instantiate().expect("instantiate");
@@ -789,6 +793,7 @@ fn runaway_allocation_errors() {
         ),
         timeout: Some(loadr_config::Dur::from_secs(10)),
         memory_limit_mb: Some(8),
+        engine: Some(ENGINE),
     };
     let engine = JsEngine::new(&config, Path::new(".")).expect("engine");
     let mut vu = engine.instantiate().expect("instantiate");

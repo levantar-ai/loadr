@@ -121,6 +121,7 @@ prost-reflect = { version = "0.16", features = ["serde"] }
 protox = "0.9"
 rusqlite = { version = "0.32", features = ["bundled"] }
 
+v8 = "158.1.0"
 rquickjs = { version = "0.12", features = ["loader", "array-buffer", "futures", "macro"] }
 
 wasmtime = { version = "45", default-features = false, features = ["runtime", "component-model", "cranelift", "parallel-compilation"] }

@@ -9,6 +9,7 @@ description = "Embedded JavaScript engine for loadr: isolated per-VU QuickJS run
 [dependencies]
 loadr-core = { workspace = true }
 loadr-config = { workspace = true }
+v8 = { workspace = true }
 rquickjs = { workspace = true, features = ["parallel"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -22,3 +23,6 @@ base64 = { workspace = true }
 rand = { workspace = true }
 uuid = { workspace = true }
 parking_lot = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

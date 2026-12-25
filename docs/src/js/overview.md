@@ -1,6 +1,6 @@
 # Embedded JavaScript overview
 
-loadr embeds a JavaScript engine (QuickJS) so dynamic logic lives next to the
+loadr embeds its JavaScript engines (QuickJS by default, or V8) so dynamic logic lives next to the
 declarative YAML. JS is usable three ways:
 
 ## 1. Inline expressions
@@ -34,6 +34,7 @@ js:
   file: ./script.js          # or  script: |  (inline source)
   timeout: 10s               # per-call wall-clock limit (default 10s)
   memory_limit_mb: 64        # per-VU heap limit (default 64)
+  engine: quickjs            # or v8 (default quickjs)
 ```
 
 The module is an ES module that imports loadr's built-in standard library:
@@ -50,12 +51,50 @@ export function beforeRequest(req) { /* around every YAML request */ return req;
 export function afterRequest(res) { /* ... */ }
 ```
 
+## Choosing an engine
+
+Both engines are compiled into the `loadr` binary and run the same scripts with
+the same standard library; there is nothing else to install.
+
+- `quickjs` (default) — a small interpreter with very little cost per VU. Best
+  for high VU counts and scripts that mostly wait on the network.
+- `v8` — JIT-compiled, and the only engine that can import your own files and
+  npm packages. Each VU uses more memory.
+
+### Importing files and npm packages (V8)
+
+```yaml
+js:
+  engine: v8
+  file: ./script.js
+```
+
+```js
+import { login } from './lib/auth.js';   // local file
+import users from './users.json';        // JSON
+import dayjs from 'dayjs';               // from node_modules
+```
+
+Run `npm install` next to the test to download packages; Node and npm are not
+needed to run it. ES modules, CommonJS (`require`), `package.json` `exports`
+and dynamic `import()` work as they do in Node, with these limits:
+
+- Node's own modules (`fs`, `net`, `node:crypto`, ...) and globals such as
+  `Buffer` and `setTimeout` do not exist, so packages that rely on them fail.
+- Imports may only read from the test's project (the closest directory with a
+  `package.json` below your home directory, or else the test's directory) and from
+  the `node_modules` of that directory and its parents.
+- Distributed runs send agents `js.file` but not what it imports. Bundle the
+  script into one file first, for example with
+  `npx esbuild script.js --bundle --format=esm --external:loadr --external:loadr/*`.
+
 ## Isolation & limits
 
 Every VU gets its **own** JS runtime and context — no shared mutable state
 between VUs (each VU is fully isolated). Each runtime enforces:
 
-- a heap limit (`memory_limit_mb`) — exceeding it throws;
+- a heap limit (`memory_limit_mb`) — exceeding it throws (on V8, `ArrayBuffer`
+  contents are not counted);
 - a wall-clock interrupt per call (`timeout`) — infinite loops are killed;
 - no filesystem or network access except through the provided APIs
   (`open()` is restricted to the test's directory).

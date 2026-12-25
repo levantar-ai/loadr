@@ -985,6 +985,7 @@ impl K6Converter {
                 script: Some(stripped_script(&self.original)),
                 timeout: None,
                 memory_limit_mb: None,
+                engine: None,
             });
         }
     }

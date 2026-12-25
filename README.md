@@ -167,7 +167,7 @@ decisions: [`ARCHITECTURE.md`](ARCHITECTURE.md).
 ```
 crates/loadr-core        engine: executors, VUs, metrics (HDR), thresholds
 crates/loadr-config      YAML schema, validation, ${...} interpolation
-crates/loadr-js          embedded QuickJS runtime + loadr scripting stdlib
+crates/loadr-js          embedded QuickJS and V8 runtimes + loadr scripting stdlib
 crates/loadr-protocols   HTTP/1.1+2, WebSocket, SSE, gRPC, GraphQL, TCP, UDP
 crates/loadr-outputs     JSONL, CSV, Prometheus, InfluxDB, OTLP, StatsD
 crates/loadr-plugin-api  WASM (WIT) + native (abi_stable) plugin SDK

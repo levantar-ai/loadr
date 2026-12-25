@@ -1998,6 +1998,20 @@ pub struct JsConfig {
     /// JS heap limit in MiB per VU runtime (default `64`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_limit_mb: Option<u64>,
+    /// JS engine to run scripts on (default `quickjs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<JsRuntime>,
+}
+
+/// Which embedded JavaScript engine executes scripts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JsRuntime {
+    /// Tiny interpreter: cheapest per VU, best for high VU counts.
+    #[default]
+    Quickjs,
+    /// JIT-compiled: for CPU-heavy scripts; costs more memory per VU.
+    V8,
 }
 
 /// Metric output/exporter configuration.

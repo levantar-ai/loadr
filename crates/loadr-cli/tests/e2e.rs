@@ -535,4 +535,51 @@ thresholds:
         instances.len() >= 2,
         "expected both agents in series tags, got {instances:?}"
     );
+
+    // The script's imports travel from here to the agents, including packages
+    // installed above the plan; this one exceeds gRPC's default 4 MiB.
+    let load = dir.path().join("project/load");
+    for (path, content) in [
+        ("lib/two.js", "export default 2;".to_string()),
+        (
+            "script.js",
+            "import two from './lib/two.js'; import three from 'three';
+             export default function () {
+               if (two + three !== 5) throw new Error('wrong files');
+               check(null, { shipped: () => true });
+             }"
+            .to_string(),
+        ),
+        (
+            "../node_modules/three/index.js",
+            format!("/*{}*/ module.exports = 3;", "x".repeat(5 << 20)),
+        ),
+    ] {
+        let path = load.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, content).expect("write");
+    }
+    let test = write_test(
+        &load,
+        "npm.yaml",
+        r#"
+name: e2e-distributed-npm
+js: { engine: v8, file: ./script.js }
+scenarios:
+  s: { executor: shared-iterations, vus: 2, iterations: 4, exec: default }
+thresholds:
+  checks: [ "count==4" ]
+"#,
+    );
+    let run = Command::new(BIN)
+        .args(["run", "--controller", &ui_addr])
+        .arg(&test)
+        .output()
+        .expect("remote run");
+    assert!(
+        run.status.success(),
+        "distributed npm run failed.\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
 }

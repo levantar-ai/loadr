@@ -153,6 +153,10 @@ impl Agent {
     }
 }
 
+/// Assignments carry the test's data files and npm packages; gRPC's default
+/// limit is 4 MiB.
+const MAX_ASSIGNMENT_SIZE: usize = 64 * 1024 * 1024;
+
 fn build_endpoint(config: &AgentConfig) -> Result<Endpoint, AgentError> {
     let mut endpoint = Channel::from_shared(config.controller_addr.clone())
         .map_err(|e| AgentError::Config(format!("invalid controller address: {e}")))?
@@ -192,7 +196,8 @@ async fn run_session(
     uplink_rx: &mut mpsc::Receiver<pb::AgentMessage>,
     shutdown: &CancellationToken,
 ) -> Result<SessionEnd, AgentError> {
-    let mut client = CoordinationClient::new(channel);
+    let mut client =
+        CoordinationClient::new(channel).max_decoding_message_size(MAX_ASSIGNMENT_SIZE);
     let (tx, rx) = mpsc::channel::<pb::AgentMessage>(64);
 
     // Queue Register before opening the stream: the controller only answers

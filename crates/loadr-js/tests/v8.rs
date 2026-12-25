@@ -232,3 +232,144 @@ fn import_failures_say_why() {
     }
     std::fs::remove_file(outside).expect("clean up");
 }
+
+fn eval_all(cases: &[(&str, serde_json::Value)]) {
+    let mut vu = engine("").instantiate().expect("instantiate");
+    for (code, expected) in cases {
+        let result = vu.eval(&mut MockHost::new(), code);
+        assert_eq!(&result.expect(code), expected, "{code}");
+    }
+}
+
+#[test]
+fn timers_fire_in_order_while_a_promise_is_awaited() {
+    let engine = engine_with(
+        "await new Promise((r) => setTimeout(r, 1));
+         export async function order() {
+           const seen = [];
+           const later = (ms, v) => new Promise((r) => setTimeout(() => r(seen.push(v)), ms));
+           const every = setInterval(() => seen.push('i'), 8);
+           clearTimeout(setTimeout(() => seen.push('cancelled'), 1));
+           await Promise.all([later(30, 'c'), later(1, 'a'), later(2, 'b')]);
+           clearInterval(every);
+           return seen;
+         }
+         export async function long() { await new Promise((r) => setTimeout(r, 60000)); }
+         export function leave() { setTimeout(() => { throw new Error('stale'); }, 0); }
+         export async function fails() {
+           setTimeout(() => { throw new Error('in timer'); }, 0);
+           await new Promise(() => {});
+         }",
+        500,
+        64,
+    );
+    let mut vu = engine.instantiate().expect("instantiate");
+    let mut host = MockHost::new();
+    let seen = vu.call_function(&mut host, "order", &[]).expect("order");
+    let seen: Vec<&str> = seen
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(&seen[..2], ["a", "b"]);
+    assert_eq!(seen.last(), Some(&"c"));
+    assert!(seen.contains(&"i"), "{seen:?}");
+
+    let started = std::time::Instant::now();
+    let long = vu.call_function(&mut host, "long", &[]);
+    assert!(matches!(long, Err(ScriptError::Timeout(_))), "{long:?}");
+    assert!(started.elapsed().as_secs() < 5);
+
+    let fails = vu.call_function(&mut host, "fails", &[]);
+    assert!(
+        matches!(&fails, Err(ScriptError::Exception(m)) if m.contains("in timer")),
+        "{fails:?}"
+    );
+    // A timer left behind by one call does not leak into the next.
+    vu.call_function(&mut host, "leave", &[]).expect("leave");
+    vu.call_function(&mut host, "order", &[]).expect("order");
+}
+
+#[test]
+fn buffer_and_text_encoding() {
+    eval_all(&[
+        ("Buffer.from('héllo').toString('base64')", json!("aMOpbGxv")),
+        ("Buffer.from('aMOpbGxv', 'base64').toString()", json!("héllo")),
+        (
+            "Buffer.concat([Buffer.from('ff', 'hex'), Buffer.alloc(1)]).length",
+            json!(2),
+        ),
+        ("Buffer.from('a') instanceof Uint8Array", json!(true)),
+        ("[...new TextEncoder().encode('é')]", json!([195, 169])),
+        (
+            "new TextDecoder().decode(new Uint8Array([0xef, 0xbb, 0xbf, 195, 169]))",
+            json!("é"),
+        ),
+        (
+            "(() => { try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([255])); }
+               catch (e) { return e.name; } })()",
+            json!("TypeError"),
+        ),
+    ]);
+}
+
+#[test]
+fn urls_and_events() {
+    eval_all(&[
+        (
+            "(() => { const u = new URL('../b?x=1#h', 'https://u:p@Example.com:8443/a/c/');
+               const q = u.searchParams; q.append('y', 'a b'); q.set('x', '2');
+               return [u.href, u.host, u.port, u.origin, u.hash]; })()",
+            json!([
+                "https://u:p@example.com:8443/a/b?x=2&y=a+b#h",
+                "example.com:8443",
+                "8443",
+                "https://example.com:8443",
+                "#h"
+            ]),
+        ),
+        (
+            "(() => { const u = new URL('http://h/?a=1'); const q = u.searchParams;
+               u.search = '?a=2&a=3'; u.pathname = '/p q'; return [q.getAll('a'), `${u}`]; })()",
+            json!([["2", "3"], "http://h/p%20q?a=2&a=3"]),
+        ),
+        (
+            "[...new URLSearchParams({ a: 1, b: '&' })].concat([`${new URLSearchParams([['k', 'é']])}`])",
+            json!([["a", "1"], ["b", "&"], "k=%C3%A9"]),
+        ),
+        ("[URL.canParse('nope'), URL.canParse('a:b')]", json!([false, true])),
+        (
+            "(() => { let n = 0; const t = new EventTarget(); const add = () => n++;
+               t.addEventListener('x', add); t.addEventListener('x', add);
+               t.addEventListener('x', { handleEvent: (e) => (n += e.type.length * 10) }, { once: true });
+               t.dispatchEvent(new Event('x')); t.dispatchEvent(new Event('x')); return n; })()",
+            json!(12),
+        ),
+    ]);
+}
+
+#[test]
+fn node_buffer_can_be_imported_and_required() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("c.cjs"),
+        "module.exports = require('node:buffer').Buffer;",
+    )
+    .expect("write");
+    let config = loadr_config::JsConfig {
+        file: None,
+        script: Some(
+            "import { Buffer as A } from 'buffer'; import B from './c.cjs';
+             export const same = () => A === B && A === globalThis.Buffer;"
+                .to_string(),
+        ),
+        timeout: None,
+        memory_limit_mb: None,
+        engine: Some(ENGINE),
+    };
+    let engine = JsEngine::new(&config, dir.path()).expect("engine");
+    let mut vu = engine.instantiate().expect("instantiate");
+    let same = vu.call_function(&mut MockHost::new(), "same", &[]);
+    assert_eq!(same.expect("same"), json!(true));
+}

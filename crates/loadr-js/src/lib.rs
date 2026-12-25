@@ -19,6 +19,7 @@ mod globals;
 mod host_bridge;
 mod modules;
 mod node_resolve;
+mod ship;
 mod v8_engine;
 
 use std::collections::HashSet;
@@ -38,6 +39,8 @@ use rquickjs::{
 };
 
 use host_bridge::HostCell;
+
+pub use ship::imported_files;
 
 /// JS prelude evaluated in every context before the user module.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -68,6 +71,15 @@ pub struct JsEngine {
     resolver: Arc<node_resolve::Resolver>,
 }
 
+/// Resolver for the imports of the script in `config`.
+fn resolver(config: &JsConfig, base_dir: &Path) -> node_resolve::Resolver {
+    let entry = match &config.file {
+        Some(file) if config.script.is_none() => base_dir.join(file),
+        _ => base_dir.join("test.js"),
+    };
+    node_resolve::Resolver::new(entry.parent().unwrap_or(base_dir), base_dir)
+}
+
 impl JsEngine {
     /// Load the module source from `config` (inline `script` wins over
     /// `file`, which is resolved relative to `base_dir`), validate that it
@@ -86,12 +98,6 @@ impl JsEngine {
         let memory_limit =
             usize::try_from(memory_limit_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
 
-        let entry_dir = match &config.file {
-            Some(file) if config.script.is_none() => base_dir.join(file),
-            _ => base_dir.join("test.js"),
-        };
-        let entry_dir = entry_dir.parent().unwrap_or(base_dir);
-
         let mut engine = JsEngine {
             source,
             module_name,
@@ -99,7 +105,7 @@ impl JsEngine {
             memory_limit,
             functions: HashSet::new(),
             runtime: config.engine.unwrap_or_default(),
-            resolver: Arc::new(node_resolve::Resolver::new(entry_dir, base_dir)),
+            resolver: Arc::new(resolver(config, base_dir)),
         };
         // Validate the module by instantiating once; this compiles the source,
         // runs top-level code and collects the exported function names.

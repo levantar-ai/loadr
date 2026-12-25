@@ -79,14 +79,19 @@ Run `npm install` next to the test to download packages; Node and npm are not
 needed to run it. ES modules, CommonJS (`require`), `package.json` `exports`
 and dynamic `import()` work as they do in Node, with these limits:
 
-- Node's own modules (`fs`, `net`, `node:crypto`, ...) and globals such as
-  `Buffer` and `setTimeout` do not exist, so packages that rely on them fail.
+- Of Node's own modules only `buffer` exists; packages that need others (`fs`,
+  `net`, `node:crypto`, ...) fail to load.
+- These globals are provided: `Buffer`, `URL`, `URLSearchParams`, `TextEncoder`,
+  `TextDecoder` (UTF-8 only), `Event`, `EventTarget`, `queueMicrotask`,
+  `setTimeout`, `setInterval`, `setImmediate` and their `clear` functions.
+- Timers fire while loadr waits for a promise your function returned, and count
+  towards `timeout`. Any still waiting when the function finishes are dropped.
 - Imports may only read from the test's project (the closest directory with a
   `package.json` below your home directory, or else the test's directory) and from
   the `node_modules` of that directory and its parents.
-- Distributed runs send agents `js.file` but not what it imports. Bundle the
-  script into one file first, for example with
-  `npx esbuild script.js --bundle --format=esm --external:loadr --external:loadr/*`.
+- [Distributed runs](../distributed/controller-agents.md#data-files) send agents
+  everything the script imports by a literal name; `require(someVariable)` is not
+  found.
 
 ## Isolation & limits
 

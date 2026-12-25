@@ -1,11 +1,13 @@
 //! REST API handlers under `/api`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use loadr_config::{ConfigError, Diagnostic, LoadOptions};
 use serde_json::{json, Value};
 
@@ -50,7 +52,13 @@ pub(crate) struct StartRunBody {
     pub name: Option<String>,
     pub yaml: String,
     pub env: Option<String>,
+    /// Files the plan references: relative path -> base64 content.
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
 }
+
+/// Largest accepted `POST /api/runs` body: the files are sent along.
+pub(crate) const MAX_START_BODY: usize = 64 * 1024 * 1024;
 
 pub(crate) async fn start_run(
     State(state): State<Arc<AppState>>,
@@ -68,9 +76,16 @@ pub(crate) async fn start_run(
     if let Err(e) = loadr_config::load_str(&body.yaml, &opts) {
         return Err(ApiError::Unprocessable(config_error_diagnostics(e)));
     }
+    let mut files = BTreeMap::new();
+    for (path, content) in body.files {
+        let content = BASE64_STANDARD
+            .decode(content)
+            .map_err(|e| ApiError::Bad(format!("file `{path}` is not valid base64: {e}")))?;
+        files.insert(path, content);
+    }
     let run_id = state
         .backend
-        .start_test(body.name, body.yaml, body.env)
+        .start_test(body.name, body.yaml, body.env, files)
         .await
         .map_err(ApiError::Bad)?;
     Ok((StatusCode::CREATED, Json(json!({ "run_id": run_id }))))

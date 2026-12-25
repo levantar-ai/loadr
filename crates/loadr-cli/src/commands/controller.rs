@@ -1,6 +1,7 @@
 //! `loadr controller` — the distributed-mode control plane: coordination gRPC
 //! server + management web UI + optional Prometheus endpoint.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -159,39 +160,48 @@ impl ControllerBackend {
     fn tests_dir(&self) -> PathBuf {
         self.storage_dir.join("tests")
     }
+}
 
-    /// Gather files a plan references, reading from the controller's disk
-    /// (tests dir first, then storage dir) so agents receive them.
-    fn collect_files(&self, plan: &loadr_config::TestPlan) -> Vec<(String, Vec<u8>)> {
-        let mut wanted: Vec<String> = Vec::new();
-        for source in plan.data.values() {
-            if let loadr_config::DataSource::Csv { path, .. } = source {
-                wanted.push(path.display().to_string());
-            }
+/// Read the files a plan references, imports of its script included, as (path
+/// relative to the plan, content). `bases` are tried in order; files that are
+/// in none of them, or outside, are left for the agent to report.
+pub(crate) fn collect_files(
+    plan: &loadr_config::TestPlan,
+    bases: &[PathBuf],
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut wanted: Vec<String> = Vec::new();
+    for source in plan.data.values() {
+        if let loadr_config::DataSource::Csv { path, .. } = source {
+            wanted.push(path.display().to_string());
         }
-        if let Some(js) = &plan.js {
-            if let Some(file) = &js.file {
-                wanted.push(file.display().to_string());
-            }
-        }
-        for scenario in plan.scenarios.values() {
-            collect_step_files(&scenario.flow, &mut wanted);
-        }
-        let mut out = Vec::new();
-        for rel in wanted {
-            if rel.starts_with('/') || rel.contains("..") {
-                continue;
-            }
-            for base in [self.tests_dir(), self.storage_dir.clone()] {
-                let candidate = base.join(&rel);
-                if let Ok(content) = std::fs::read(&candidate) {
-                    out.push((rel.clone(), content));
-                    break;
-                }
-            }
-        }
-        out
     }
+    let mut out = BTreeMap::new();
+    if let Some(js) = &plan.js {
+        let has_script = |base: &&PathBuf| js.file.as_ref().is_none_or(|f| base.join(f).is_file());
+        if let Some(base) = bases.iter().find(has_script) {
+            out = loadr_js::imported_files(js, base)?;
+        }
+        if let Some(file) = &js.file {
+            wanted.push(file.display().to_string());
+        }
+    }
+    for scenario in plan.scenarios.values() {
+        collect_step_files(&scenario.flow, &mut wanted);
+    }
+    for rel in wanted {
+        // Agents only accept plain relative paths, so drop any leading `./`.
+        let rel = rel.trim_start_matches("./");
+        if rel.starts_with('/') || rel.contains("..") {
+            continue;
+        }
+        if let Some(content) = bases
+            .iter()
+            .find_map(|base| std::fs::read(base.join(rel)).ok())
+        {
+            out.insert(rel.to_string(), content);
+        }
+    }
+    Ok(out)
 }
 
 fn collect_step_files(steps: &[loadr_config::Step], wanted: &mut Vec<String>) {
@@ -222,17 +232,20 @@ impl loadr_plugin_webui::UiBackend for ControllerBackend {
         name: Option<String>,
         yaml: String,
         env: Option<String>,
+        uploaded: BTreeMap<String, Vec<u8>>,
     ) -> Result<String, String> {
         let loaded = loadr_config::load_str(&yaml, &loadr_config::LoadOptions::new())
             .map_err(|e| e.to_string())?;
-        let files = self.collect_files(&loaded.plan);
+        let bases = [self.tests_dir(), self.storage_dir.clone()];
+        let mut files = collect_files(&loaded.plan, &bases)?;
+        files.extend(uploaded);
         self.controller
             .submit(
                 yaml,
                 loadr_agent::SubmitOptions {
                     env,
                     name,
-                    files,
+                    files: files.into_iter().collect(),
                     agent_filter: None,
                     on_agent_loss: Default::default(),
                     start_barrier: std::time::Duration::from_secs(2),

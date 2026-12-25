@@ -15,6 +15,7 @@ use loadr_core::error::ScriptError;
 use loadr_core::script::{HostHttpRequest, HostHttpResponse, ScriptHost, VuScript};
 use parking_lot::Mutex;
 use serde_json::json;
+use url::{form_urlencoded, quirks, Url};
 
 use crate::globals;
 use crate::host_bridge::HostCell;
@@ -192,6 +193,7 @@ impl VuScript for V8VuScript {
         run_guarded(&self.isolate, &self.watch, self.timeout, |isolate| {
             v8::scope_with_context!(let scope, isolate, &self.context);
             v8::tc_scope!(let tc, scope);
+            call_global(tc, "__loadr_drop_timers");
             let exports = v8::Local::new(tc, &self.exports);
             let returned = (|| {
                 let key = v8::String::new(tc, name)?;
@@ -221,6 +223,7 @@ impl VuScript for V8VuScript {
         run_guarded(&self.isolate, &self.watch, self.timeout, |isolate| {
             v8::scope_with_context!(let scope, isolate, &self.context);
             v8::tc_scope!(let tc, scope);
+            call_global(tc, "__loadr_drop_timers");
             // First try the snippet as a single expression so its value is
             // returned; fall back to statement form if it does not parse.
             let mut script = compile(
@@ -300,6 +303,7 @@ fn init_module<'s>(
             global.set(scope, key.into(), function.into())?;
         }
         compile(scope, crate::PRELUDE)?.run(scope)?;
+        compile(scope, include_str!("web_globals.js"))?.run(scope)?;
         compile(scope, include_str!("require.js"))?.run(scope)?;
         let module = load_module(scope, name, source)?;
         module.instantiate_module(scope, resolve_module)?;
@@ -309,6 +313,9 @@ fn init_module<'s>(
         return Ok(None);
     };
     if let Ok(promise) = v8::Local::<v8::Promise>::try_from(promise) {
+        if run_timers(scope, promise).is_none() {
+            return Ok(None);
+        }
         match promise.state() {
             v8::PromiseState::Fulfilled => {}
             v8::PromiseState::Rejected => {
@@ -338,6 +345,25 @@ fn init_module<'s>(
     })())
 }
 
+fn call_global<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Option<Value<'s>> {
+    let global = scope.get_current_context().global(scope);
+    let key = v8::String::new(scope, name)?;
+    let function: v8::Local<v8::Function> = global.get(scope, key.into())?.try_into().ok()?;
+    function.call(scope, global.into(), &[])
+}
+
+/// Fire timers until `promise` settles or none are left. V8 drains the
+/// microtask queue after each. `None` means a JS exception is pending.
+fn run_timers(scope: &mut v8::PinScope<'_, '_>, promise: v8::Local<'_, v8::Promise>) -> Option<()> {
+    while promise.state() == v8::PromiseState::Pending {
+        v8::scope!(let scope, scope);
+        if !call_global(scope, "__loadr_next_timer")?.is_true() {
+            break;
+        }
+    }
+    Some(())
+}
+
 fn compile<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     source: &str,
@@ -361,6 +387,10 @@ fn compile_module<'s>(
 // ---------------------------------------------------------------------------
 // imports
 // ---------------------------------------------------------------------------
+
+/// The one Node.js module that is provided, see `web_globals.js`.
+const NODE_BUFFER: &str =
+    "const m = __loadr_node_buffer(); export default m; export const { Buffer } = m;";
 
 /// Every module a VU has loaded, kept in an isolate slot. Modules are keyed by
 /// built-in name or absolute path.
@@ -417,7 +447,10 @@ fn import(
     specifier: &str,
     referrer: &str,
 ) -> Result<String, Thrown> {
-    let builtin = modules::builtin_source(specifier);
+    let builtin = match specifier {
+        "buffer" | "node:buffer" => Some(NODE_BUFFER),
+        _ => modules::builtin_source(specifier),
+    };
     let key = match builtin {
         Some(_) => specifier.to_string(),
         None => resolve_path(scope, specifier, referrer, false)?,
@@ -569,8 +602,8 @@ fn import_dynamically<'s>(
 // results & errors
 // ---------------------------------------------------------------------------
 
-/// Resolve a returned value (unwrapping a settled promise) to JSON. V8 has
-/// already drained the microtask queue when the outermost call returned.
+/// Resolve a returned value (waiting for a promise) to JSON. V8 has already
+/// drained the microtask queue when the outermost call returned.
 fn settle(
     tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
     value: Value<'_>,
@@ -581,6 +614,12 @@ fn settle(
     }
     let mut value = v8::Local::new(tc, value);
     if let Ok(promise) = v8::Local::<v8::Promise>::try_from(value) {
+        if run_timers(tc, promise).is_none() {
+            return Err(caught(tc));
+        }
+        if tc.is_execution_terminating() {
+            return Err(terminated());
+        }
         value = promise.result_if_settled(tc)?;
     }
     js_to_json(tc, value).map_err(|_| caught(tc))
@@ -604,7 +643,7 @@ impl<'s> SettledResult<'s> for v8::Local<'_, v8::Promise> {
             }
             v8::PromiseState::Pending => Err(ScriptError::Runtime(
                 "async result is still pending: the returned promise never resolved \
-                 (only promise chains that complete without external I/O are supported)"
+                 (only timers and promise chains without external I/O are supported)"
                     .to_string(),
             )),
         }
@@ -837,6 +876,14 @@ const NATIVES: &[&str] = &[
     "__loadr_b64decode",
     "__loadr_resolve",
     "__loadr_read",
+    "__loadr_pause",
+    "__loadr_buffer_source",
+    "__loadr_utf8_encode",
+    "__loadr_utf8_decode",
+    "__loadr_query_parse",
+    "__loadr_query_format",
+    "__loadr_url_parse",
+    "__loadr_url_set",
 ];
 
 fn call_native<'s>(
@@ -1005,9 +1052,100 @@ fn native<'s>(
             let path = resolve_path(scope, &path, &path, true)?;
             return string(scope, &read_module(&path)?);
         }
+        "__loadr_pause" => {
+            let ms = args.get(0).number_value(scope).ok_or(Thrown::Pending)?;
+            // `clamp` passes NaN through, `as` turns it into 0.
+            std::thread::sleep(Duration::from_millis(ms.clamp(0.0, 50.0) as u64));
+        }
+        "__loadr_buffer_source" => return string(scope, include_str!("vendor/buffer.js")),
+        "__loadr_utf8_encode" => {
+            let text = to_string(scope, args.get(0))?;
+            return from_bytes(scope, text.into_bytes());
+        }
+        "__loadr_utf8_decode" => {
+            let bytes = to_bytes(scope, args.get(0))?;
+            let text = String::from_utf8_lossy(&bytes);
+            if args.get(1).is_true() && matches!(text, std::borrow::Cow::Owned(_)) {
+                return Err(Thrown::Type("the data is not valid utf-8".to_string()));
+            }
+            return string(scope, &text);
+        }
+        "__loadr_query_parse" => {
+            let query = to_string(scope, args.get(0))?;
+            let pairs: Vec<_> = form_urlencoded::parse(query.as_bytes()).collect();
+            return json_to_js(scope, &json!(pairs));
+        }
+        "__loadr_query_format" => {
+            let pairs = js_to_json(scope, args.get(0))?;
+            let pairs: Vec<(String, String)> = serde_json::from_value(pairs).unwrap_or_default();
+            let query = form_urlencoded::Serializer::new(String::new())
+                .extend_pairs(pairs)
+                .finish();
+            return string(scope, &query);
+        }
+        "__loadr_url_parse" => {
+            let text = to_string(scope, args.get(0))?;
+            let base = opt_string(scope, args.get(1))?;
+            let url = match base {
+                Some(base) => Url::parse(&base).and_then(|base| base.join(&text)),
+                None => Url::parse(&text),
+            };
+            let url = url.map_err(|e| Thrown::Type(format!("Invalid URL '{text}': {e}")))?;
+            return json_to_js(scope, &url_parts(&url));
+        }
+        "__loadr_url_set" => {
+            let href = to_string(scope, args.get(0))?;
+            let part = to_string(scope, args.get(1))?;
+            let value = to_string(scope, args.get(2))?;
+            let invalid = |e| Thrown::Type(format!("Invalid URL: {e}"));
+            let mut url = Url::parse(&href).map_err(invalid)?;
+            // The web's setters ignore values that do not fit, except `href`.
+            let _ = match part.as_str() {
+                "href" => {
+                    url = Url::parse(&value).map_err(invalid)?;
+                    Ok(())
+                }
+                "protocol" => quirks::set_protocol(&mut url, &value),
+                "username" => quirks::set_username(&mut url, &value),
+                "password" => quirks::set_password(&mut url, &value),
+                "host" => quirks::set_host(&mut url, &value),
+                "hostname" => quirks::set_hostname(&mut url, &value),
+                "port" => quirks::set_port(&mut url, &value),
+                "pathname" => {
+                    quirks::set_pathname(&mut url, &value);
+                    Ok(())
+                }
+                "search" => {
+                    quirks::set_search(&mut url, &value);
+                    Ok(())
+                }
+                "hash" => {
+                    quirks::set_hash(&mut url, &value);
+                    Ok(())
+                }
+                _ => Err(()),
+            };
+            return json_to_js(scope, &url_parts(&url));
+        }
         other => return Err(Thrown::Error(format!("unknown native function {other}"))),
     }
     Ok(v8::undefined(scope).into())
+}
+
+fn url_parts(url: &Url) -> serde_json::Value {
+    json!({
+        "href": quirks::href(url),
+        "origin": quirks::origin(url),
+        "protocol": quirks::protocol(url),
+        "username": quirks::username(url),
+        "password": quirks::password(url),
+        "host": quirks::host(url),
+        "hostname": quirks::hostname(url),
+        "port": quirks::port(url),
+        "pathname": quirks::pathname(url),
+        "search": quirks::search(url),
+        "hash": quirks::hash(url),
+    })
 }
 
 fn http_request<'s>(

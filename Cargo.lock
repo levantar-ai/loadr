@@ -3215,6 +3215,7 @@ dependencies = [
  "md-5 0.11.0",
  "parking_lot",
  "rand 0.10.1",
+ "regex",
  "rquickjs",
  "serde",
  "serde_json",
@@ -3223,6 +3224,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tracing",
+ "url",
  "uuid",
  "v8",
 ]

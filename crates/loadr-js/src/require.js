@@ -24,7 +24,10 @@
         const run = (0, eval)(
           `(function (exports, require, module, __filename, __dirname) {${source}\n})\n//# sourceURL=${path}`
         );
-        const require = (name) => load(__loadr_resolve(String(name), path));
+        const require = (name) =>
+          /^(node:)?buffer$/.test(name)
+            ? __loadr_node_buffer()
+            : load(__loadr_resolve(String(name), path));
         const dir = path.replace(/[\\/][^\\/]*$/, "");
         run.call(module.exports, module.exports, require, module, path, dir);
       }

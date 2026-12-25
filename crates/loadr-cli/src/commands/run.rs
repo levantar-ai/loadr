@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use clap::Args;
 use owo_colors::OwoColorize;
 
@@ -462,10 +463,22 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
     };
     let client = crate::commands::controller::http_client();
 
+    let mut load_opts = loadr_config::LoadOptions::new();
+    load_opts.env = args.env.clone();
+    let plan = loadr_config::load_str(&yaml, &load_opts)?.plan;
+    let dir = args.test.parent().unwrap_or(Path::new("")).join(".");
+    let files = crate::commands::controller::collect_files(&plan, &[dir])
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let files: std::collections::BTreeMap<_, _> = files
+        .into_iter()
+        .map(|(path, content)| (path, BASE64_STANDARD.encode(content)))
+        .collect();
+
     let body = serde_json::json!({
         "name": args.test.file_stem().and_then(|s| s.to_str()),
         "yaml": yaml,
         "env": args.env,
+        "files": files,
     });
     let resp = crate::commands::controller::http_json(
         &client,
@@ -544,6 +557,7 @@ impl loadr_plugin_webui::UiBackend for SingleRunBackend {
         _name: Option<String>,
         _yaml: String,
         _env: Option<String>,
+        _files: std::collections::BTreeMap<String, Vec<u8>>,
     ) -> Result<String, String> {
         Err("this UI is attached to a single `loadr run` invocation; use `loadr controller` to launch tests from the UI".into())
     }

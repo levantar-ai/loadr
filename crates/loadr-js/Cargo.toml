@@ -23,6 +23,8 @@ base64 = { workspace = true }
 rand = { workspace = true }
 uuid = { workspace = true }
 parking_lot = { workspace = true }
+regex = { workspace = true }
+url = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -8,7 +8,7 @@
 //! closure so this crate never decides which protocols or script engines are
 //! wired in.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -138,7 +138,11 @@ impl UiBackend for LocalBackend {
         name: Option<String>,
         yaml: String,
         env: Option<String>,
+        files: BTreeMap<String, Vec<u8>>,
     ) -> Result<String, String> {
+        if !files.is_empty() {
+            tracing::warn!("uploaded files are ignored, only `loadr controller` accepts them");
+        }
         let opts = LoadOptions {
             env,
             check_files: false,

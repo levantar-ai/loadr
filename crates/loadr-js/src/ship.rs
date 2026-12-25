@@ -16,6 +16,21 @@ static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"\b(from|import|require)\s*\(?\s*["']([^"'\n]+)["']"#).expect("valid regex")
 });
 
+/// The engine for a script: the configured one, else V8 if the script imports
+/// anything besides loadr's own modules, which QuickJS cannot do.
+pub fn runtime(config: &JsConfig, source: &str) -> JsRuntime {
+    config.engine.unwrap_or_else(|| {
+        let imports_more = IMPORT
+            .captures_iter(source)
+            .any(|import| modules::builtin_source(&import[2]).is_none());
+        if imports_more {
+            JsRuntime::V8
+        } else {
+            JsRuntime::default()
+        }
+    })
+}
+
 /// Everything the script in `config` imports from disk, directly or not, as
 /// (path relative to `base_dir`, content). The entry file is not included.
 ///
@@ -28,9 +43,6 @@ pub fn imported_files(
     base_dir: &Path,
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let mut files = BTreeMap::new();
-    if config.engine != Some(JsRuntime::V8) {
-        return Ok(files);
-    }
     let base = base_dir
         .canonicalize()
         .map_err(|e| format!("cannot open {}: {e}", base_dir.display()))?;
@@ -40,6 +52,10 @@ pub fn imported_files(
         (None, Some(file)) => read(&base.join(file))?,
         (None, None) => return Ok(files),
     };
+
+    if runtime(config, &String::from_utf8_lossy(&entry)) != JsRuntime::V8 {
+        return Ok(files);
+    }
 
     let mut seen = HashSet::new();
     // The entry's imports are relative to the resolver's entry directory.

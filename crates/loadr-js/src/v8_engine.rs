@@ -6,9 +6,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once, Weak};
+use std::sync::{Arc, LazyLock, Once, Weak};
 use std::time::{Duration, Instant};
 
 use loadr_core::error::ScriptError;
@@ -17,10 +16,13 @@ use parking_lot::Mutex;
 use serde_json::json;
 use url::{form_urlencoded, quirks, Url};
 
+use crate::devtools::{Attached, DevTools};
 use crate::globals;
 use crate::host_bridge::HostCell;
 use crate::modules;
-use crate::node_resolve::{self, Format, Resolver};
+use crate::node_resolve::Resolver;
+use crate::signing;
+use crate::source::Source;
 
 /// How often the watchdog looks for calls past their deadline.
 const WATCHDOG_TICK: Duration = Duration::from_millis(10);
@@ -28,6 +30,16 @@ const WATCHDOG_TICK: Duration = Duration::from_millis(10);
 /// Extra heap granted once a VU hits its limit, so V8 can unwind the script
 /// instead of aborting the whole process. Larger than any single V8 allocation.
 const OOM_HEADROOM: usize = 2 << 30;
+
+/// Run in every context before the user's module.
+static PRELUDE: LazyLock<[(&str, Source); 4]> = LazyLock::new(|| {
+    [
+        ("loadr:prelude", Source::new(crate::PRELUDE)),
+        ("loadr:web", Source::new(include_str!("web_globals.js"))),
+        ("loadr:node", Source::new(include_str!("node_modules.js"))),
+        ("loadr:require", Source::new(include_str!("require.js"))),
+    ]
+});
 
 type Value<'s> = v8::Local<'s, v8::Value>;
 
@@ -94,6 +106,9 @@ fn init_v8() {
         // compiled code, which defeats both limits. Covered by the test
         // `vu_survives_timeout_and_out_of_memory`; retry when bumping `v8`.
         v8::V8::set_flags_from_string("--no-concurrent-osr");
+        // The nursery defaults to 16 MiB per VU. Scripts make little garbage per
+        // iteration, so 1 MiB saves memory at no measured cost in throughput.
+        v8::V8::set_flags_from_string("--max-semi-space-size=1");
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
         std::thread::spawn(watchdog);
@@ -114,18 +129,23 @@ pub struct V8VuScript {
     host: HostCell,
     timeout: Duration,
     pub(crate) functions: HashSet<String>,
+    devtools: Option<Attached>,
 }
+
+/// Debugged scripts may sit at a breakpoint for as long as it takes.
+const DEBUG_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl V8VuScript {
     /// Create an isolate, install the standard library and evaluate the module.
     // shortcut: ArrayBuffer contents live outside V8's heap and are not counted
     // against `memory_limit`, add a counting allocator if scripts need it.
     pub fn new(
-        source: &str,
+        source: &Source,
         name: &str,
         resolver: Arc<Resolver>,
-        timeout: Duration,
+        mut timeout: Duration,
         memory_limit: usize,
+        devtools: Option<DevTools>,
     ) -> Result<Self, ScriptError> {
         init_v8();
         let params = v8::CreateParams::default().heap_limits(0, memory_limit);
@@ -133,7 +153,7 @@ impl V8VuScript {
         let mut isolate = v8::Isolate::new(params);
         isolate.set_slot(host.clone());
         isolate.set_slot(ModuleGraph {
-            resolver,
+            resolver: Arc::clone(&resolver),
             loaded: HashMap::new(),
             edges: HashMap::new(),
         });
@@ -151,20 +171,41 @@ impl V8VuScript {
             .map_err(|e| ScriptError::Runtime(format!("failed to create V8 isolate: {e}")))?;
         WATCHES.lock().push(Arc::downgrade(&watch));
 
-        let (context, exports, functions) = run_guarded(&isolate, &watch, timeout, |isolate| {
-            v8::scope!(let scope, isolate);
-            let context = v8::Context::new(scope, Default::default());
-            let scope = &mut v8::ContextScope::new(scope, context);
-            v8::tc_scope!(let tc, scope);
-            let Some((exports, functions)) = init_module(tc, source, name)? else {
-                return Err(caught(tc));
-            };
-            Ok((
-                v8::Global::new(tc, context),
-                v8::Global::new(tc, exports),
-                functions,
-            ))
-        })?;
+        if matches!(devtools, Some(DevTools::Inspect(_))) {
+            timeout = DEBUG_TIMEOUT;
+        }
+        let (context, exports, functions, devtools) =
+            run_guarded(&isolate, &watch, timeout, |isolate| {
+                v8::scope!(let scope, isolate);
+                let context = v8::Context::new(scope, Default::default());
+                let scope = &mut v8::ContextScope::new(scope, context);
+                v8::tc_scope!(let tc, scope);
+                let devtools = devtools.and_then(|devtools| devtools.attach(tc));
+                let result = match init_module(tc, source, name, devtools.as_ref()) {
+                    Ok(Some(loaded)) => Ok(loaded),
+                    Ok(None) => Err(caught(tc)),
+                    Err(e) => Err(e),
+                };
+                let (exports, functions) = match result {
+                    Ok(loaded) => loaded,
+                    Err(e) => {
+                        if let Some(devtools) = devtools {
+                            devtools.detach(context);
+                        }
+                        return Err(e);
+                    }
+                };
+                Ok((
+                    v8::Global::new(tc, context),
+                    v8::Global::new(tc, exports),
+                    functions,
+                    devtools,
+                ))
+            })?;
+        if resolver.sources.any() {
+            // Loading packages leaves megabytes of garbage in every VU.
+            isolate.lock().low_memory_notification();
+        }
         Ok(V8VuScript {
             context,
             exports,
@@ -173,7 +214,18 @@ impl V8VuScript {
             host,
             timeout,
             functions,
+            devtools,
         })
+    }
+}
+
+impl Drop for V8VuScript {
+    fn drop(&mut self) {
+        if let Some(devtools) = self.devtools.take() {
+            let mut isolate = self.isolate.lock();
+            v8::scope_with_context!(let scope, &mut *isolate, &self.context);
+            devtools.detach(scope.get_current_context());
+        }
     }
 }
 
@@ -194,6 +246,9 @@ impl VuScript for V8VuScript {
             v8::scope_with_context!(let scope, isolate, &self.context);
             v8::tc_scope!(let tc, scope);
             call_global(tc, "__loadr_drop_timers");
+            if let Some(devtools) = &self.devtools {
+                devtools.before_call();
+            }
             let exports = v8::Local::new(tc, &self.exports);
             let returned = (|| {
                 let key = v8::String::new(tc, name)?;
@@ -206,10 +261,14 @@ impl VuScript for V8VuScript {
                 let this = v8::undefined(tc).into();
                 function.call(tc, this, &args)
             })();
-            match returned {
+            let result = match returned {
                 Some(value) => settle(tc, value),
                 None => Err(caught(tc)),
+            };
+            if let Some(devtools) = &self.devtools {
+                devtools.after_call();
             }
+            result
         })
     }
 
@@ -224,6 +283,9 @@ impl VuScript for V8VuScript {
             v8::scope_with_context!(let scope, isolate, &self.context);
             v8::tc_scope!(let tc, scope);
             call_global(tc, "__loadr_drop_timers");
+            if let Some(devtools) = &self.devtools {
+                devtools.before_call();
+            }
             // First try the snippet as a single expression so its value is
             // returned; fall back to statement form if it does not parse.
             let mut script = compile(
@@ -241,10 +303,14 @@ impl VuScript for V8VuScript {
                     ),
                 );
             }
-            match script.and_then(|script| script.run(tc)) {
+            let result = match script.and_then(|script| script.run(tc)) {
                 Some(value) => settle(tc, value),
                 None => Err(caught(tc)),
+            };
+            if let Some(devtools) = &self.devtools {
+                devtools.after_call();
             }
+            result
         })
     }
 
@@ -289,8 +355,9 @@ fn run_guarded<R>(
 #[allow(clippy::type_complexity)]
 fn init_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    source: &str,
+    source: &Source,
     name: &str,
+    devtools: Option<&Attached>,
 ) -> Result<Option<(v8::Local<'s, v8::Object>, HashSet<String>)>, ScriptError> {
     let evaluated = (|| {
         let global = scope.get_current_context().global(scope);
@@ -302,11 +369,16 @@ fn init_module<'s>(
             let key = v8::String::new(scope, native)?;
             global.set(scope, key.into(), function.into())?;
         }
-        compile(scope, crate::PRELUDE)?.run(scope)?;
-        compile(scope, include_str!("web_globals.js"))?.run(scope)?;
-        compile(scope, include_str!("require.js"))?.run(scope)?;
+        for (name, source) in PRELUDE.iter() {
+            let run = source.compile_function(scope, name, &[])?;
+            run.call(scope, global.into(), &[])?;
+            source.keep_code(|| run.create_code_cache());
+        }
         let module = load_module(scope, name, source)?;
         module.instantiate_module(scope, resolve_module)?;
+        if let Some(devtools) = devtools {
+            devtools.pause_on_start();
+        }
         Some((module, module.evaluate(scope)?))
     })();
     let Some((module, promise)) = evaluated else {
@@ -331,6 +403,7 @@ fn init_module<'s>(
             }
         }
     }
+    keep_module_code(scope, name, source);
     Ok((|| {
         let namespace = module.get_module_namespace().to_object(scope)?;
         let names = namespace.get_own_property_names(scope, Default::default())?;
@@ -372,25 +445,35 @@ fn compile<'s>(
     v8::Script::compile(scope, source, None)
 }
 
-fn compile_module<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    name: &str,
-    source: &str,
-) -> Option<v8::Local<'s, v8::Module>> {
-    let name = v8::String::new(scope, name)?.into();
-    let source = v8::String::new(scope, source)?;
-    let origin = v8::ScriptOrigin::new(scope, name, 0, 0, false, 0, None, false, false, true, None);
-    let mut source = v8::script_compiler::Source::new(source, Some(&origin));
-    v8::script_compiler::compile_module(scope, &mut source)
+/// Let later VUs reuse the code of every module this one has loaded.
+fn keep_module_code(scope: &mut v8::PinScope<'_, '_>, entry: &str, source: &Source) {
+    let Ok(graph) = graph(scope) else { return };
+    let resolver = Arc::clone(&graph.resolver);
+    let modules: Vec<_> = graph
+        .loaded
+        .iter()
+        .map(|(key, module)| (key.clone(), module.clone()))
+        .collect();
+    for (key, module) in modules {
+        let file = resolver.sources.get(&key);
+        let source = match &file {
+            _ if key == entry => source,
+            // CommonJS keeps its code in `run_commonjs`.
+            Some(file) if file.is_esm.get() == Some(&true) => file,
+            _ => continue,
+        };
+        let module = v8::Local::new(scope, module);
+        source.keep_code(|| module.get_unbound_module_script(scope).create_code_cache());
+    }
 }
 
 // ---------------------------------------------------------------------------
 // imports
 // ---------------------------------------------------------------------------
 
-/// The one Node.js module that is provided, see `web_globals.js`.
-const NODE_BUFFER: &str =
-    "const m = __loadr_node_buffer(); export default m; export const { Buffer } = m;";
+/// Bundle behind most of `node_modules.js`.
+static NODE_BUNDLE: LazyLock<Source> =
+    LazyLock::new(|| Source::new(include_str!("vendor/node.js")));
 
 /// Every module a VU has loaded, kept in an isolate slot. Modules are keyed by
 /// built-in name or absolute path.
@@ -413,9 +496,9 @@ fn graph<'a>(scope: &'a mut v8::PinScope<'_, '_>) -> Result<&'a mut ModuleGraph,
 fn load_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     name: &str,
-    source: &str,
+    source: &Source,
 ) -> Option<v8::Local<'s, v8::Module>> {
-    let module = compile_module(scope, name, source)?;
+    let module = source.compile_module(scope, name)?;
     let script_id = module.script_id()?;
     let global = v8::Global::new(scope, module);
     // Registered before its imports are followed, so cycles terminate.
@@ -447,9 +530,9 @@ fn import(
     specifier: &str,
     referrer: &str,
 ) -> Result<String, Thrown> {
-    let builtin = match specifier {
-        "buffer" | "node:buffer" => Some(NODE_BUFFER),
-        _ => modules::builtin_source(specifier),
+    let builtin = match modules::builtin_source(specifier) {
+        Some(source) => Some(source.to_string()),
+        None => node_module(scope, specifier)?,
     };
     let key = match builtin {
         Some(_) => specifier.to_string(),
@@ -459,7 +542,7 @@ fn import(
         return Ok(key);
     }
     let source = match builtin {
-        Some(source) => source.to_string(),
+        Some(source) => Arc::new(Source::new(&source)),
         None => file_as_module(scope, &key)?,
     };
     load_module(scope, &key, &source).ok_or(Thrown::Pending)?;
@@ -481,45 +564,66 @@ fn resolve_path(
         .map_err(|path| Thrown::Error(format!("module path is not valid UTF-8: {path:?}")))
 }
 
-fn read_module(path: &str) -> Result<String, Thrown> {
-    let source = std::fs::read_to_string(path)
-        .map_err(|e| Thrown::Error(format!("cannot read module {path}: {e}")))?;
-    // CLI entry points of packages start with a shebang.
-    Ok(match source.strip_prefix("#!") {
-        Some(rest) => format!("//{rest}"),
-        None => source,
-    })
+fn load_source(scope: &mut v8::PinScope<'_, '_>, path: &str) -> Result<Arc<Source>, Thrown> {
+    graph(scope)?
+        .resolver
+        .sources
+        .load(path)
+        .map_err(Thrown::Error)
 }
 
 /// A file's source as an ES module. CommonJS and JSON are run here and wrapped
 /// in a module that re-exports `module.exports` and its keys, like Node does.
-fn file_as_module(scope: &mut v8::PinScope<'_, '_>, path: &str) -> Result<String, Thrown> {
-    let esm = match node_resolve::format(Path::new(path)) {
-        Format::Esm => true,
-        Format::CommonJs => false,
-        Format::Detect => {
-            let source = read_module(path)?;
-            v8::tc_scope!(let tc, scope);
-            // `import`/`export` do not parse inside a function.
-            compile(tc, &format!("(function () {{{source}\n}})")).is_none()
-        }
-    };
-    if esm {
-        return read_module(path);
+fn file_as_module(scope: &mut v8::PinScope<'_, '_>, path: &str) -> Result<Arc<Source>, Thrown> {
+    let source = load_source(scope, path)?;
+    let is_esm = *source.is_esm.get_or_init(|| {
+        v8::tc_scope!(let tc, scope);
+        // `import`/`export` do not parse inside a function.
+        source.compile_function(tc, path, &[]).is_none()
+    });
+    if is_esm {
+        return Ok(source);
     }
-    let key = string(scope, "__loadr_require")?;
+    let exports = call_with_name(scope, "__loadr_require", path)?;
+    let wrapper = as_module(scope, "__loadr_require", path, exports)?;
+    Ok(Arc::new(Source::new(&wrapper)))
+}
+
+/// Source for a Node.js module that loadr provides, `None` for any other name.
+fn node_module(scope: &mut v8::PinScope<'_, '_>, name: &str) -> Result<Option<String>, Thrown> {
+    let exports = call_with_name(scope, "__loadr_node_module", name)?;
+    if exports.is_undefined() {
+        return Ok(None);
+    }
+    as_module(scope, "__loadr_node_module", name, exports).map(Some)
+}
+
+fn call_with_name<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    function: &str,
+    name: &str,
+) -> Result<Value<'s>, Thrown> {
     let global = scope.get_current_context().global(scope);
-    let load: v8::Local<v8::Function> = global
-        .get(scope, key)
-        .and_then(|f| f.try_into().ok())
-        .ok_or(Thrown::Pending)?;
-    let argument = string(scope, path)?;
-    let exports = load
-        .call(scope, global.into(), &[argument])
-        .ok_or(Thrown::Pending)?;
+    let function: v8::Local<v8::Function> = get(scope, global, function)?
+        .try_into()
+        .map_err(|_| Thrown::Error(format!("{function} is not a function")))?;
+    let name = string(scope, name)?;
+    function
+        .call(scope, global.into(), &[name])
+        .ok_or(Thrown::Pending)
+}
+
+/// An ES module that re-exports `exports`, which `function(name)` returns, and
+/// its keys.
+fn as_module(
+    scope: &mut v8::PinScope<'_, '_>,
+    function: &str,
+    name: &str,
+    exports: Value<'_>,
+) -> Result<String, Thrown> {
     let mut source = format!(
-        "const m = globalThis.__loadr_require({});\nexport default m;\n",
-        json!(path)
+        "const m = globalThis.{function}({});\nexport default m;\n",
+        json!(name)
     );
     if let (false, Ok(exports)) = (
         exports.is_array(),
@@ -875,7 +979,10 @@ const NATIVES: &[&str] = &[
     "__loadr_b64encode",
     "__loadr_b64decode",
     "__loadr_resolve",
-    "__loadr_read",
+    "__loadr_load",
+    "__loadr_node_bundle",
+    "__loadr_key_info",
+    "__loadr_sign",
     "__loadr_pause",
     "__loadr_buffer_source",
     "__loadr_utf8_encode",
@@ -1046,11 +1153,47 @@ fn native<'s>(
             let path = resolve_path(scope, &specifier, &referrer, true)?;
             return string(scope, &path);
         }
-        "__loadr_read" => {
+        "__loadr_load" => {
             // Scripts can call this directly, so it re-applies the path rules.
             let path = to_string(scope, args.get(0))?;
             let path = resolve_path(scope, &path, &path, true)?;
-            return string(scope, &read_module(&path)?);
+            let source = load_source(scope, &path)?;
+            if path.ends_with(".json") {
+                return source.text(scope).map(Into::into).ok_or(Thrown::Pending);
+            }
+            let parameters = ["exports", "require", "module", "__filename", "__dirname"];
+            let run = source
+                .compile_function(scope, &path, &parameters)
+                .ok_or(Thrown::Pending)?;
+            let values: Vec<_> = (1..=parameters.len() as i32).map(|i| args.get(i)).collect();
+            run.call(scope, values[0], &values).ok_or(Thrown::Pending)?;
+            source.keep_code(|| run.create_code_cache());
+        }
+        "__loadr_node_bundle" => {
+            let run = NODE_BUNDLE
+                .compile_function(
+                    scope,
+                    "loadr:node-bundle",
+                    &["exports", "require", "module"],
+                )
+                .ok_or(Thrown::Pending)?;
+            let module = v8::Object::new(scope).into();
+            run.call(scope, module, &[args.get(0), args.get(1), module])
+                .ok_or(Thrown::Pending)?;
+            NODE_BUNDLE.keep_code(|| run.create_code_cache());
+        }
+        "__loadr_key_info" => {
+            let pem = to_bytes(scope, args.get(0))?;
+            let info = signing::key_info(&pem).map_err(Thrown::Error)?;
+            return json_to_js(scope, &info);
+        }
+        "__loadr_sign" => {
+            let hash = to_string(scope, args.get(0))?;
+            let pem = to_bytes(scope, args.get(1))?;
+            let data = to_bytes(scope, args.get(2))?;
+            let pss = args.get(3).is_true();
+            let signature = signing::sign(&hash, &pem, &data, pss).map_err(Thrown::Error)?;
+            return from_bytes(scope, signature);
         }
         "__loadr_pause" => {
             let ms = args.get(0).number_value(scope).ok_or(Thrown::Pending)?;

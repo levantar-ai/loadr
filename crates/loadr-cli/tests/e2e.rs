@@ -583,3 +583,35 @@ thresholds:
         String::from_utf8_lossy(&run.stderr)
     );
 }
+
+#[test]
+fn profile_flag_reports_slow_lines_and_writes_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("s.ts"),
+        "export default function (): void {\n  let n: number = 0;\n\
+         for (let i = 0; i < 2e7; i++) n += Math.sqrt(i);\n  if (n < 0) throw n;\n}",
+    )
+    .unwrap();
+    let yaml = "js: { file: ./s.ts }\nscenarios:\n  s: { executor: per-vu-iterations, vus: 1, \
+                iterations: 2, exec: default }\n";
+    let test = write_test(dir.path(), "t.yaml", yaml);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_loadr"))
+            .arg("run")
+            .arg(&test)
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    let output = run(&["--profile", "out.cpuprofile"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("s.ts:3 default"), "{stderr}");
+    let profile = std::fs::read_to_string(dir.path().join("out.cpuprofile")).unwrap();
+    assert!(profile.contains("timeDeltas"));
+
+    let output = run(&["--inspect=0.0.0.0:0"]);
+    assert!(!output.status.success());
+}

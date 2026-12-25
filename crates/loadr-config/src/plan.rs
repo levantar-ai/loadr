@@ -1998,7 +1998,8 @@ pub struct JsConfig {
     /// JS heap limit in MiB per VU runtime (default `64`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_limit_mb: Option<u64>,
-    /// JS engine to run scripts on (default `quickjs`).
+    /// JS engine to run scripts on (default: `v8` if the script imports files
+    /// or npm packages, else `quickjs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<JsRuntime>,
 }

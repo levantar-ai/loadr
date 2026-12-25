@@ -15,11 +15,15 @@
 //! the host bridge.
 
 mod convert;
+mod devtools;
 mod globals;
 mod host_bridge;
 mod modules;
 mod node_resolve;
 mod ship;
+mod signing;
+mod source;
+mod typescript;
 mod v8_engine;
 
 use std::collections::HashSet;
@@ -40,6 +44,7 @@ use rquickjs::{
 
 use host_bridge::HostCell;
 
+pub use devtools::{DevTools, Inspector, Profile};
 pub use ship::imported_files;
 
 /// JS prelude evaluated in every context before the user module.
@@ -62,6 +67,8 @@ const DEFAULT_MEMORY_LIMIT_MB: u64 = 64;
 #[derive(Debug)]
 pub struct JsEngine {
     source: String,
+    /// `source` as V8 uses it.
+    v8_source: Arc<source::Source>,
     module_name: String,
     timeout: Duration,
     memory_limit: usize,
@@ -69,6 +76,8 @@ pub struct JsEngine {
     runtime: JsRuntime,
     /// Resolves file and npm imports (V8 only).
     resolver: Arc<node_resolve::Resolver>,
+    /// For the first VU that runs (V8 only).
+    devtools: Mutex<Option<DevTools>>,
 }
 
 /// Resolver for the imports of the script in `config`.
@@ -86,6 +95,7 @@ impl JsEngine {
     /// compiles and evaluates, and record its exported functions.
     pub fn new(config: &JsConfig, base_dir: &Path) -> Result<JsEngine, ScriptError> {
         let (source, module_name) = load_source(config, base_dir)?;
+        let runtime = ship::runtime(config, &source);
         let timeout = config
             .timeout
             .map(|d| d.as_duration())
@@ -99,19 +109,21 @@ impl JsEngine {
             usize::try_from(memory_limit_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
 
         let mut engine = JsEngine {
+            v8_source: Arc::new(source::Source::new(&source)),
             source,
             module_name,
             timeout,
             memory_limit,
             functions: HashSet::new(),
-            runtime: config.engine.unwrap_or_default(),
+            runtime,
             resolver: Arc::new(resolver(config, base_dir)),
+            devtools: Mutex::new(None),
         };
         // Validate the module by instantiating once; this compiles the source,
         // runs top-level code and collects the exported function names.
         engine.functions = match engine.runtime {
             JsRuntime::Quickjs => engine.build_quickjs()?.functions,
-            JsRuntime::V8 => engine.build_v8()?.functions,
+            JsRuntime::V8 => engine.build_v8(None)?.functions.clone(),
         };
         Ok(engine)
     }
@@ -119,17 +131,24 @@ impl JsEngine {
     fn build_vu(&self) -> Result<Box<dyn VuScript>, ScriptError> {
         Ok(match self.runtime {
             JsRuntime::Quickjs => Box::new(self.build_quickjs()?),
-            JsRuntime::V8 => Box::new(self.build_v8()?),
+            JsRuntime::V8 => Box::new(self.build_v8(None)?),
         })
     }
 
-    fn build_v8(&self) -> Result<v8_engine::V8VuScript, ScriptError> {
+    /// Profile or debug the first VU. Has no effect on QuickJS.
+    pub fn with_devtools(self, devtools: DevTools) -> Self {
+        *self.devtools.lock() = Some(devtools);
+        self
+    }
+
+    fn build_v8(&self, devtools: Option<DevTools>) -> Result<v8_engine::V8VuScript, ScriptError> {
         v8_engine::V8VuScript::new(
-            &self.source,
+            &self.v8_source,
             &self.module_name,
             Arc::clone(&self.resolver),
             self.timeout,
             self.memory_limit,
+            devtools,
         )
     }
 
@@ -197,6 +216,10 @@ impl ScriptEngine for JsEngine {
     }
 
     fn instantiate(&self) -> Result<Box<dyn VuScript>, ScriptError> {
+        if self.runtime == JsRuntime::V8 {
+            let devtools = self.devtools.lock().take();
+            return Ok(Box::new(self.build_v8(devtools)?));
+        }
         self.build_vu()
     }
 
@@ -225,6 +248,7 @@ fn load_source(config: &JsConfig, base_dir: &Path) -> Result<(String, String), S
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "test.js".to_string());
+        let source = typescript::to_javascript(source, &path).map_err(ScriptError::Runtime)?;
         return Ok((source, name));
     }
     Err(ScriptError::Runtime(

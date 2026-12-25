@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
+use crate::source::Sources;
+
 /// Built-ins that exist inside Node only, to explain why an import failed.
 const NODE_BUILTINS: &[&str] = &[
     "assert",
@@ -41,7 +43,7 @@ const NODE_BUILTINS: &[&str] = &[
     "zlib",
 ];
 
-const EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "json"];
+const EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "json", "ts", "mts", "cts"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -59,6 +61,8 @@ pub struct Resolver {
     /// Imports are confined to this directory and the `node_modules` of it and
     /// its ancestors.
     root: PathBuf,
+    /// Contents of what was imported, shared by all VUs.
+    pub sources: Sources,
 }
 
 impl Resolver {
@@ -77,6 +81,7 @@ impl Resolver {
         Resolver {
             entry_dir: canonical(entry_dir),
             root,
+            sources: Sources::default(),
         }
     }
 
@@ -135,7 +140,7 @@ impl Resolver {
         let extension = found.extension().and_then(|e| e.to_str()).unwrap_or("");
         if !EXTENSIONS.contains(&extension) {
             return Err(format!(
-                "cannot import '{specifier}': only .js, .mjs, .cjs and .json files are supported"
+                "cannot import '{specifier}': only JavaScript, TypeScript and JSON files are supported"
             ));
         }
         Ok(found)
@@ -145,8 +150,8 @@ impl Resolver {
 /// How to load a resolved file, by Node's rules.
 pub fn format(path: &Path) -> Format {
     match path.extension().and_then(|e| e.to_str()) {
-        Some("mjs") => return Format::Esm,
-        Some("cjs" | "json") => return Format::CommonJs,
+        Some("mjs" | "mts") => return Format::Esm,
+        Some("cjs" | "cts" | "json") => return Format::CommonJs,
         _ => {}
     }
     let package = path.ancestors().skip(1).find_map(package_json);
@@ -165,6 +170,13 @@ fn package_json(dir: &Path) -> Option<Value> {
 fn find_file(path: &Path) -> Option<PathBuf> {
     if path.is_file() {
         return Some(path.to_path_buf());
+    }
+    // TypeScript projects import `./a.ts` by its compiled name, `./a.js`.
+    if let Some(extension @ ("js" | "mjs" | "cjs")) = path.extension().and_then(|e| e.to_str()) {
+        let typescript = path.with_extension(extension.replace("js", "ts"));
+        if typescript.is_file() {
+            return Some(typescript);
+        }
     }
     let with_extension = |base: &Path| {
         EXTENSIONS

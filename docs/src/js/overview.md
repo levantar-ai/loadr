@@ -1,6 +1,6 @@
 # Embedded JavaScript overview
 
-loadr embeds its JavaScript engines (QuickJS by default, or V8) so dynamic logic lives next to the
+loadr embeds its JavaScript engines (QuickJS and V8) so dynamic logic lives next to the
 declarative YAML. JS is usable three ways:
 
 ## 1. Inline expressions
@@ -34,7 +34,7 @@ js:
   file: ./script.js          # or  script: |  (inline source)
   timeout: 10s               # per-call wall-clock limit (default 10s)
   memory_limit_mb: 64        # per-VU heap limit (default 64)
-  engine: quickjs            # or v8 (default quickjs)
+  engine: v8                 # or quickjs (default: chosen by what is imported)
 ```
 
 The module is an ES module that imports loadr's built-in standard library:
@@ -54,20 +54,16 @@ export function afterRequest(res) { /* ... */ }
 ## Choosing an engine
 
 Both engines are compiled into the `loadr` binary and run the same scripts with
-the same standard library; there is nothing else to install.
+the same standard library; there is nothing else to install. Unless you set
+`js.engine`, loadr picks V8 for scripts that import files or npm packages and
+QuickJS for all others.
 
-- `quickjs` (default) — a small interpreter with very little cost per VU. Best
-  for high VU counts and scripts that mostly wait on the network.
-- `v8` — JIT-compiled, and the only engine that can import your own files and
-  npm packages. Each VU uses more memory.
+- `quickjs` — a small interpreter with very little cost per VU. Best for high VU
+  counts and scripts that mostly wait on the network.
+- `v8` — JIT-compiled, for CPU-heavy scripts, and the only engine that can import
+  your own files and npm packages. Each VU uses more memory.
 
 ### Importing files and npm packages (V8)
-
-```yaml
-js:
-  engine: v8
-  file: ./script.js
-```
 
 ```js
 import { login } from './lib/auth.js';   // local file
@@ -79,9 +75,14 @@ Run `npm install` next to the test to download packages; Node and npm are not
 needed to run it. ES modules, CommonJS (`require`), `package.json` `exports`
 and dynamic `import()` work as they do in Node, with these limits:
 
-- Of Node's own modules only `buffer` exists; packages that need others (`fs`,
-  `net`, `node:crypto`, ...) fail to load.
-- These globals are provided: `Buffer`, `URL`, `URLSearchParams`, `TextEncoder`,
+- Of Node's own modules these exist, with or without `node:`: `assert`, `buffer`,
+  `crypto`, `events`, `path`, `perf_hooks`, `process`, `querystring`, `stream`,
+  `string_decoder`, `timers`, `url` (only `URL` and `URLSearchParams`) and `util`.
+  Packages that need others (`fs`, `net`, `http`, ...) fail to load.
+- `crypto` has hashes, HMAC, random values and signing with RSA and EC (P-256,
+  P-384) keys in PEM format, which covers creating tokens with `jsonwebtoken`. It
+  cannot verify RSA or EC signatures, encrypt, or derive keys.
+- These globals are provided: `Buffer`, `process`, `performance`, `URL`, `URLSearchParams`, `TextEncoder`,
   `TextDecoder` (UTF-8 only), `Event`, `EventTarget`, `queueMicrotask`,
   `setTimeout`, `setInterval`, `setImmediate` and their `clear` functions.
 - Timers fire while loadr waits for a promise your function returned, and count
@@ -92,6 +93,56 @@ and dynamic `import()` work as they do in Node, with these limits:
 - [Distributed runs](../distributed/controller-agents.md#data-files) send agents
   everything the script imports by a literal name; `require(someVariable)` is not
   found.
+
+### TypeScript
+
+`js.file` may be a `.ts` file on either engine, and imports may be too. loadr
+removes the types without checking them; run `tsc` for that. Import types with
+`import type`, as Node requires.
+
+For completion and checking in your editor, save
+[loadr.d.ts](https://loadr.io/docs/js/loadr.d.ts) next to the test with this
+`tsconfig.json`:
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "Preserve",
+    "lib": ["ES2022", "DOM"],
+    "types": [],
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true
+  }
+}
+```
+
+`DOM` supplies types such as `URL` and `setTimeout`, but also describes browser
+features that loadr lacks, `fetch` for example.
+
+## Finding slow code and debugging
+
+Both options use V8, watch the first VU, and work in local runs only.
+
+```sh
+loadr run test.yaml --profile script.cpuprofile
+```
+
+prints the script lines that took the most time and writes a profile that Chrome
+DevTools (Performance tab) and VS Code open.
+
+```sh
+loadr run test.yaml --inspect
+```
+
+waits for Chrome: open `chrome://inspect`, click *inspect*, and the script stops
+on its first line. Breakpoints, stepping and the console work as usual. Use one
+VU, and `per-vu-iterations` so that the test does not end while you are paused.
+`--inspect=127.0.0.1:9230` picks another port; other machines cannot connect,
+because whoever does can run code in the test.
 
 ## Isolation & limits
 

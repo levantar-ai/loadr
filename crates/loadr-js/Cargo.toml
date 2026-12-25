@@ -25,6 +25,11 @@ uuid = { workspace = true }
 parking_lot = { workspace = true }
 regex = { workspace = true }
 url = { workspace = true }
+swc_ts_fast_strip = { workspace = true }
+tungstenite = { workspace = true }
+ring = { workspace = true }
+swc_common = { workspace = true }
 
 [dev-dependencies]
+rcgen = { workspace = true }
 tempfile = { workspace = true }

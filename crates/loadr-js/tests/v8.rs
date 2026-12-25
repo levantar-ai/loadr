@@ -225,7 +225,7 @@ fn import_failures_say_why() {
         ("import 'node:fs';".to_string(), "Node.js built-in"),
         ("import 'needs-fs';".to_string(), "Node.js built-in"),
         (format!("import '{escape}';"), "refusing to read outside"),
-        (format!("__loadr_read({read});"), "refusing to read outside"),
+        (format!("__loadr_load({read});"), "refusing to read outside"),
     ] {
         let err = run_in(&dir.path().join("tests"), &script).expect_err("must fail");
         assert!(err.to_string().contains(expected), "{script}: {err}");
@@ -372,4 +372,237 @@ fn node_buffer_can_be_imported_and_required() {
     let mut vu = engine.instantiate().expect("instantiate");
     let same = vu.call_function(&mut MockHost::new(), "same", &[]);
     assert_eq!(same.expect("same"), json!(true));
+}
+
+#[test]
+fn typescript_runs_and_imports_typescript() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (name, content) in [
+        (
+            "t.ts",
+            "import { add } from './lib/add.js'; import { Kind } from './lib/kind';
+             import type { Gone } from './lib/not-there';
+             export const total = (extra: number): number => add(1, extra) + Kind.Two;
+             export function fails(): never { throw new Error('here' as string); }",
+        ),
+        (
+            "lib/add.ts",
+            "export const add = <T extends number>(a: T, b: T) => a + b;",
+        ),
+        ("lib/kind.ts", "export enum Kind { One = 1, Two }"),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, content).expect("write");
+    }
+    let config = loadr_config::JsConfig {
+        file: Some("t.ts".into()),
+        script: None,
+        timeout: None,
+        memory_limit_mb: None,
+        engine: Some(ENGINE),
+    };
+    let engine = JsEngine::new(&config, dir.path()).expect("engine");
+    let mut vu = engine.instantiate().expect("instantiate");
+    let total = vu.call_function(&mut MockHost::new(), "total", &[json!(4)]);
+    assert_eq!(total.expect("total"), json!(7));
+    let error = vu.call_function(&mut MockHost::new(), "fails", &[]);
+    let error = error.expect_err("fails").to_string();
+    assert!(error.contains("t.ts:4"), "keeps line numbers: {error}");
+}
+
+#[test]
+fn node_modules_can_be_imported_and_required() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("c.cjs"),
+        "const util = require('util'), { Transform } = require('node:stream');
+         class Upper extends Transform { _transform(c, e, done) { done(null, String(c).toUpperCase()); } }
+         module.exports = () => new Promise((resolve) => {
+           const out = [], up = new Upper();
+           up.on('data', (c) => out.push(String(c)));
+           up.on('end', () => resolve(util.format('%s-%d', out.join(''), 7)));
+           up.write('a'); up.end('b');
+         });",
+    )
+    .expect("write");
+    let config = loadr_config::JsConfig {
+        file: None,
+        script: Some(
+            "import crypto, { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+             import { EventEmitter } from 'events'; import path from 'path';
+             import assert from 'assert'; import run from './c.cjs';
+             export const stream = () => run();
+             export function sync() {
+               const seen = []; const e = new EventEmitter();
+               e.once('x', (v) => seen.push(v)); e.emit('x', 1); e.emit('x', 2);
+               assert.deepStrictEqual(seen, [1]);
+               const n = crypto.randomInt(5, 7);
+               return [
+                 createHash('sha256').update('a').update('bc').digest('hex').slice(0, 8),
+                 createHmac('SHA256', 'key').update('msg').digest().length,
+                 timingSafeEqual(Buffer.from('a'), Buffer.from('a')),
+                 path.join('/a', '../b'), n === 5 || n === 6, crypto.randomUUID().length,
+               ];
+             }"
+            .to_string(),
+        ),
+        timeout: None,
+        memory_limit_mb: None,
+        engine: Some(ENGINE),
+    };
+    let engine = JsEngine::new(&config, dir.path()).expect("engine");
+    let mut vu = engine.instantiate().expect("instantiate");
+    let mut call = |name| {
+        vu.call_function(&mut MockHost::new(), name, &[])
+            .expect(name)
+    };
+    assert_eq!(call("stream"), json!("AB-7"));
+    assert_eq!(call("sync"), json!(["ba7816bf", 32, true, "/b", true, 36]));
+}
+
+fn devtools_engine(script: &str, devtools: loadr_js::DevTools) -> JsEngine {
+    let config = loadr_config::JsConfig {
+        file: None,
+        script: Some(script.to_string()),
+        timeout: None,
+        memory_limit_mb: None,
+        engine: Some(ENGINE),
+    };
+    JsEngine::new(&config, std::path::Path::new("."))
+        .expect("engine")
+        .with_devtools(devtools)
+}
+
+#[test]
+fn profile_finds_the_slow_line_across_calls_and_threads() {
+    let profile = std::sync::Arc::new(loadr_js::Profile::default());
+    let engine = devtools_engine(
+        "export function f() {\n  let n = 0;\n  const end = Date.now() + 60; sleep(0.2);\n\
+         while (Date.now() < end) { for (let i = 0; i < 1e5; i++) n += Math.sqrt(i); }\n\
+         return n > 0; }",
+        loadr_js::DevTools::Profile(profile.clone()),
+    );
+    let mut vu = engine.instantiate().expect("instantiate");
+    // V8 blames the next line while it first compiles the loop, in call one.
+    for _ in 0..5 {
+        std::thread::scope(|scope| {
+            scope.spawn(|| vu.call_function(&mut MockHost::new(), "f", &[]).expect("f"));
+        });
+    }
+    let (share, place) = profile.slowest_lines(1).remove(0);
+    assert!(share > 0.5 && place.contains(":4 f"), "{share} {place}");
+    let json: serde_json::Value = serde_json::from_str(&profile.to_json()).expect("json");
+    let samples = json["samples"].as_array().expect("samples").len();
+    assert_eq!(
+        json["timeDeltas"].as_array().expect("deltas").len(),
+        samples
+    );
+    assert!(
+        json["endTime"].as_i64().expect("end") > 250_000,
+        "every call counts"
+    );
+}
+
+#[test]
+fn debugger_pauses_inspects_and_resumes() {
+    use tungstenite::Message;
+    assert!(loadr_js::Inspector::start("0.0.0.0:0".parse().expect("addr")).is_err());
+    let inspector =
+        loadr_js::Inspector::start("127.0.0.1:0".parse().expect("addr")).expect("start");
+    let url = inspector.url();
+    let addr = url["ws://".len()..]
+        .split('/')
+        .next()
+        .expect("addr")
+        .to_string();
+
+    let foreign_host = {
+        use std::io::{Read as _, Write as _};
+        let mut stream = std::net::TcpStream::connect(&addr).expect("connect");
+        stream
+            .write_all(b"GET /json HTTP/1.1\r\nHost: evil.example:9229\r\n\r\n")
+            .expect("write");
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).expect("read");
+        reply
+    };
+    assert!(foreign_host.starts_with("HTTP/1.1 403"), "{foreign_host}");
+
+    let vu = std::thread::spawn(move || {
+        let engine = devtools_engine(
+            "export function f() {\n  const secret = 41;\n  debugger;\n  return secret + 1;\n}",
+            loadr_js::DevTools::Inspect(inspector),
+        );
+        let mut vu = engine.instantiate().expect("instantiate");
+        vu.call_function(&mut MockHost::new(), "f", &[]).expect("f")
+    });
+
+    let stream = std::net::TcpStream::connect(&addr).expect("connect");
+    let (mut socket, _) = tungstenite::client(url.as_str(), stream).expect("handshake");
+    // Send a command, or just wait, until a message satisfies `found`.
+    let mut talk = |command: Option<serde_json::Value>,
+                    found: &dyn Fn(&serde_json::Value) -> bool| {
+        if let Some(command) = command {
+            socket
+                .send(Message::text(command.to_string()))
+                .expect("send");
+        }
+        loop {
+            let message = socket.read().expect("read").into_text().expect("text");
+            let message: serde_json::Value = serde_json::from_str(&message).expect("json");
+            if found(&message) {
+                return message;
+            }
+        }
+    };
+    let paused = |m: &serde_json::Value| m["method"] == "Debugger.paused";
+    talk(Some(json!({"id": 1, "method": "Runtime.enable"})), &|m| {
+        m["id"] == 1
+    });
+    talk(Some(json!({"id": 2, "method": "Debugger.enable"})), &|m| {
+        m["id"] == 2
+    });
+    // Stops on the first line, then at the `debugger` statement.
+    talk(
+        Some(json!({"id": 3, "method": "Runtime.runIfWaitingForDebugger"})),
+        &paused,
+    );
+    let stop = talk(Some(json!({"id": 4, "method": "Debugger.resume"})), &paused);
+    let frame = &stop["params"]["callFrames"][0];
+    assert_eq!(frame["location"]["lineNumber"], 2);
+    let value = talk(
+        Some(json!({"id": 5, "method": "Debugger.evaluateOnCallFrame",
+                    "params": {"callFrameId": frame["callFrameId"], "expression": "secret"}})),
+        &|m| m["id"] == 5,
+    );
+    assert_eq!(value["result"]["result"]["value"], 41);
+    // Closing the debugger lets the script run on.
+    socket.close(None).expect("close");
+    assert_eq!(vu.join().expect("vu"), json!(42));
+}
+
+#[test]
+fn engine_is_chosen_by_what_the_script_imports() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("a.js"), "export default 1;").expect("write");
+    // Only V8 has timers.
+    let body = "export default () => typeof setTimeout === 'function';";
+    let on_v8 = |import: &str, engine| {
+        let config = loadr_config::JsConfig {
+            file: None,
+            script: Some(format!("{import}\n{body}")),
+            timeout: None,
+            memory_limit_mb: None,
+            engine,
+        };
+        let engine = JsEngine::new(&config, dir.path()).expect("engine");
+        let mut vu = engine.instantiate().expect("instantiate");
+        vu.call_function(&mut MockHost::new(), "default", &[])
+            .expect("call")
+    };
+    assert_eq!(on_v8("import a from './a.js';", None), json!(true));
+    assert_eq!(on_v8("import { check } from 'loadr';", None), json!(false));
+    assert_eq!(on_v8("import 'k6/http';", None), json!(false));
+    assert_eq!(on_v8("", Some(ENGINE)), json!(true));
 }

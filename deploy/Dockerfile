@@ -2,7 +2,7 @@
 # Build from the repository root:
 #   docker build -f deploy/Dockerfile -t loadr/loadr:latest .
 
-FROM rust:1.92-bookworm AS builder
+FROM rust:1-bookworm AS builder
 WORKDIR /src
 
 # Pre-fetch dependencies for better layer caching.

@@ -82,7 +82,10 @@ fn sandboxed_store(engine: &Engine) -> Store<WasiHost> {
 
 fn wasi_linker(engine: &Engine) -> Result<Linker<WasiHost>, PluginError> {
     let mut linker: Linker<WasiHost> = Linker::new(engine);
-    wasmtime_wasi::p2::add_to_linker_sync(&mut linker)
+    // Rust's standard library imports `exit-with-code` since 1.101.
+    let mut options = wasmtime_wasi::p2::bindings::sync::LinkOptions::default();
+    options.cli_exit_with_code(true);
+    wasmtime_wasi::p2::add_to_linker_with_options_sync(&mut linker, &options)
         .map_err(|e| PluginError::Wasm(format!("cannot link WASI: {e}")))?;
     Ok(linker)
 }
@@ -102,7 +105,7 @@ pub fn probe_info(path: &Path) -> Result<PluginInfo, PluginError> {
     let linker = wasi_linker(engine)?;
     let mut store = sandboxed_store(engine);
     let probe = gen_meta::LoadrMetaProbe::instantiate(&mut store, &component, &linker)
-        .map_err(|e| PluginError::Wasm(format!("cannot instantiate {}: {e}", path.display())))?;
+        .map_err(|e| PluginError::Wasm(format!("cannot instantiate {}: {e:#}", path.display())))?;
     let info = probe
         .loadr_plugin_meta()
         .call_describe(&mut store)
@@ -147,7 +150,7 @@ impl WasmExtractor {
         let mut store = sandboxed_store(engine);
         let bindings = gen_extractor::LoadrPlugin::instantiate(&mut store, &component, &linker)
             .map_err(|e| {
-                PluginError::Wasm(format!("cannot instantiate {}: {e}", path.display()))
+                PluginError::Wasm(format!("cannot instantiate {}: {e:#}", path.display()))
             })?;
         let raw = bindings
             .loadr_plugin_meta()
@@ -238,7 +241,7 @@ impl WasmAssertion {
         let bindings =
             gen_assertion::LoadrAssertionPlugin::instantiate(&mut store, &component, &linker)
                 .map_err(|e| {
-                    PluginError::Wasm(format!("cannot instantiate {}: {e}", path.display()))
+                    PluginError::Wasm(format!("cannot instantiate {}: {e:#}", path.display()))
                 })?;
         let raw = bindings
             .loadr_plugin_meta()

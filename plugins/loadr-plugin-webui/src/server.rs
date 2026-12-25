@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{header, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -126,7 +126,9 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/overview", get(crate::api::overview))
         .route(
             "/runs",
-            get(crate::api::list_runs).post(crate::api::start_run),
+            get(crate::api::list_runs)
+                .post(crate::api::start_run)
+                .layer(DefaultBodyLimit::max(crate::api::MAX_START_BODY)),
         )
         .route("/runs/{id}", get(crate::api::run_detail))
         .route("/runs/{id}/snapshot", get(crate::api::run_snapshot))

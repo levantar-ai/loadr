@@ -12,7 +12,7 @@ loadr.io/
 ├── crates/
 │   ├── loadr-core/        # Engine: scheduling, executors, VUs, metrics, thresholds, checks, lifecycle
 │   ├── loadr-config/      # YAML schema (serde + schemars), validation, ${...} interpolation, env overrides
-│   ├── loadr-js/          # Embedded JavaScript runtime (rquickjs) + k6-flavoured stdlib
+│   ├── loadr-js/          # Embedded JavaScript runtimes (rquickjs, V8) + k6-flavoured stdlib
 │   ├── loadr-protocols/   # HTTP/1.1+2, WebSocket, gRPC, GraphQL, TCP, UDP clients with phase metrics
 │   ├── loadr-plugin-api/  # Stable plugin ABI (abi_stable) + WASM WIT world + SDK helpers
 │   ├── loadr-agent/       # Controller + agent: gRPC coordination, load partitioning, HDR merge
@@ -34,7 +34,7 @@ loadr.io/
 
 ## Key design decisions (ADR summaries — full ADRs in docs/src/adr/)
 
-### ADR-001: JavaScript runtime — rquickjs (QuickJS), not deno_core (V8)
+### ADR-001: JavaScript runtime — rquickjs (QuickJS) by default, V8 opt-in
 
 - **Startup & footprint.** A VU may create/tear down JS contexts thousands of times per run.
   QuickJS contexts are ~microseconds and ~KBs; V8 isolates are orders of magnitude heavier and
@@ -47,6 +47,9 @@ loadr.io/
   per-iteration wall-clock and memory budgets directly (`loadr-js::limits`).
 - **Trade-off accepted:** no JIT, so raw JS throughput is lower than V8. Load tests are
   I/O-bound; scripting overhead is dwarfed by network time. This mirrors k6's choice of goja.
+- **V8 (`js.engine: v8`)** serves CPU-heavy scripts and npm imports. It uses the `v8` crate
+  directly rather than deno_core, so calls stay synchronous. Each VU owns a `SharedIsolate`,
+  locked per call because VUs migrate between tokio workers.
 
 ### ADR-002: Plugin system — dual mechanism
 

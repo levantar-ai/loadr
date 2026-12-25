@@ -53,6 +53,14 @@ shipped inside the assignment and materialized in the agent's working
 directory. Paths are sanitized — anything containing `..` or absolute paths
 is rejected.
 
+`loadr run --controller` sends these files along with the plan, up to 64 MiB
+per run after encoding. For runs started any other way, the controller reads
+them from its storage directory.
+
+This includes the local files and npm packages the script imports, but not files
+it reads with `open()`; those must exist in the agent's working directory. Local files must be in or below the plan's directory; `node_modules`
+may also be in a parent directory. pnpm needs `node-linker=hoisted`.
+
 ## Operating notes
 
 - Agents are stateless; scale them with your orchestrator

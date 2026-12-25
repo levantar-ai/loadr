@@ -311,7 +311,7 @@ fn pass_rate(checks: &[CheckSummary]) -> Option<f64> {
     let (passes, total) = checks.iter().fold((0u64, 0u64), |(p, t), c| {
         (p + c.passes, t + c.passes + c.fails)
     });
-    (total > 0).then(|| 100.0 * passes as f64 / total as f64)
+    (total > 0).then_some(100.0 * passes as f64 / total as f64)
 }
 
 fn make_delta(
@@ -323,7 +323,7 @@ fn make_delta(
     tolerances: &[Tolerance],
 ) -> MetricDelta {
     let delta_abs = current - baseline;
-    let delta_pct = (baseline != 0.0).then(|| delta_abs / baseline * 100.0);
+    let delta_pct = (baseline != 0.0).then_some(delta_abs / baseline * 100.0);
     let regression = regression_for(
         direction(kind, metric, field),
         baseline,

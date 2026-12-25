@@ -535,4 +535,83 @@ thresholds:
         instances.len() >= 2,
         "expected both agents in series tags, got {instances:?}"
     );
+
+    // The script's imports travel from here to the agents, including packages
+    // installed above the plan; this one exceeds gRPC's default 4 MiB.
+    let load = dir.path().join("project/load");
+    for (path, content) in [
+        ("lib/two.js", "export default 2;".to_string()),
+        (
+            "script.js",
+            "import two from './lib/two.js'; import three from 'three';
+             export default function () {
+               if (two + three !== 5) throw new Error('wrong files');
+               check(null, { shipped: () => true });
+             }"
+            .to_string(),
+        ),
+        (
+            "../node_modules/three/index.js",
+            format!("/*{}*/ module.exports = 3;", "x".repeat(5 << 20)),
+        ),
+    ] {
+        let path = load.join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, content).expect("write");
+    }
+    let test = write_test(
+        &load,
+        "npm.yaml",
+        r#"
+name: e2e-distributed-npm
+js: { engine: v8, file: ./script.js }
+scenarios:
+  s: { executor: shared-iterations, vus: 2, iterations: 4, exec: default }
+thresholds:
+  checks: [ "count==4" ]
+"#,
+    );
+    let run = Command::new(BIN)
+        .args(["run", "--controller", &ui_addr])
+        .arg(&test)
+        .output()
+        .expect("remote run");
+    assert!(
+        run.status.success(),
+        "distributed npm run failed.\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn profile_flag_reports_slow_lines_and_writes_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("s.ts"),
+        "export default function (): void {\n  let n: number = 0;\n\
+         for (let i = 0; i < 2e7; i++) n += Math.sqrt(i);\n  if (n < 0) throw n;\n}",
+    )
+    .unwrap();
+    let yaml = "js: { file: ./s.ts }\nscenarios:\n  s: { executor: per-vu-iterations, vus: 1, \
+                iterations: 2, exec: default }\n";
+    let test = write_test(dir.path(), "t.yaml", yaml);
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_loadr"))
+            .arg("run")
+            .arg(&test)
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    let output = run(&["--profile", "out.cpuprofile"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("s.ts:3 default"), "{stderr}");
+    let profile = std::fs::read_to_string(dir.path().join("out.cpuprofile")).unwrap();
+    assert!(profile.contains("timeDeltas"));
+
+    let output = run(&["--inspect=0.0.0.0:0"]);
+    assert!(!output.status.success());
 }

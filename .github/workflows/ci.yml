@@ -44,6 +44,7 @@ jobs:
           - { os: ubuntu-latest,  args: "--workspace" }
           - { os: macos-latest,   args: "--workspace --exclude loadr-browser" }
           - { os: windows-latest, args: "--workspace --exclude loadr-browser" }
+          - { os: ubuntu-24.04-arm, args: "-p loadr-js" }
     steps:
       - uses: step-security/harden-runner@f4a75cfd619ee5ce8d5b864b0d183aff3c69b55a # v2.13.1
         with: { egress-policy: audit }
@@ -55,6 +56,36 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with: { key: "${{ matrix.os }}" }
       - run: cargo test ${{ matrix.args }} --locked
+
+  # Release targets that no other job builds; V8 is linked in both.
+  arm64:
+    name: cross-build (linux arm64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: step-security/harden-runner@f4a75cfd619ee5ce8d5b864b0d183aff3c69b55a # v2.13.1
+        with: { egress-policy: audit }
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with: { toolchain: stable, targets: aarch64-unknown-linux-gnu }
+      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      - run: sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu
+      - run: cargo build -p loadr-cli --locked --target aarch64-unknown-linux-gnu
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+
+  docker:
+    name: docker image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: step-security/harden-runner@f4a75cfd619ee5ce8d5b864b0d183aff3c69b55a # v2.13.1
+        with: { egress-policy: audit }
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+      - run: docker build -f deploy/Dockerfile -t loadr .
+      # The final image has no shell and other libraries than the build image.
+      - run: |
+          printf 'js: { engine: v8, script: "export default () => { check(1, { v8: true }); }" }\nscenarios:\n  s: { executor: per-vu-iterations, vus: 1, iterations: 1, exec: default }\nthresholds:\n  checks: [ "count==1" ]\n' > t.yaml
+          docker run --rm -v "$PWD/t.yaml:/t.yaml:ro" loadr run /t.yaml
 
   coverage:
     name: coverage

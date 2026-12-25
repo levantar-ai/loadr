@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use base64::prelude::{Engine as _, BASE64_STANDARD};
 use clap::Args;
 use owo_colors::OwoColorize;
 
@@ -52,6 +53,21 @@ pub struct RunArgs {
     /// Dump full HTTP requests and responses (verbose; sets LOADR_HTTP_DEBUG).
     #[arg(long)]
     pub http_debug: bool,
+    /// Find slow script lines: profile one VU (on V8) and write a `.cpuprofile`
+    /// for Chrome DevTools or VS Code.
+    #[arg(long, value_name = "PATH", conflicts_with = "controller")]
+    pub profile: Option<PathBuf>,
+    /// Debug one VU (on V8) with Chrome DevTools. The VU waits for the debugger
+    /// and stops on the script's first line. Loopback addresses only.
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "127.0.0.1:9229",
+        conflicts_with_all = ["controller", "profile"]
+    )]
+    pub inspect: Option<std::net::SocketAddr>,
 }
 
 pub fn execute(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
@@ -122,6 +138,7 @@ pub fn build_engine(
     run_id: Option<String>,
     extra_outputs: Vec<Box<dyn loadr_core::Output>>,
     plugins_dir: Option<&Path>,
+    devtools: Option<loadr_js::DevTools>,
 ) -> anyhow::Result<(
     loadr_core::Engine,
     Vec<Box<dyn loadr_plugin_api::ServicePlugin>>,
@@ -174,12 +191,25 @@ pub fn build_engine(
             script: Some(String::new()),
             ..Default::default()
         };
-        let cfg = plan.js.clone().unwrap_or(default_cfg);
-        Some(Arc::new(
-            loadr_js::JsEngine::new(&cfg, &base_dir)
-                .map_err(|e| anyhow::anyhow!("JS setup failed: {e}"))?,
-        ))
+        let mut cfg = plan.js.clone().unwrap_or(default_cfg);
+        if devtools.is_some() {
+            anyhow::ensure!(
+                cfg.engine != Some(loadr_config::JsRuntime::Quickjs),
+                "--profile and --inspect need `js.engine: v8`"
+            );
+            cfg.engine = Some(loadr_config::JsRuntime::V8);
+        }
+        let mut engine = loadr_js::JsEngine::new(&cfg, &base_dir)
+            .map_err(|e| anyhow::anyhow!("JS setup failed: {e}"))?;
+        if let Some(devtools) = devtools {
+            engine = engine.with_devtools(devtools);
+        }
+        Some(Arc::new(engine))
     } else {
+        anyhow::ensure!(
+            devtools.is_none(),
+            "--profile and --inspect need a test that uses JavaScript"
+        );
         None
     };
 
@@ -288,12 +318,27 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
     let observe_cfg = plan.observe.clone();
     let plan_thresholds = plan.thresholds.clone();
 
+    let profile = args.profile.as_ref().map(|_| Arc::default());
+    let devtools = match (&profile, args.inspect) {
+        (Some(profile), _) => Some(loadr_js::DevTools::Profile(Arc::clone(profile))),
+        (None, Some(addr)) => {
+            let inspector = loadr_js::Inspector::start(addr).map_err(|e| anyhow::anyhow!(e))?;
+            eprintln!(
+                "{} waiting for a debugger: open chrome://inspect in Chrome ({})",
+                "→".cyan(),
+                inspector.url()
+            );
+            Some(loadr_js::DevTools::Inspect(inspector))
+        }
+        (None, None) => None,
+    };
     let (engine, mut services) = build_engine(
         plan,
         loaded.base_dir.clone(),
         None,
         extra_outputs,
         args.plugins_dir.as_deref(),
+        devtools,
     )?;
     let handle = engine.handle();
 
@@ -405,6 +450,14 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         print!("{}", colorize_summary(&result.summary.render_console()));
     }
 
+    if let (Some(path), Some(profile)) = (&args.profile, &profile) {
+        std::fs::write(path, profile.to_json())?;
+        eprintln!("slowest script lines (one VU, not counting sleeps and requests):");
+        for (share, place) in profile.slowest_lines(10) {
+            eprintln!("  {:5.1}%  {place}", share * 100.0);
+        }
+        eprintln!("{} profile written to {}", "✓".green(), path.display());
+    }
     if let Some(path) = &args.summary_export {
         std::fs::write(path, serde_json::to_string_pretty(&result.summary)?)?;
         eprintln!("{} summary exported to {}", "✓".green(), path.display());
@@ -462,10 +515,22 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
     };
     let client = crate::commands::controller::http_client();
 
+    let mut load_opts = loadr_config::LoadOptions::new();
+    load_opts.env = args.env.clone();
+    let plan = loadr_config::load_str(&yaml, &load_opts)?.plan;
+    let dir = args.test.parent().unwrap_or(Path::new("")).join(".");
+    let files = crate::commands::controller::collect_files(&plan, &[dir])
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let files: std::collections::BTreeMap<_, _> = files
+        .into_iter()
+        .map(|(path, content)| (path, BASE64_STANDARD.encode(content)))
+        .collect();
+
     let body = serde_json::json!({
         "name": args.test.file_stem().and_then(|s| s.to_str()),
         "yaml": yaml,
         "env": args.env,
+        "files": files,
     });
     let resp = crate::commands::controller::http_json(
         &client,
@@ -544,6 +609,7 @@ impl loadr_plugin_webui::UiBackend for SingleRunBackend {
         _name: Option<String>,
         _yaml: String,
         _env: Option<String>,
+        _files: std::collections::BTreeMap<String, Vec<u8>>,
     ) -> Result<String, String> {
         Err("this UI is attached to a single `loadr run` invocation; use `loadr controller` to launch tests from the UI".into())
     }

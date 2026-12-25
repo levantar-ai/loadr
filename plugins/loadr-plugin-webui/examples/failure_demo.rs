@@ -150,6 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some("failure-breakdown".to_string()),
             PLAN.to_string(),
             None,
+            Default::default(),
         )
         .await
         .map_err(|e| format!("start: {e}"))?;

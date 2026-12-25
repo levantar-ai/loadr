@@ -91,12 +91,14 @@ pub struct LogLine {
 /// [`LocalBackend`] is the in-process reference implementation.
 #[async_trait::async_trait]
 pub trait UiBackend: Send + Sync + 'static {
-    /// Validate and start a test from YAML; returns the new run id.
+    /// Validate and start a test from YAML; returns the new run id. `files`
+    /// are what the plan references, as (path relative to the plan, content).
     async fn start_test(
         &self,
         name: Option<String>,
         yaml: String,
         env: Option<String>,
+        files: BTreeMap<String, Vec<u8>>,
     ) -> Result<String, String>;
 
     /// All known runs, newest first.

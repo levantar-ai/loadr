@@ -126,7 +126,8 @@ and dynamic `import()` work as they do in Node, with these limits:
   towards `timeout`. Any still waiting when the function finishes are dropped.
 - Imports may only read from the test's project (the closest directory with a
   `package.json` below your home directory, or else the test's directory) and from
-  the `node_modules` of that directory and its parents.
+  the `node_modules` of that directory and its parents, stopping below any that
+  every user can write to, such as `/tmp`.
 - `https://` imports run whatever the server returns, so pin a version and use
   hosts you trust. They may import other modules from the same or another
   `https://` address, never local files. Every agent downloads its own copy.

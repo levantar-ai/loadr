@@ -81,8 +81,7 @@ impl Resolver {
         // Never widen to the home directory or `/`: a stray `package.json` there
         // would expose unrelated files such as credentials.
         let home = std::env::home_dir().map(|home| canonical(&home));
-        let root = base
-            .ancestors()
+        let root = private_ancestors(&base)
             .take_while(|dir| dir.parent().is_some() && Some(*dir) != home.as_deref())
             .find(|dir| dir.join("package.json").is_file())
             .unwrap_or(&base)
@@ -115,7 +114,7 @@ impl Resolver {
         let found = if is_path {
             find_file(&from.join(specifier))
         } else if specifier.starts_with('#') {
-            from.ancestors()
+            private_ancestors(from)
                 .find_map(|dir| Some((dir, package_json(dir)?)))
                 .and_then(|(dir, package)| {
                     let target = lookup(package.get("imports")?, specifier, require)?;
@@ -174,6 +173,24 @@ pub fn format(path: &Path) -> Format {
     }
 }
 
+/// `dir` and its parents, up to the first parent that every user may write to:
+/// in `/tmp`, somebody else could have left a `node_modules`.
+fn private_ancestors(dir: &Path) -> impl Iterator<Item = &Path> {
+    let parents = dir.ancestors().skip(1);
+    std::iter::once(dir).chain(parents.take_while(|parent| !is_world_writable(parent)))
+}
+
+#[cfg(unix)]
+fn is_world_writable(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o002 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_world_writable(_dir: &Path) -> bool {
+    false
+}
+
 fn package_json(dir: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()
 }
@@ -221,8 +238,7 @@ fn find_package(specifier: &str, from: &Path, require: bool) -> Option<PathBuf> 
         .nth(name_parts - 1)
         .map_or(specifier.len(), |(i, _)| i);
     let (name, subpath) = specifier.split_at(split);
-    let dir = from
-        .ancestors()
+    let dir = private_ancestors(from)
         .map(|dir| dir.join("node_modules").join(name))
         .find(|dir| dir.is_dir())?;
     match package_json(&dir).as_ref().and_then(|p| p.get("exports")) {
@@ -295,6 +311,33 @@ mod tests {
         assert!(resolve("hoisted").is_ok());
         let err = resolve("../../other/node_modules/pkg/index.js").expect_err("another project");
         assert!(err.contains("refusing to read outside"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packages_in_world_writable_parents_are_ignored() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = dir.path().join("shared");
+        let run = shared.join("agent/run");
+        for file in [
+            "node_modules/evil/index.js",
+            "agent/node_modules/ok/index.js",
+        ] {
+            let path = shared.join(file);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+            std::fs::write(path, "").expect("write");
+        }
+        std::fs::write(shared.join("package.json"), "{}").expect("write");
+        std::fs::create_dir_all(&run).expect("mkdir");
+        let resolve = |name| Resolver::new(&run, &run).resolve(name, "test.js", false);
+        assert!(resolve("evil").is_ok(), "found while the parent is private");
+        let open = std::fs::Permissions::from_mode(0o1777);
+        std::fs::set_permissions(&shared, open).expect("chmod");
+        assert!(resolve("evil").is_err());
+        assert!(resolve("ok").is_ok());
+        let root = Resolver::new(&run, &run).root;
+        assert_eq!(root, run.canonicalize().expect("run"));
     }
 
     #[test]

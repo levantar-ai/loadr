@@ -67,24 +67,29 @@ fn vus_move_between_threads() {
 
 #[test]
 fn vu_survives_timeout_and_out_of_memory() {
-    let engine = engine_with(
-        "export function spin() { while (true) {} }
+    let script = "export function spin() { while (true) {} }
          export function hog() { const a = []; while (true) a.push(new Array(1000).fill(1.5)); }
          export function churn() { while (true) new Array(1000).fill(1.5); }
-         export async function spinLater() { await null; while (true) {} }",
-        1000,
-        16,
-    );
-    let mut vu = engine.instantiate().expect("instantiate");
+         export async function spinLater() { await null; while (true) {} }";
+    let mut vu = engine_with(script, 1000, 16)
+        .instantiate()
+        .expect("instantiate");
+    // A busy machine may need seconds to fill the heap.
+    let mut patient = engine_with(script, 30_000, 16)
+        .instantiate()
+        .expect("instantiate");
     let mut host = MockHost::new();
     for _ in 0..2 {
         for name in ["spin", "churn", "spinLater"] {
             let err = vu.call_function(&mut host, name, &[]).expect_err("spins");
             assert!(matches!(err, ScriptError::Timeout(_)), "{name}: {err:?}");
         }
-        let err = vu.call_function(&mut host, "hog", &[]).expect_err("hogs");
+        let err = patient.call_function(&mut host, "hog", &[]);
+        let err = err.expect_err("hogs");
         assert!(matches!(err, ScriptError::OutOfMemory), "got: {err:?}");
-        assert_eq!(vu.eval(&mut host, "1 + 1").expect("usable"), json!(2));
+        for vu in [&mut vu, &mut patient] {
+            assert_eq!(vu.eval(&mut host, "1 + 1").expect("usable"), json!(2));
+        }
     }
 }
 

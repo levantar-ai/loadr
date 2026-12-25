@@ -128,7 +128,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             println!(
                 "  protocols: http/1.1, http/2, websocket, sse, grpc, graphql, tcp, udp, browser"
             );
-            println!("  js engine: QuickJS (rquickjs)");
+            println!("  js engines: V8 (default), QuickJS");
             println!("  arch: {}", std::env::consts::ARCH);
             Ok(0)
         }

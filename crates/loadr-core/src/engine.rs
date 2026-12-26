@@ -532,7 +532,9 @@ impl Engine {
             }
         }
         if aborted.is_none() {
-            aborted = self.handle.stop_reason.lock().clone();
+            // The VU that asked for the abort may have been the last to finish.
+            let reason = abort_rx.try_recv().ok();
+            aborted = reason.or_else(|| self.handle.stop_reason.lock().clone());
         }
 
         // teardown()

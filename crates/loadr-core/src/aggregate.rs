@@ -360,7 +360,7 @@ impl Aggregator {
         });
         for (metric, kind, value) in values {
             self.seq += 1;
-            let known = recent.series.iter().find(|(m, _)| Arc::ptr_eq(m, metric));
+            let known = recent.series.iter().find(|(m, _)| m == metric);
             let index = match known {
                 Some((_, index)) => *index,
                 None => {
@@ -823,6 +823,21 @@ mod tests {
         let s2 = agg.snapshot();
         assert_eq!(s2.find("reqs").unwrap().interval_sum, 2.0);
         assert_eq!(s2.find("reqs").unwrap().agg.sum, 7.0);
+    }
+
+    #[test]
+    fn a_metric_is_known_by_its_name() {
+        // Plugins and custom metrics make a new name for every sample.
+        let mut agg = Aggregator::new();
+        let tags = Arc::new(Tags::new());
+        for _ in 0..100 {
+            let metric: Arc<str> = Arc::from("plugin_reqs");
+            let value = [(&metric, MetricKind::Counter, 1.0)];
+            agg.record_all(&tags, value.into_iter());
+        }
+        assert_eq!(agg.snapshot().series[0].agg.sum, 100.0);
+        let remembered: usize = agg.recent.values().map(|r| r.series.len()).sum();
+        assert_eq!(remembered, 1);
     }
 
     #[test]

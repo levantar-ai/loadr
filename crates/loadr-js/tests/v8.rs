@@ -93,6 +93,77 @@ fn vu_survives_timeout_and_out_of_memory() {
     }
 }
 
+/// Runs `call(i)` for enough VUs at once that each isolate has `per_isolate`.
+fn crowd(
+    engine: &JsEngine,
+    per_isolate: usize,
+    call: impl Fn(usize, Box<dyn loadr_core::script::VuScript>, MockHost) + Sync,
+) {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let vus: Vec<_> = (0..2 * cores * per_isolate)
+        .map(|_| engine.instantiate().expect("instantiate"))
+        .collect();
+    std::thread::scope(|scope| {
+        for (i, vu) in vus.into_iter().enumerate() {
+            let mut host = MockHost::new();
+            host.slow = true;
+            let call = &call;
+            scope.spawn(move || call(i, vu, host));
+        }
+    });
+}
+
+#[test]
+fn vus_that_share_an_isolate_wait_without_holding_each_other_up() {
+    let engine = engine(
+        "let mine;
+         export async function work(id) {
+           mine = globalThis.id = id;
+           const seen = [];
+           const later = Promise.resolve().then(() => seen.push(globalThis.id));
+           sleep(0.4);
+           seen.push(mine, globalThis.id);
+           await later;
+           return seen;
+         }",
+    );
+    let started = std::time::Instant::now();
+    crowd(&engine, 8, |i, mut vu, mut host| {
+        let seen = vu.call_function(&mut host, "work", &[json!(i)]);
+        assert_eq!(seen.expect("work"), json!([i, i, i]));
+    });
+    // One after the other they would take 3.2 s.
+    assert!(started.elapsed().as_secs_f64() < 2.4);
+}
+
+#[test]
+fn a_timeout_only_hits_the_vu_that_is_late() {
+    let config = loadr_config::JsConfig {
+        script: Some(
+            "export function late() { sleep(1.5); while (true) {} }
+             export function quick() { sleep(0.01); return 1; }"
+                .to_string(),
+        ),
+        timeout: Some(loadr_config::Dur::from_millis(1000)),
+        engine: Some(ENGINE),
+        ..Default::default()
+    };
+    let engine = JsEngine::new(&config, Path::new(".")).expect("engine");
+    let first = 2 * std::thread::available_parallelism().map_or(4, |n| n.get());
+    crowd(&engine, 2, |i, mut vu, mut host| {
+        if i < first {
+            let late = vu.call_function(&mut host, "late", &[]);
+            assert!(matches!(late, Err(ScriptError::Timeout(_))), "{late:?}");
+        } else {
+            let started = std::time::Instant::now();
+            while started.elapsed().as_secs_f64() < 2.0 {
+                let quick = vu.call_function(&mut host, "quick", &[]);
+                assert_eq!(quick.expect("quick"), json!(1));
+            }
+        }
+    });
+}
+
 #[test]
 fn single_huge_allocation_does_not_abort_the_process() {
     let engine = engine_with(
@@ -711,6 +782,8 @@ export default async function () {
     cookies: [r.cookies.a[0].http_only, r.cookies.a[0].path, r.cookies.b[0].value],
     timing: r.timings.duration === r.timings.duration_ms,
     size: bytes.body.byteLength === r.body.length,
+    json: Object.keys(JSON.parse(JSON.stringify(r))).sort().join(),
+    changed: ((r.headers = { a: 1 }), r.headers),
   };
 }
 "#,
@@ -724,6 +797,9 @@ export default async function () {
             "cookies": [true, "/x", "2, 3"],
             "timing": true,
             "size": true,
+            "json": "body,cookies,duration_ms,error,error_code,headers,protocol,request,status,\
+                     status_text,timings,url",
+            "changed": { "a": 1 },
         })
     );
 }

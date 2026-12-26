@@ -83,6 +83,31 @@ pub struct VuContext {
     pub scenario_iteration: u64,
     /// Set by a script to stop the whole test.
     pub abort: Option<String>,
+    /// The tag sets of the latest samples.
+    tag_sets: parking_lot::Mutex<std::collections::VecDeque<TagSet>>,
+}
+
+const TAG_SETS: usize = 16;
+
+/// A tag set and what it was made from. VUs repeat the same few.
+struct TagSet {
+    base: Arc<Tags>,
+    groups: Vec<String>,
+    extras: Vec<(String, String)>,
+    tags: Arc<Tags>,
+}
+
+impl TagSet {
+    fn is_for(&self, vu: &VuContext, extras: &[(&str, &str)]) -> bool {
+        Arc::ptr_eq(&self.base, &vu.base_tags)
+            && self.groups == vu.groups
+            && self.extras.len() == extras.len()
+            && self
+                .extras
+                .iter()
+                .zip(extras)
+                .all(|((k, v), e)| (k.as_str(), v.as_str()) == *e)
+    }
 }
 
 impl VuContext {
@@ -111,6 +136,7 @@ impl VuContext {
             last_request_failed: false,
             scenario_iteration: 0,
             abort: None,
+            tag_sets: Default::default(),
         }
     }
 
@@ -119,6 +145,10 @@ impl VuContext {
         if extras.is_empty() && self.groups.is_empty() {
             return self.base_tags.clone();
         }
+        let mut sets = self.tag_sets.lock();
+        if let Some(set) = sets.iter().find(|set| set.is_for(self, extras)) {
+            return Arc::clone(&set.tags);
+        }
         let mut tags = (*self.base_tags).clone();
         if !self.groups.is_empty() {
             tags.insert("group".to_string(), format!("::{}", self.groups.join("::")));
@@ -126,7 +156,20 @@ impl VuContext {
         for (k, v) in extras {
             tags.insert((*k).to_string(), (*v).to_string());
         }
-        Arc::new(tags)
+        let tags = Arc::new(tags);
+        if sets.len() == TAG_SETS {
+            sets.pop_front();
+        }
+        sets.push_back(TagSet {
+            base: Arc::clone(&self.base_tags),
+            groups: self.groups.clone(),
+            extras: extras
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            tags: Arc::clone(&tags),
+        });
+        tags
     }
 
     /// Begin a new iteration: bump the counter, clear per-iteration row cache.
@@ -290,6 +333,23 @@ mod tests {
         let tags = vu.sample_tags(&[("name", "pay")]);
         assert_eq!(tags.get("group").unwrap(), "::checkout::payment");
         assert_eq!(tags.get("name").unwrap(), "pay");
+    }
+
+    #[test]
+    fn tag_sets_are_reused_until_what_they_are_made_from_changes() {
+        let mut vu = vu();
+        let status = |vu: &VuContext, status: &str| vu.sample_tags(&[("status", status)]);
+        let first = status(&vu, "200");
+        assert!(Arc::ptr_eq(&first, &status(&vu, "200")));
+        assert_eq!(status(&vu, "500")["status"], "500");
+        vu.groups.push("login".to_string());
+        assert_eq!(status(&vu, "200")["group"], "::login");
+        vu.groups.clear();
+        Arc::make_mut(&mut vu.base_tags).insert("team".to_string(), "a".to_string());
+        assert_eq!(status(&vu, "200")["team"], "a");
+        for i in 0..100 {
+            assert_eq!(status(&vu, &i.to_string())["status"], i.to_string());
+        }
     }
 
     #[test]

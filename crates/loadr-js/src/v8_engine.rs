@@ -1,18 +1,22 @@
 //! V8 implementation of [`VuScript`], selected with `js.engine: v8`.
 //!
-//! Each VU owns one isolate. VUs migrate between tokio workers, so the isolate
-//! is a [`v8::SharedIsolate`]: every call takes its `v8::Locker`, which moves
-//! V8's per-thread state (stack limit included) onto the calling thread.
+//! Each VU has its own context: globals, modules and microtasks. The isolate
+//! around it (V8's heap and compiler, over 1 MB) is shared with other VUs once
+//! there are more of them than [`Isolates`] hands out. One thread uses an isolate at a
+//! time, under its `v8::Locker`, which moves V8's per-thread state (stack limit
+//! included) there. VUs let go of it while they wait: see [`unlocked`].
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::ffi::{c_char, c_void};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once, Weak};
 use std::time::{Duration, Instant};
 
 use loadr_core::error::ScriptError;
+use loadr_core::protocol::Timings;
 use loadr_core::script::{read_test_file, HostHttpRequest, HostHttpResponse, ScriptHost, VuScript};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use serde_json::json;
 use url::{form_urlencoded, quirks, Url};
 
@@ -47,18 +51,19 @@ type Value<'s> = v8::Local<'s, v8::Value>;
 // limits
 // ---------------------------------------------------------------------------
 
-/// Deadline and heap-limit state for one isolate.
+/// Limits of one VU.
 struct Watch {
     handle: v8::IsolateHandle,
     deadline: Mutex<Deadline>,
     out_of_memory: AtomicBool,
-    heap_limit: usize,
 }
 
 #[derive(Default)]
 struct Deadline {
     at: Option<Instant>,
     expired: bool,
+    /// The VU has the isolate, so terminating it hits no other VU.
+    running: bool,
 }
 
 // shortcut: one thread scans every VU each tick, switch to a deadline queue if
@@ -79,7 +84,9 @@ fn watchdog() {
             if deadline.at.is_some_and(|at| now > at) {
                 deadline.at = None;
                 deadline.expired = true;
-                watch.handle.terminate_execution();
+                if deadline.running {
+                    watch.handle.terminate_execution();
+                }
             }
             true
         });
@@ -87,12 +94,27 @@ fn watchdog() {
 }
 
 unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, _initial: usize) -> usize {
-    // SAFETY: `data` is the `Watch` registered in `V8VuScript::new`, which the
-    // VU keeps alive for as long as its isolate.
-    let watch = unsafe { &*(data as *const Watch) };
-    watch.out_of_memory.store(true, Ordering::SeqCst);
-    watch.handle.terminate_execution();
+    // SAFETY: `data` is the `Engine` that owns the isolate, see `Engine::new`.
+    let engine = unsafe { &*(data as *const Engine) };
+    let allowed = engine.memory_limit.saturating_mul(engine.vus());
+    if current < allowed {
+        return allowed;
+    }
+    running(|vu| {
+        vu.watch.out_of_memory.store(true, Ordering::SeqCst);
+        vu.watch.handle.terminate_execution();
+    });
     current.saturating_add(OOM_HEADROOM)
+}
+
+/// V8 compresses its pointers where `Cargo.toml` says so, which saves over a
+/// third of each VU's memory but limits the heaps of a process to 4 GB together.
+unsafe extern "C" fn out_of_memory(_: *const c_char, _: &v8::OomDetails) {
+    eprintln!(
+        "error: V8 is out of memory. On x86-64 Linux all scripted VUs of a process \
+         share 4 GB: run fewer of them, keep large data in a SharedArray, or spread the test \
+         over several agents."
+    );
 }
 
 fn init_v8() {
@@ -106,9 +128,6 @@ fn init_v8() {
         // compiled code, which defeats both limits. Covered by the test
         // `vu_survives_timeout_and_out_of_memory`; retry when bumping `v8`.
         v8::V8::set_flags_from_string("--no-concurrent-osr");
-        // The nursery defaults to 16 MiB per VU. Scripts make little garbage per
-        // iteration, so 1 MiB saves memory at no measured cost in throughput.
-        v8::V8::set_flags_from_string("--max-semi-space-size=1");
         v8::V8::initialize_platform(platform);
         v8::V8::initialize();
         std::thread::spawn(watchdog);
@@ -116,27 +135,207 @@ fn init_v8() {
 }
 
 // ---------------------------------------------------------------------------
+// isolates
+// ---------------------------------------------------------------------------
+
+/// An isolate and the VUs that share it.
+struct Engine {
+    /// Held together with the isolate, whose own lock lets one thread keep the
+    /// others waiting for as long as it likes.
+    turn: Mutex<()>,
+    isolate: v8::SharedIsolate,
+    /// Heap for each VU.
+    memory_limit: usize,
+    vus: AtomicUsize,
+    shared: bool,
+    /// Heap in use after the last forced collection.
+    collected: AtomicUsize,
+    /// [`NATIVES`], in the form that contexts can share.
+    natives: Vec<v8::Global<v8::FunctionTemplate>>,
+}
+
+impl Engine {
+    fn new(memory_limit: usize, shared: bool) -> Result<Arc<Self>, ScriptError> {
+        // The nursery defaults to 48 MiB. Scripts make little garbage per
+        // iteration, so about the least that V8 allows saves memory at no
+        // measured cost in throughput.
+        let params = v8::CreateParams::default()
+            .heap_limits(0, memory_limit)
+            .set_max_young_generation_size_in_bytes(3 << 19);
+        let mut isolate = v8::Isolate::new(params);
+        isolate.set_host_import_module_dynamically_callback(import_dynamically);
+        isolate.set_oom_error_handler(out_of_memory);
+        let natives = {
+            v8::scope!(let scope, &mut isolate);
+            (0..NATIVES.len() as u32)
+                .map(|index| {
+                    let data = v8::Integer::new_from_unsigned(scope, index);
+                    let native = v8::FunctionTemplate::builder(call_native)
+                        .data(data.into())
+                        .constructor_behavior(v8::ConstructorBehavior::Throw)
+                        .build(scope);
+                    // Otherwise each function comes with an object of its own.
+                    native.remove_prototype();
+                    v8::Global::new(scope, native)
+                })
+                .collect()
+        };
+        // SAFETY: nothing is attached to the isolate, and no `Global` has been
+        // opened.
+        let isolate = unsafe { isolate.try_into_shared() }
+            .map_err(|e| ScriptError::Runtime(format!("failed to create V8 isolate: {e}")))?;
+        let engine = Arc::new(Engine {
+            turn: Mutex::new(()),
+            isolate,
+            memory_limit,
+            vus: AtomicUsize::new(0),
+            shared,
+            collected: AtomicUsize::new(0),
+            natives,
+        });
+        engine
+            .lock()
+            .isolate
+            .add_near_heap_limit_callback(near_heap_limit, engine.data());
+        Ok(engine)
+    }
+
+    fn data(&self) -> *mut c_void {
+        self as *const Engine as *mut c_void
+    }
+
+    fn vus(&self) -> usize {
+        self.vus.load(Ordering::Relaxed).max(1)
+    }
+
+    fn lock(&self) -> Held<'_> {
+        let turn = self.turn.lock();
+        Held {
+            isolate: self.isolate.lock(),
+            turn,
+        }
+    }
+}
+
+/// An isolate locked by this thread. Fields drop in this order.
+struct Held<'a> {
+    isolate: v8::Locker<'a>,
+    turn: MutexGuard<'a, ()>,
+}
+
+/// The isolates that VUs without a memory limit of their own share.
+#[derive(Default)]
+pub struct Isolates(Mutex<Vec<Arc<Engine>>>);
+
+impl std::fmt::Debug for Isolates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Isolates")
+    }
+}
+
+impl Isolates {
+    fn pick(&self, memory_limit: usize) -> Result<Arc<Engine>, ScriptError> {
+        // Two per core keep every core busy while some VUs wait their turn.
+        static MAX: LazyLock<usize> =
+            LazyLock::new(|| 2 * std::thread::available_parallelism().map_or(4, |n| n.get()));
+        let mut engines = self.0.lock();
+        let idlest = engines
+            .iter()
+            .min_by_key(|engine| engine.vus.load(Ordering::Relaxed))
+            .filter(|engine| engines.len() >= *MAX || engine.vus.load(Ordering::Relaxed) == 0)
+            .cloned();
+        let engine = match idlest {
+            Some(engine) => engine,
+            None => {
+                let engine = Engine::new(memory_limit, true)?;
+                engines.push(Arc::clone(&engine));
+                engine
+            }
+        };
+        engine.vus.fetch_add(1, Ordering::Relaxed);
+        Ok(engine)
+    }
+}
+
+/// A VU's place in an isolate.
+struct Seat(Arc<Engine>);
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.0.vus.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The VU that runs on this thread, for native functions and V8's callbacks.
+struct Running<'a> {
+    host: &'a HostCell,
+    graph: &'a RefCell<ModuleGraph>,
+    watch: &'a Watch,
+    held: *mut Held<'a>,
+    shared: bool,
+}
+
+thread_local! {
+    static RUNNING: Cell<*const Running<'static>> = const { Cell::new(std::ptr::null()) };
+}
+
+/// `None` when no VU is running.
+fn running<R>(f: impl FnOnce(&Running<'_>) -> R) -> Option<R> {
+    // SAFETY: `run_guarded` sets the pointer to a local and resets it before
+    // that goes away.
+    unsafe { RUNNING.get().as_ref() }.map(f)
+}
+
+/// Let other VUs use the isolate while `f` blocks. `f` must not touch V8.
+fn unlocked<R>(f: impl FnOnce() -> R) -> R {
+    // SAFETY: as in `running`.
+    let vu = unsafe { RUNNING.get().as_ref() };
+    let Some(vu) = vu.filter(|vu| vu.shared) else {
+        return f();
+    };
+    // SAFETY: `held` is a local of `run_guarded` on this thread, which is
+    // waiting for the script, and so for us, to return.
+    let Held { isolate, turn } = unsafe { &mut *vu.held };
+    vu.watch.deadline.lock().running = false;
+    let result = isolate.unlock(|| MutexGuard::unlocked(turn, f));
+    let mut deadline = vu.watch.deadline.lock();
+    deadline.running = true;
+    if deadline.expired {
+        vu.watch.handle.terminate_execution();
+    }
+    result
+}
+
+// ---------------------------------------------------------------------------
 // V8VuScript
 // ---------------------------------------------------------------------------
 
-/// One VU's V8 isolate.
+/// One VU's V8 context.
 pub struct V8VuScript {
     context: v8::Global<v8::Context>,
     exports: v8::Global<v8::Object>,
-    /// Declared before `watch`: the isolate's heap callback points into it.
-    isolate: v8::SharedIsolate,
-    watch: Arc<Watch>,
-    host: HostCell,
-    timeout: Duration,
+    /// Forgets the timers that the previous call left behind.
+    drop_timers: v8::Global<v8::Function>,
+    vu: Vu,
     pub(crate) functions: HashSet<String>,
     devtools: Option<Attached>,
+}
+
+/// What a VU has before its context exists.
+struct Vu {
+    host: HostCell,
+    graph: RefCell<ModuleGraph>,
+    watch: Arc<Watch>,
+    timeout: Duration,
+    seat: Seat,
 }
 
 /// Debugged scripts may sit at a breakpoint for as long as it takes.
 const DEBUG_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
 impl V8VuScript {
-    /// Create an isolate, install the standard library and evaluate the module.
+    /// Create a context, install the standard library and evaluate the module.
+    /// Without `isolates` the VU gets an isolate, and `memory_limit`, to itself.
     // shortcut: ArrayBuffer contents live outside V8's heap and are not counted
     // against `memory_limit`, add a counting allocator if scripts need it.
     pub fn new(
@@ -145,74 +344,94 @@ impl V8VuScript {
         resolver: Arc<Resolver>,
         mut timeout: Duration,
         memory_limit: usize,
+        isolates: Option<&Isolates>,
         devtools: Option<DevTools>,
     ) -> Result<Self, ScriptError> {
         init_v8();
-        let params = v8::CreateParams::default().heap_limits(0, memory_limit);
-        let host = HostCell::new();
-        let mut isolate = v8::Isolate::new(params);
-        isolate.set_slot(host.clone());
-        isolate.set_slot(ModuleGraph {
-            resolver: Arc::clone(&resolver),
-            loaded: HashMap::new(),
-            edges: HashMap::new(),
-        });
-        isolate.set_host_import_module_dynamically_callback(import_dynamically);
-        let watch = Arc::new(Watch {
-            handle: isolate.thread_safe_handle(),
-            deadline: Mutex::default(),
-            out_of_memory: AtomicBool::new(false),
-            heap_limit: memory_limit,
-        });
-        isolate.add_near_heap_limit_callback(near_heap_limit, Arc::as_ptr(&watch) as *mut c_void);
-        // SAFETY: the state attached to the isolate is the `HostCell` and
-        // `ModuleGraph` slots, both `Send`, and no `Global` has been opened.
-        let isolate = unsafe { isolate.try_into_shared() }
-            .map_err(|e| ScriptError::Runtime(format!("failed to create V8 isolate: {e}")))?;
-        WATCHES.lock().push(Arc::downgrade(&watch));
-
+        let engine = match isolates {
+            Some(isolates) => isolates.pick(memory_limit)?,
+            None => {
+                let engine = Engine::new(memory_limit, false)?;
+                engine.vus.fetch_add(1, Ordering::Relaxed);
+                engine
+            }
+        };
         if matches!(devtools, Some(DevTools::Inspect(_))) {
             timeout = DEBUG_TIMEOUT;
         }
-        let (context, exports, functions, devtools) =
-            run_guarded(&isolate, &watch, timeout, |isolate| {
-                v8::scope!(let scope, isolate);
-                let context = v8::Context::new(scope, Default::default());
-                let scope = &mut v8::ContextScope::new(scope, context);
-                v8::tc_scope!(let tc, scope);
-                let devtools = devtools.and_then(|devtools| devtools.attach(tc));
-                let result = match init_module(tc, source, name, devtools.as_ref()) {
-                    Ok(Some(loaded)) => Ok(loaded),
-                    Ok(None) => Err(caught(tc)),
-                    Err(e) => Err(e),
-                };
-                let (exports, functions) = match result {
-                    Ok(loaded) => loaded,
-                    Err(e) => {
-                        if let Some(devtools) = devtools {
-                            devtools.detach(context);
-                        }
-                        return Err(e);
+        let watch = Arc::new(Watch {
+            handle: engine.isolate.thread_safe_handle(),
+            deadline: Mutex::default(),
+            out_of_memory: AtomicBool::new(false),
+        });
+        WATCHES.lock().push(Arc::downgrade(&watch));
+        let vu = Vu {
+            host: HostCell::new(),
+            graph: RefCell::new(ModuleGraph {
+                resolver: Arc::clone(&resolver),
+                loaded: HashMap::new(),
+                edges: HashMap::new(),
+            }),
+            watch,
+            timeout,
+            seat: Seat(engine),
+        };
+        let natives = &vu.seat.0.natives;
+        let (context, exports, drop_timers, functions, devtools) = run_guarded(&vu, |isolate| {
+            v8::scope!(let scope, isolate);
+            // VUs that share an isolate must not run each other's promise
+            // callbacks. The context keeps its queue alive.
+            let microtasks = v8::MicrotaskQueue::new(scope, v8::MicrotasksPolicy::Auto);
+            let queue: *const v8::MicrotaskQueue = &*microtasks;
+            let options = v8::ContextOptions {
+                microtask_queue: Some(queue.cast_mut()),
+                ..Default::default()
+            };
+            let context = v8::Context::new(scope, options);
+            let scope = &mut v8::ContextScope::new(scope, context);
+            v8::tc_scope!(let tc, scope);
+            let devtools = devtools.and_then(|devtools| devtools.attach(tc));
+            let result = match init_module(tc, natives, source, name, devtools.as_ref()) {
+                Ok(Some(loaded)) => Ok(loaded),
+                Ok(None) => Err(caught(tc)),
+                Err(e) => Err(e),
+            };
+            let (exports, functions) = match result {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    if let Some(devtools) = devtools {
+                        devtools.detach(context);
                     }
-                };
-                Ok((
-                    v8::Global::new(tc, context),
-                    v8::Global::new(tc, exports),
-                    functions,
-                    devtools,
-                ))
-            })?;
+                    return Err(e);
+                }
+            };
+            let drop_timers = global_function(tc, "__loadr_drop_timers");
+            let drop_timers = drop_timers.ok_or_else(|| caught(tc))?;
+            Ok((
+                v8::Global::new(tc, context),
+                v8::Global::new(tc, exports),
+                v8::Global::new(tc, drop_timers),
+                functions,
+                devtools,
+            ))
+        })?;
         if resolver.sources.any() {
-            // Loading packages leaves megabytes of garbage in every VU.
-            isolate.lock().low_memory_notification();
+            // Loading packages leaves megabytes of garbage in every VU. A shared
+            // heap is only worth collecting again once it has doubled.
+            let engine = &vu.seat.0;
+            let mut held = engine.lock();
+            let used = held.isolate.get_heap_statistics().used_heap_size();
+            if used > 2 * engine.collected.load(Ordering::Relaxed) {
+                held.isolate.low_memory_notification();
+                let used = held.isolate.get_heap_statistics().used_heap_size();
+                engine.collected.store(used, Ordering::Relaxed);
+            }
         }
         Ok(V8VuScript {
             context,
             exports,
-            isolate,
-            watch,
-            host,
-            timeout,
+            drop_timers,
+            vu,
             functions,
             devtools,
         })
@@ -222,7 +441,7 @@ impl V8VuScript {
 impl V8VuScript {
     /// The module's export `name` as JSON, `Null` if there is none.
     pub fn export(&self, name: &str) -> Result<serde_json::Value, ScriptError> {
-        run_guarded(&self.isolate, &self.watch, self.timeout, |isolate| {
+        run_guarded(&self.vu, |isolate| {
             v8::scope_with_context!(let scope, isolate, &self.context);
             v8::tc_scope!(let tc, scope);
             let exports = v8::Local::new(tc, &self.exports);
@@ -238,8 +457,8 @@ impl V8VuScript {
 impl Drop for V8VuScript {
     fn drop(&mut self) {
         if let Some(devtools) = self.devtools.take() {
-            let mut isolate = self.isolate.lock();
-            v8::scope_with_context!(let scope, &mut *isolate, &self.context);
+            let mut held = self.vu.seat.0.lock();
+            v8::scope_with_context!(let scope, &mut *held.isolate, &self.context);
             devtools.detach(scope.get_current_context());
         }
     }
@@ -257,11 +476,13 @@ impl VuScript for V8VuScript {
         }
         // SAFETY: the guard outlives the script execution and the host borrow
         // outlives the guard; scripts only run on this thread under `&mut self`.
-        let _guard = unsafe { self.host.attach(host) };
-        run_guarded(&self.isolate, &self.watch, self.timeout, |isolate| {
+        let _guard = unsafe { self.vu.host.attach(host) };
+        run_guarded(&self.vu, |isolate| {
             v8::scope_with_context!(let scope, isolate, &self.context);
             v8::tc_scope!(let tc, scope);
-            call_global(tc, "__loadr_drop_timers");
+            let drop_timers = v8::Local::new(tc, &self.drop_timers);
+            let this = v8::undefined(tc).into();
+            drop_timers.call(tc, this, &[]);
             if let Some(devtools) = &self.devtools {
                 devtools.before_call();
             }
@@ -294,11 +515,13 @@ impl VuScript for V8VuScript {
         code: &str,
     ) -> Result<serde_json::Value, ScriptError> {
         // SAFETY: as in `call_function`.
-        let _guard = unsafe { self.host.attach(host) };
-        run_guarded(&self.isolate, &self.watch, self.timeout, |isolate| {
+        let _guard = unsafe { self.vu.host.attach(host) };
+        run_guarded(&self.vu, |isolate| {
             v8::scope_with_context!(let scope, isolate, &self.context);
             v8::tc_scope!(let tc, scope);
-            call_global(tc, "__loadr_drop_timers");
+            let drop_timers = v8::Local::new(tc, &self.drop_timers);
+            let this = v8::undefined(tc).into();
+            drop_timers.call(tc, this, &[]);
             if let Some(devtools) = &self.devtools {
                 devtools.before_call();
             }
@@ -335,33 +558,55 @@ impl VuScript for V8VuScript {
     }
 }
 
-/// Lock the isolate and run `f` with the wall-clock deadline armed, mapping a
-/// forced termination to the limit that caused it.
+/// Lock the VU's isolate and run `f` with the wall-clock deadline armed, mapping
+/// a forced termination to the limit that caused it.
 fn run_guarded<R>(
-    isolate: &v8::SharedIsolate,
-    watch: &Watch,
-    timeout: Duration,
+    vu: &Vu,
     f: impl FnOnce(&mut v8::Isolate) -> Result<R, ScriptError>,
 ) -> Result<R, ScriptError> {
-    let mut isolate = isolate.lock();
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            RUNNING.set(std::ptr::null());
+        }
+    }
+
+    let Vu { watch, timeout, .. } = vu;
+    let engine = &vu.seat.0;
+    let mut held = engine.lock();
     *watch.deadline.lock() = Deadline {
-        at: Some(Instant::now() + timeout),
+        at: Some(Instant::now() + *timeout),
         expired: false,
+        running: true,
     };
-    let result = f(&mut isolate);
+    let held: *mut Held<'_> = &mut held;
+    let current = Running {
+        host: &vu.host,
+        graph: &vu.graph,
+        watch,
+        held,
+        shared: engine.shared,
+    };
+    RUNNING.set((&raw const current).cast());
+    let reset = Reset;
+    // SAFETY: `unlocked` also uses `held`, but only from inside `f`, where it is
+    // the callee and hands the isolate back before it returns.
+    let isolate: &mut v8::Isolate = unsafe { &mut (*held).isolate };
+    let result = f(isolate);
+    drop(reset);
     let expired = std::mem::take(&mut *watch.deadline.lock()).expired;
-    // Leave the isolate usable for the VU's next call.
+    // Leave the isolate usable for the next call.
     isolate.cancel_terminate_execution();
     let out_of_memory = watch.out_of_memory.swap(false, Ordering::SeqCst);
     if out_of_memory {
         isolate.low_memory_notification();
-        isolate.remove_near_heap_limit_callback(near_heap_limit, watch.heap_limit);
-        let data = watch as *const Watch as *mut c_void;
-        isolate.add_near_heap_limit_callback(near_heap_limit, data);
+        let limit = engine.memory_limit.saturating_mul(engine.vus());
+        isolate.remove_near_heap_limit_callback(near_heap_limit, limit);
+        isolate.add_near_heap_limit_callback(near_heap_limit, engine.data());
     }
     match result {
         Err(_) if out_of_memory => Err(ScriptError::OutOfMemory),
-        Err(_) if expired => Err(ScriptError::Timeout(timeout)),
+        Err(_) if expired => Err(ScriptError::Timeout(*timeout)),
         result => result,
     }
 }
@@ -371,18 +616,16 @@ fn run_guarded<R>(
 #[allow(clippy::type_complexity)]
 fn init_module<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    natives: &[v8::Global<v8::FunctionTemplate>],
     source: &Source,
     name: &str,
     devtools: Option<&Attached>,
 ) -> Result<Option<(v8::Local<'s, v8::Object>, HashSet<String>)>, ScriptError> {
     let evaluated = (|| {
         let global = scope.get_current_context().global(scope);
-        for (index, native) in NATIVES.iter().enumerate() {
-            let data = v8::Integer::new_from_unsigned(scope, index as u32);
-            let function = v8::Function::builder(call_native)
-                .data(data.into())
-                .build(scope)?;
-            let key = v8::String::new(scope, native)?;
+        for (name, native) in NATIVES.iter().zip(natives) {
+            let function = v8::Local::new(scope, native).get_function(scope)?;
+            let key = v8::String::new(scope, name)?;
             global.set(scope, key.into(), function.into())?;
         }
         for (name, source) in PRELUDE.iter() {
@@ -434,11 +677,13 @@ fn init_module<'s>(
     })())
 }
 
-fn call_global<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Option<Value<'s>> {
+fn global_function<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    name: &str,
+) -> Option<v8::Local<'s, v8::Function>> {
     let global = scope.get_current_context().global(scope);
     let key = v8::String::new(scope, name)?;
-    let function: v8::Local<v8::Function> = global.get(scope, key.into())?.try_into().ok()?;
-    function.call(scope, global.into(), &[])
+    global.get(scope, key.into())?.try_into().ok()
 }
 
 /// Fire timers until `promise` settles or none are left. V8 drains the
@@ -446,7 +691,9 @@ fn call_global<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> Option<Value
 fn run_timers(scope: &mut v8::PinScope<'_, '_>, promise: v8::Local<'_, v8::Promise>) -> Option<()> {
     while promise.state() == v8::PromiseState::Pending {
         v8::scope!(let scope, scope);
-        if !call_global(scope, "__loadr_next_timer")?.is_true() {
+        let next_timer = global_function(scope, "__loadr_next_timer")?;
+        let this = v8::undefined(scope).into();
+        if !next_timer.call(scope, this, &[])?.is_true() {
             break;
         }
     }
@@ -463,13 +710,13 @@ fn compile<'s>(
 
 /// Let later VUs reuse the code of every module this one has loaded.
 fn keep_module_code(scope: &mut v8::PinScope<'_, '_>, entry: &str, source: &Source) {
-    let Ok(graph) = graph(scope) else { return };
-    let resolver = Arc::clone(&graph.resolver);
-    let modules: Vec<_> = graph
-        .loaded
-        .iter()
-        .map(|(key, module)| (key.clone(), module.clone()))
-        .collect();
+    let Ok((resolver, modules)) = graph(|graph| {
+        let modules = graph.loaded.iter();
+        let modules = modules.map(|(key, module)| (key.clone(), module.clone()));
+        (Arc::clone(&graph.resolver), modules.collect::<Vec<_>>())
+    }) else {
+        return;
+    };
     for (key, module) in modules {
         let file = resolver.sources.get(&key);
         let source = match &file {
@@ -494,7 +741,7 @@ static HTML_BUNDLE: LazyLock<Source> =
     LazyLock::new(|| Source::new(include_str!("vendor/html.js")));
 static STDLIB: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("stdlib.js")));
 
-/// Every module a VU has loaded, kept in an isolate slot. Modules are keyed by
+/// Every module a VU has loaded. Modules are keyed by
 /// built-in name or absolute path.
 struct ModuleGraph {
     resolver: Arc<Resolver>,
@@ -503,9 +750,9 @@ struct ModuleGraph {
     edges: HashMap<(i32, String), String>,
 }
 
-fn graph<'a>(scope: &'a mut v8::PinScope<'_, '_>) -> Result<&'a mut ModuleGraph, Thrown> {
-    scope
-        .get_slot_mut::<ModuleGraph>()
+/// `f` must not call into V8.
+fn graph<R>(f: impl FnOnce(&mut ModuleGraph) -> R) -> Result<R, Thrown> {
+    running(|vu| f(&mut vu.graph.borrow_mut()))
         .ok_or_else(|| Thrown::Error("module graph is missing".to_string()))
 }
 
@@ -521,18 +768,14 @@ fn load_module<'s>(
     let script_id = module.script_id()?;
     let global = v8::Global::new(scope, module);
     // Registered before its imports are followed, so cycles terminate.
-    scope
-        .get_slot_mut::<ModuleGraph>()?
-        .loaded
-        .insert(name.to_string(), global);
+    graph(|graph| graph.loaded.insert(name.to_string(), global)).ok()?;
     let requests = module.get_module_requests();
     for i in 0..requests.length() {
         let request = requests.get(scope, i)?.cast::<v8::ModuleRequest>();
         let specifier = request.get_specifier().to_rust_string_lossy(scope);
         match import(scope, &specifier, name) {
             Ok(key) => {
-                let edges = &mut scope.get_slot_mut::<ModuleGraph>()?.edges;
-                edges.insert((script_id, specifier), key);
+                graph(|graph| graph.edges.insert((script_id, specifier), key)).ok()?;
             }
             Err(thrown) => {
                 thrown.throw(scope);
@@ -552,9 +795,9 @@ fn import(
     let builtin = node_module(scope, specifier)?;
     let key = match builtin {
         Some(_) => specifier.to_string(),
-        None => resolve_path(scope, specifier, referrer, false)?,
+        None => resolve_path(specifier, referrer, false)?,
     };
-    if graph(scope)?.loaded.contains_key(&key) {
+    if graph(|graph| graph.loaded.contains_key(&key))? {
         return Ok(key);
     }
     let source = match builtin {
@@ -565,17 +808,15 @@ fn import(
     Ok(key)
 }
 
-fn resolve_path(
-    scope: &mut v8::PinScope<'_, '_>,
-    specifier: &str,
-    referrer: &str,
-    require: bool,
-) -> Result<String, Thrown> {
+fn modules() -> Result<Arc<Resolver>, Thrown> {
+    graph(|graph| Arc::clone(&graph.resolver))
+}
+
+fn resolve_path(specifier: &str, referrer: &str, require: bool) -> Result<String, Thrown> {
     if let Some(url) = remote::resolve(specifier, referrer) {
         return url.map_err(Thrown::Error);
     }
-    let path = graph(scope)?
-        .resolver
+    let path = modules()?
         .resolve(specifier, referrer, require)
         .map_err(Thrown::Error)?;
     path.into_os_string()
@@ -583,18 +824,14 @@ fn resolve_path(
         .map_err(|path| Thrown::Error(format!("module path is not valid UTF-8: {path:?}")))
 }
 
-fn load_source(scope: &mut v8::PinScope<'_, '_>, path: &str) -> Result<Arc<Source>, Thrown> {
-    graph(scope)?
-        .resolver
-        .sources
-        .load(path)
-        .map_err(Thrown::Error)
+fn load_source(path: &str) -> Result<Arc<Source>, Thrown> {
+    modules()?.sources.load(path).map_err(Thrown::Error)
 }
 
 /// A file's source as an ES module. CommonJS and JSON are run here and wrapped
 /// in a module that re-exports `module.exports` and its keys, like Node does.
 fn file_as_module(scope: &mut v8::PinScope<'_, '_>, path: &str) -> Result<Arc<Source>, Thrown> {
-    let source = load_source(scope, path)?;
+    let source = load_source(path)?;
     let is_esm = *source.is_esm.get_or_init(|| {
         v8::tc_scope!(let tc, scope);
         // `import`/`export` do not parse inside a function.
@@ -673,10 +910,9 @@ fn resolve_module<'s>(
 ) -> Option<v8::Local<'s, v8::Module>> {
     v8::callback_scope!(unsafe scope, context);
     let specifier = specifier.to_rust_string_lossy(scope);
-    let graph = scope.get_slot::<ModuleGraph>()?;
-    let key = graph.edges.get(&(referrer.script_id()?, specifier))?;
-    let module = graph.loaded.get(key)?.clone();
-    Some(v8::Local::new(scope, module))
+    let edge = (referrer.script_id()?, specifier);
+    let module = graph(|graph| graph.loaded.get(graph.edges.get(&edge)?).cloned());
+    Some(v8::Local::new(scope, module.ok()??))
 }
 
 /// `import(specifier)`.
@@ -692,7 +928,7 @@ fn import_dynamically<'s>(
     v8::tc_scope!(let tc, scope);
     let promise = match import(tc, &specifier, &referrer) {
         Ok(key) => (|| {
-            let module = tc.get_slot::<ModuleGraph>()?.loaded.get(&key)?.clone();
+            let module = graph(|graph| graph.loaded.get(&key).cloned()).ok()??;
             let module = v8::Local::new(tc, module);
             module.instantiate_module(tc, resolve_module)?;
             let evaluated: v8::Local<v8::Promise> = module.evaluate(tc)?.try_into().ok()?;
@@ -856,8 +1092,27 @@ fn json_to_js<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     value: &serde_json::Value,
 ) -> Result<Value<'s>, Thrown> {
-    if value.is_null() {
-        return Ok(v8::null(scope).into());
+    match value {
+        serde_json::Value::Null => return Ok(v8::null(scope).into()),
+        serde_json::Value::Bool(value) => return Ok(v8::Boolean::new(scope, *value).into()),
+        serde_json::Value::String(value) => return string(scope, value),
+        serde_json::Value::Number(value) => {
+            let value = value.as_f64().unwrap_or(f64::NAN);
+            return Ok(v8::Number::new(scope, value).into());
+        }
+        // Every iteration gets one of these; larger values parse faster.
+        serde_json::Value::Object(fields)
+            if fields.len() <= 4 && !fields.values().any(|v| v.is_object() || v.is_array()) =>
+        {
+            let object = v8::Object::new(scope);
+            for (key, value) in fields {
+                let key = string(scope, key)?.cast::<v8::Name>();
+                let value = json_to_js(scope, value)?;
+                object.create_data_property(scope, key, value);
+            }
+            return Ok(object.into());
+        }
+        _ => {}
     }
     let text = string(scope, &value.to_string())?.cast::<v8::String>();
     v8::json::parse(scope, text).ok_or(Thrown::Pending)
@@ -1045,12 +1300,12 @@ fn native<'s>(
     name: &str,
     args: &v8::FunctionCallbackArguments<'s>,
 ) -> Result<Value<'s>, Thrown> {
-    let cell = scope.get_slot::<HostCell>().cloned().unwrap_or_default();
+    let cell = running(|vu| vu.host.clone()).unwrap_or_default();
     let no_host = |_| Thrown::Error(globals::NO_HOST.to_string());
     match name {
         "__loadr_sleep" => {
             let seconds = args.get(0).number_value(scope).ok_or(Thrown::Pending)?;
-            cell.with_host(|h| h.sleep(seconds)).map_err(no_host)?;
+            unlocked(|| cell.with_host(|h| h.sleep(seconds))).map_err(no_host)?;
         }
         "__loadr_check" => {
             let name = to_string(scope, args.get(0))?;
@@ -1092,7 +1347,7 @@ fn native<'s>(
             let mode = opt_string(scope, args.get(1))?;
             let bytes = match cell.with_host(|h| h.open_file(&path)) {
                 Ok(bytes) => bytes,
-                Err(_) => read_test_file(&graph(scope)?.resolver.base_dir, &path),
+                Err(_) => read_test_file(&modules()?.base_dir, &path),
             };
             let bytes = bytes.map_err(Thrown::Error)?;
             return if mode.as_deref() == Some("b") {
@@ -1143,12 +1398,24 @@ fn native<'s>(
             return json_to_js(scope, &row);
         }
         "__loadr_http" => {
-            let args = [args.get(0), args.get(1), args.get(2), args.get(3)];
-            let request = http_request(scope, args)?;
-            let response = cell
-                .with_host(|h| h.http_request(request))
-                .map_err(no_host)?;
-            return http_response(scope, response);
+            let options = args.get(3);
+            let mut call = [
+                args.get(0),
+                args.get(1),
+                args.get(2),
+                options,
+                options,
+                options,
+                options,
+            ];
+            if let Ok(options) = v8::Local::<v8::Object>::try_from(options) {
+                for (i, key) in ["headers", "tags", "name"].into_iter().enumerate() {
+                    call[3 + i] = get(scope, options, key)?;
+                }
+            }
+            let request = http_request(scope, call)?;
+            let response = unlocked(|| cell.with_host(|h| h.http_request(request)));
+            return response_object(scope, response.map_err(no_host)?);
         }
         "__loadr_digest" => {
             let algo = to_string(scope, args.get(0))?;
@@ -1190,14 +1457,14 @@ fn native<'s>(
         "__loadr_resolve" => {
             let specifier = to_string(scope, args.get(0))?;
             let referrer = to_string(scope, args.get(1))?;
-            let path = resolve_path(scope, &specifier, &referrer, true)?;
+            let path = resolve_path(&specifier, &referrer, true)?;
             return string(scope, &path);
         }
         "__loadr_load" => {
             // Scripts can call this directly, so it re-applies the path rules.
             let path = to_string(scope, args.get(0))?;
-            let path = resolve_path(scope, &path, &path, true)?;
-            let source = load_source(scope, &path)?;
+            let path = resolve_path(&path, &path, true)?;
+            let source = load_source(&path)?;
             if path.ends_with(".json") {
                 return source.text(scope).map(Into::into).ok_or(Thrown::Pending);
             }
@@ -1229,7 +1496,7 @@ fn native<'s>(
         "__loadr_declare_metric" => {
             let name = to_string(scope, args.get(0))?;
             let kind = to_string(scope, args.get(1))?;
-            graph(scope)?.resolver.metrics.lock().insert(name, kind);
+            modules()?.metrics.lock().insert(name, kind);
         }
         "__loadr_http_batch" => {
             let calls = args.get(0).cast::<v8::Array>();
@@ -1238,24 +1505,22 @@ fn native<'s>(
             for i in 0..calls.length() {
                 let call = calls.get_index(scope, i).ok_or(Thrown::Pending)?;
                 let call = call.cast::<v8::Array>();
-                let mut args = [v8::undefined(scope).into(); 4];
+                let mut args = [v8::undefined(scope).into(); 7];
                 for (i, arg) in args.iter_mut().enumerate() {
                     *arg = call.get_index(scope, i as u32).ok_or(Thrown::Pending)?;
                 }
                 requests.push(http_request(scope, args)?);
-                let options = args[3].to_object(scope).ok_or(Thrown::Pending)?;
-                binary.push(get(scope, options, "binary")?.is_true());
+                binary.push(match v8::Local::<v8::Object>::try_from(args[6]) {
+                    Ok(options) => get(scope, options, "binary")?.is_true(),
+                    Err(_) => false,
+                });
             }
-            let responses = cell
-                .with_host(|h| h.http_batch(requests))
-                .map_err(no_host)?;
-            let list = v8::Array::new(scope, responses.len() as i32);
-            for (i, (response, binary)) in responses.into_iter().zip(binary).enumerate() {
-                let response = http_batch_response(scope, response, binary)?;
-                list.set_index(scope, i as u32, response)
-                    .ok_or(Thrown::Pending)?;
-            }
-            return Ok(list.into());
+            let responses = unlocked(|| cell.with_host(|h| h.http_batch(requests)));
+            let responses = responses.map_err(no_host)?.into_iter().zip(binary);
+            let responses = responses
+                .map(|(response, binary)| response_list(scope, response, binary))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(v8::Array::new_with_elements(scope, &responses).into());
         }
         "__loadr_jar_header" => {
             let jar = jar_id(scope, args.get(0));
@@ -1281,12 +1546,7 @@ fn native<'s>(
         }
         "__loadr_shared_length" => {
             let name = to_string(scope, args.get(0))?;
-            let length = graph(scope)?
-                .resolver
-                .arrays
-                .lock()
-                .get(&name)
-                .map(|a| a.len());
+            let length = modules()?.arrays.lock().get(&name).map(|a| a.len());
             if let Some(length) = length {
                 return Ok(v8::Number::new(scope, length as f64).into());
             }
@@ -1301,16 +1561,14 @@ fn native<'s>(
                 })
                 .collect::<Result<_, _>>()?;
             // Another VU may have been first; everyone uses its copy.
-            let length = {
-                let mut arrays = graph(scope)?.resolver.arrays.lock();
-                arrays.entry(name).or_insert(items).len()
-            };
+            let modules = modules()?;
+            let length = modules.arrays.lock().entry(name).or_insert(items).len();
             return Ok(v8::Number::new(scope, length as f64).into());
         }
         "__loadr_shared_item" => {
             let name = to_string(scope, args.get(0))?;
             let index = args.get(1).uint32_value(scope).ok_or(Thrown::Pending)?;
-            let array = graph(scope)?.resolver.arrays.lock().get(&name).cloned();
+            let array = modules()?.arrays.lock().get(&name).cloned();
             if let Some(item) = array.as_ref().and_then(|a| a.get(index as usize)) {
                 return string(scope, item);
             }
@@ -1352,7 +1610,8 @@ fn native<'s>(
         "__loadr_pause" => {
             let ms = args.get(0).number_value(scope).ok_or(Thrown::Pending)?;
             // `clamp` passes NaN through, `as` turns it into 0.
-            std::thread::sleep(Duration::from_millis(ms.clamp(0.0, 50.0) as u64));
+            let pause = Duration::from_millis(ms.clamp(0.0, 50.0) as u64);
+            unlocked(|| std::thread::sleep(pause));
         }
         "__loadr_buffer_source" => return string(scope, include_str!("vendor/buffer.js")),
         "__loadr_utf8_encode" => {
@@ -1450,20 +1709,23 @@ fn jar_id(scope: &mut v8::PinScope<'_, '_>, value: Value<'_>) -> Option<u32> {
     value.uint32_value(scope).filter(|id| *id != 0)
 }
 
-/// `args` are the method, URL, body and options.
+/// `args` are the method, URL, body, headers, tags, metric name and the rarer options.
 fn http_request<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    args: [Value<'s>; 4],
+    args: [Value<'s>; 7],
 ) -> Result<HostHttpRequest, Thrown> {
     let mut request = HostHttpRequest {
         method: to_string(scope, args[0])?,
         url: to_string(scope, args[1])?,
+        headers: string_pairs(scope, args[3])?,
+        tags: string_pairs(scope, args[4])?,
+        name: opt_string(scope, args[5])?,
         ..Default::default()
     };
     if !args[2].is_null_or_undefined() {
         request.body = Some(to_bytes(scope, args[2])?);
     }
-    if let Ok(params) = v8::Local::<v8::Object>::try_from(args[3]) {
+    if let Ok(params) = v8::Local::<v8::Object>::try_from(args[6]) {
         let jar = get(scope, params, "jar")?;
         request.jar = jar_id(scope, jar);
         let without = get(scope, params, "without_cookies")?;
@@ -1484,12 +1746,6 @@ fn http_request<'s>(
             let ranges = js_to_json(scope, expected)?;
             request.expected_statuses = serde_json::from_value(ranges).ok();
         }
-        let headers = get(scope, params, "headers")?;
-        request.headers = string_pairs(scope, headers)?;
-        let tags = get(scope, params, "tags")?;
-        request.tags = string_pairs(scope, tags)?;
-        let name = get(scope, params, "name")?;
-        request.name = opt_string(scope, name)?;
         let timeout = get(scope, params, "timeout")?;
         request.timeout_ms = if timeout.is_null_or_undefined() {
             None
@@ -1505,12 +1761,26 @@ fn http_request<'s>(
     Ok(request)
 }
 
-fn http_response<'s>(
+fn ms_values(t: &Timings) -> [(&'static str, f64); 8] {
+    [
+        ("dns_ms", t.dns_ms),
+        ("connect_ms", t.connect_ms),
+        ("tls_ms", t.tls_ms),
+        ("sending_ms", t.sending_ms),
+        ("waiting_ms", t.waiting_ms),
+        ("receiving_ms", t.receiving_ms),
+        ("duration_ms", t.duration_ms),
+        ("blocked_ms", t.blocked_ms),
+    ]
+}
+
+/// The response for `prelude.js`.
+fn response_object<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    mut response: HostHttpResponse,
+    response: HostHttpResponse,
 ) -> Result<Value<'s>, Thrown> {
     let mut headers = serde_json::Map::new();
-    for (key, value) in std::mem::take(&mut response.headers) {
+    for (key, value) in response.headers {
         let key = key.to_ascii_lowercase();
         let merged = match headers.get(&key).and_then(|v| v.as_str()) {
             Some(existing) => format!("{existing}, {value}"),
@@ -1518,26 +1788,10 @@ fn http_response<'s>(
         };
         headers.insert(key, merged.into());
     }
-    response_object(scope, response, headers.into(), false)
-}
-
-/// Like [`http_response`], with the headers as they came: `[name, value]` pairs.
-fn http_batch_response<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    mut response: HostHttpResponse,
-    binary: bool,
-) -> Result<Value<'s>, Thrown> {
-    let headers = json!(std::mem::take(&mut response.headers));
-    response_object(scope, response, headers, binary)
-}
-
-fn response_object<'s>(
-    scope: &mut v8::PinScope<'s, '_>,
-    response: HostHttpResponse,
-    headers: serde_json::Value,
-    binary: bool,
-) -> Result<Value<'s>, Thrown> {
-    let timings = &response.timings;
+    let timings: serde_json::Map<_, _> = ms_values(&response.timings)
+        .into_iter()
+        .map(|(key, ms)| (key.to_string(), ms.into()))
+        .collect();
     let value = json_to_js(
         scope,
         &json!({
@@ -1545,16 +1799,7 @@ fn response_object<'s>(
             "status_text": response.status_text,
             "headers": headers,
             "duration_ms": response.duration_ms,
-            "timings": {
-                "dns_ms": timings.dns_ms,
-                "connect_ms": timings.connect_ms,
-                "tls_ms": timings.tls_ms,
-                "sending_ms": timings.sending_ms,
-                "waiting_ms": timings.waiting_ms,
-                "receiving_ms": timings.receiving_ms,
-                "duration_ms": timings.duration_ms,
-                "blocked_ms": timings.blocked_ms,
-            },
+            "timings": timings,
             "error": response.error,
             "url": response.url,
             "protocol": response.protocol_version,
@@ -1563,12 +1808,46 @@ fn response_object<'s>(
     // Set directly rather than through JSON: bodies can be large.
     let object = value.to_object(scope).ok_or(Thrown::Pending)?;
     let key = string(scope, "body")?;
+    let body = string(scope, &String::from_utf8_lossy(&response.body))?;
+    object.set(scope, key, body).ok_or(Thrown::Pending)?;
+    Ok(value)
+}
+
+/// The response for `stdlib.js`, which takes it apart as the script asks for it:
+/// status, status text, `name\nvalue` headers, body, error, URL, protocol, timings.
+fn response_list<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    response: HostHttpResponse,
+    binary: bool,
+) -> Result<Value<'s>, Thrown> {
+    let mut headers = String::new();
+    for (name, value) in &response.headers {
+        if !headers.is_empty() {
+            headers.push('\n');
+        }
+        headers.extend([name.as_str(), "\n", value.as_str()]);
+    }
     let body = if binary {
         let store = v8::ArrayBuffer::new_backing_store_from_vec(response.body).make_shared();
         v8::ArrayBuffer::with_backing_store(scope, &store).into()
     } else {
         string(scope, &String::from_utf8_lossy(&response.body))?
     };
-    object.set(scope, key, body).ok_or(Thrown::Pending)?;
-    Ok(value)
+    let error = match &response.error {
+        Some(error) => string(scope, error)?,
+        None => v8::null(scope).into(),
+    };
+    let mut values = vec![
+        v8::Number::new(scope, response.status as f64).into(),
+        string(scope, &response.status_text)?,
+        string(scope, &headers)?,
+        body,
+        error,
+        string(scope, &response.url)?,
+        string(scope, &response.protocol_version)?,
+    ];
+    for (_, ms) in ms_values(&response.timings) {
+        values.push(v8::Number::new(scope, ms).into());
+    }
+    Ok(v8::Array::new_with_elements(scope, &values).into())
 }

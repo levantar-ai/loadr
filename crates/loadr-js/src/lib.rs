@@ -73,6 +73,8 @@ pub struct JsEngine {
     module_name: String,
     timeout: Duration,
     memory_limit: usize,
+    /// `None` when the plan limits each VU's memory (V8 only).
+    isolates: Option<v8_engine::Isolates>,
     functions: HashSet<String>,
     /// The script's `options` export (V8 only).
     options: serde_json::Value,
@@ -116,6 +118,10 @@ impl JsEngine {
             module_name,
             timeout,
             memory_limit,
+            isolates: match config.memory_limit_mb {
+                Some(0) | None => Some(Default::default()),
+                Some(_) => None,
+            },
             functions: HashSet::new(),
             options: serde_json::Value::Null,
             runtime: config.engine.unwrap_or_default(),
@@ -166,6 +172,8 @@ impl JsEngine {
             Arc::clone(&self.resolver),
             self.timeout,
             self.memory_limit,
+            // The debugger and the profiler attach to a whole isolate.
+            self.isolates.as_ref().filter(|_| devtools.is_none()),
             devtools,
         )
     }

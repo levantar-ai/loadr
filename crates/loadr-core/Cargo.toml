@@ -36,6 +36,9 @@ base64 = { workspace = true }
 uuid = { workspace = true }
 humantime = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["mm", "param"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 serde_yaml = { workspace = true }

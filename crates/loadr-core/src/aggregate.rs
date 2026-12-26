@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use hdrhistogram::serialization::{Deserializer as HdrDeserializer, Serializer as _, V2Serializer};
 use hdrhistogram::Histogram;
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::metrics::{now_millis, MetricKind, Sample, Tags};
@@ -300,9 +301,22 @@ pub struct MetricsDelta {
     pub series: Vec<SeriesDelta>,
 }
 
+/// Keeps the addresses it is found by alive, so that they stay unique.
+struct Recent {
+    tags: Arc<Tags>,
+    /// Metric and its position in `Aggregator::series`.
+    series: Vec<(Arc<str>, usize)>,
+}
+
+/// Tag sets to remember. Runs with a new tag set per request never reuse one.
+const MAX_RECENT: usize = 16_384;
+
 /// The aggregator.
 pub struct Aggregator {
-    series: HashMap<SeriesKey, Series>,
+    series: IndexMap<SeriesKey, Series>,
+    /// Series of the tag sets seen lately, by the tag set's address: comparing
+    /// every tag of every sample is slow, and VUs reuse their tag sets.
+    recent: HashMap<usize, Recent>,
     start: Instant,
     last_snapshot: Instant,
     seq: u64,
@@ -317,7 +331,8 @@ impl Default for Aggregator {
 impl Aggregator {
     pub fn new() -> Self {
         Aggregator {
-            series: HashMap::new(),
+            series: IndexMap::new(),
+            recent: HashMap::new(),
             start: Instant::now(),
             last_snapshot: Instant::now(),
             seq: 0,
@@ -325,17 +340,42 @@ impl Aggregator {
     }
 
     pub fn record(&mut self, sample: &Sample) {
-        self.seq += 1;
-        let key = SeriesKey {
-            metric: sample.metric.clone(),
-            tags: sample.tags.clone(),
-        };
-        let seq = self.seq;
-        let series = self
-            .series
-            .entry(key)
-            .or_insert_with(|| Series::new(sample.kind));
-        series.record(sample.value, seq);
+        let values = [(&sample.metric, sample.kind, sample.value)];
+        self.record_all(&sample.tags, values.into_iter());
+    }
+
+    /// Record values that share one tag set.
+    pub fn record_all<'a>(
+        &mut self,
+        tags: &Arc<Tags>,
+        values: impl Iterator<Item = (&'a Arc<str>, MetricKind, f64)>,
+    ) {
+        let address = Arc::as_ptr(tags) as usize;
+        if self.recent.len() >= MAX_RECENT && !self.recent.contains_key(&address) {
+            self.recent.clear();
+        }
+        let recent = self.recent.entry(address).or_insert_with(|| Recent {
+            tags: Arc::clone(tags),
+            series: Vec::new(),
+        });
+        for (metric, kind, value) in values {
+            self.seq += 1;
+            let known = recent.series.iter().find(|(m, _)| Arc::ptr_eq(m, metric));
+            let index = match known {
+                Some((_, index)) => *index,
+                None => {
+                    let entry = self.series.entry(SeriesKey {
+                        metric: Arc::clone(metric),
+                        tags: Arc::clone(&recent.tags),
+                    });
+                    let index = entry.index();
+                    entry.or_insert_with(|| Series::new(kind));
+                    recent.series.push((Arc::clone(metric), index));
+                    index
+                }
+            };
+            self.series[index].record(value, self.seq);
+        }
     }
 
     pub fn elapsed(&self) -> Duration {
@@ -783,6 +823,23 @@ mod tests {
         let s2 = agg.snapshot();
         assert_eq!(s2.find("reqs").unwrap().interval_sum, 2.0);
         assert_eq!(s2.find("reqs").unwrap().agg.sum, 7.0);
+    }
+
+    #[test]
+    fn equal_tag_sets_are_one_series_wherever_they_come_from() {
+        let mut agg = Aggregator::new();
+        let metric: Arc<str> = Arc::from("d");
+        // More tag sets than are remembered, dropped so that addresses recur.
+        for i in 0..2 * MAX_RECENT {
+            let user = (i % 3).to_string();
+            let tags = Arc::new(Tags::from([("user".to_string(), user)]));
+            let value = [(&metric, MetricKind::Counter, 1.0)];
+            agg.record_all(&tags, value.into_iter());
+        }
+        let snapshot = agg.snapshot();
+        assert_eq!(snapshot.series.len(), 3);
+        let total: f64 = snapshot.series.iter().map(|s| s.agg.sum).sum();
+        assert_eq!(total, 2.0 * MAX_RECENT as f64);
     }
 
     #[test]

@@ -174,6 +174,17 @@ const headerObject = (pairs, alias) => {
   });
 };
 
+// Where `__loadr_http_batch` puts what is read here by more than one function.
+const STATUS = 0;
+const HEADERS = 2;
+const ERROR = 4;
+const headerPairs = (raw) => {
+  const parts = raw[HEADERS] ? raw[HEADERS].split("\n") : [];
+  const pairs = [];
+  for (let i = 0; i < parts.length; i += 2) pairs.push([parts[i], parts[i + 1]]);
+  return pairs;
+};
+
 const errorCode = (response) => {
   const error = response.error;
   if (!error) return response.status >= 400 ? 1000 + response.status : 0;
@@ -229,35 +240,71 @@ let expected;
 
 const makeHttp = (alias) => {
   class Response {
-    constructor(raw, request, binary) {
-      const { headers, timings, ...rest } = raw;
-      Object.assign(this, rest);
-      this.headers = headerObject(headers, alias);
-      this.timings = {
-        ...timings,
-        duration: timings.duration_ms,
-        blocked: timings.blocked_ms,
-        looking_up: timings.dns_ms,
-        connecting: timings.connect_ms,
-        tls_handshaking: timings.tls_ms,
-        sending: timings.sending_ms,
-        waiting: timings.waiting_ms,
-        receiving: timings.receiving_ms,
-      };
-      this.cookies = {};
-      for (const [name, value] of headers) {
-        if (name.toLowerCase() !== "set-cookie") continue;
-        const cookie = parseSetCookie(value);
-        (this.cookies[cookie.name] ??= []).push(cookie);
-      }
+    #raw;
+    #request;
+    constructor(raw, request, discard) {
+      this.#raw = raw;
+      this.#request = request;
+      this.status = raw[STATUS];
+      this.status_text = raw[1];
+      this.body = discard ? null : raw[3];
+      this.error = raw[ERROR];
+      this.url = raw[5];
+      this.protocol = raw[6];
+      this.duration_ms = raw[13];
+      this.error_code = errorCode(this);
       if (alias) {
         this.error ??= "";
-        this.proto = raw.protocol === "HTTP/2" ? "HTTP/2.0" : raw.protocol;
+        this.proto = this.protocol === "HTTP/2" ? "HTTP/2.0" : this.protocol;
       }
-      this.error_code = errorCode(raw);
-      this.request = request;
-      if (request.discard) this.body = null;
-      delete request.discard;
+    }
+    // Most scripts read few of these, so each is made when first asked for.
+    #keep(name, value) {
+      Object.defineProperty(this, name, {
+        value, writable: true, enumerable: true, configurable: true,
+      });
+      return value;
+    }
+    get headers() {
+      return this.#keep("headers", headerObject(headerPairs(this.#raw), alias));
+    }
+    set headers(value) {
+      this.#keep("headers", value);
+    }
+    get timings() {
+      const [dns, connect, tls, sending, waiting, receiving, duration, blocked] =
+        this.#raw.slice(7);
+      return this.#keep("timings", {
+        dns_ms: dns, connect_ms: connect, tls_ms: tls, sending_ms: sending,
+        waiting_ms: waiting, receiving_ms: receiving, duration_ms: duration, blocked_ms: blocked,
+        duration, blocked, looking_up: dns, connecting: connect, tls_handshaking: tls,
+        sending, waiting, receiving,
+      });
+    }
+    set timings(value) {
+      this.#keep("timings", value);
+    }
+    get cookies() {
+      const cookies = {};
+      for (const [name, value] of headerPairs(this.#raw)) {
+        if (name.toLowerCase() !== "set-cookie") continue;
+        const cookie = parseSetCookie(value);
+        (cookies[cookie.name] ??= []).push(cookie);
+      }
+      return this.#keep("cookies", cookies);
+    }
+    set cookies(value) {
+      this.#keep("cookies", value);
+    }
+    get request() {
+      return this.#keep("request", this.#request());
+    }
+    set request(value) {
+      this.#keep("request", value);
+    }
+    toJSON() {
+      const { headers, timings, cookies, request } = this;
+      return { ...this, headers, timings, cookies, request };
     }
     json(selector) {
       if (!defined(this.body)) throw new Error("the response has no body to read as JSON");
@@ -304,9 +351,8 @@ const makeHttp = (alias) => {
     const p = params ?? {};
     // From http.url`...`: metrics are grouped by the template, not each URL.
     let url = String(target?.url ?? target);
-    const tags = { ...p.tags };
-    let name = tags.name ?? p.name ?? target?.name;
-    delete tags.name;
+    const { name: tagged, ...tags } = p.tags ?? {};
+    let name = tagged ?? p.name ?? target?.name;
     const headers = {};
     for (const [key, value] of Object.entries(p.headers ?? {})) {
       if (defined(value)) headers[key] = String(value);
@@ -314,7 +360,7 @@ const makeHttp = (alias) => {
     const has = (name) => Object.keys(headers).some((key) => key.toLowerCase() === name);
 
     let credentials;
-    if (/^https?:\/\/[^/?#]*@/i.test(url)) {
+    if (url.includes("@") && /^https?:\/\/[^/?#]*@/i.test(url)) {
       const parts = new URL(url);
       credentials = [parts.username, parts.password].map(decodeURIComponent);
       parts.username = parts.password = "";
@@ -333,7 +379,7 @@ const makeHttp = (alias) => {
     if (type && !has("content-type")) headers["Content-Type"] = type;
 
     const jar = p.jar && CookieJar.id(p.jar);
-    let without = [];
+    let without;
     if (p.cookies) {
       const cookies = Object.entries(p.cookies).map(([name, cookie]) =>
         defined(cookie?.value) ? { name, ...cookie } : { name, value: cookie }
@@ -345,42 +391,48 @@ const makeHttp = (alias) => {
     }
     const callback = p.responseCallback === undefined ? expected : p.responseCallback;
     method = String(method).toUpperCase();
-    const native = {
-      headers, tags, name, jar,
-      without_cookies: without,
-      timeout: p.timeout,
-      max_redirects: p.redirects,
-      expected: callback === null ? [] : callback?.ranges,
-      binary: p.responseType === "binary",
-      discard: p.responseType === undefined ? undefined : p.responseType === "none",
+    // Native code looks up each of these, so leave out what is not set.
+    let options;
+    const option = (key, value) => {
+      if (defined(value)) (options ??= {})[key] = value;
     };
+    const discard = p.responseType === undefined ? undefined : p.responseType === "none";
+    if (params || callback !== undefined) {
+      option("jar", jar);
+      option("without_cookies", without);
+      option("timeout", p.timeout);
+      option("max_redirects", p.redirects);
+      option("expected", callback === null ? [] : callback?.ranges);
+      option("binary", p.responseType === "binary" ? true : undefined);
+      option("discard", discard);
+    }
+    const some = (object) => (Object.keys(object).length ? object : undefined);
+    const sent = () => ({
+      method, url, body: isBytes(body) ? "" : (body ?? ""), cookies: p.cookies ?? {},
+      headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, [v]])),
+    });
     return {
-      call: [method, url, body, native],
+      call: () => [method, url, body, some(headers), some(tags), name, options],
       finish(raw) {
-        const sent = {
-          method, url, body: isBytes(body) ? "" : (body ?? ""), cookies: p.cookies ?? {},
-          headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, [v]])),
-          discard: native.discard === true,
-        };
-        if (raw.error && p.throw) throw new Error(`${method} ${url}: ${raw.error}`);
-        if (raw.error && alias) console.warn(`${method} ${url} failed: ${raw.error}`);
-        return new Response(raw, sent);
+        if (raw[ERROR] && p.throw) throw new Error(`${method} ${url}: ${raw[ERROR]}`);
+        if (raw[ERROR] && alias) console.warn(`${method} ${url} failed: ${raw[ERROR]}`);
+        return new Response(raw, sent, discard === true);
       },
       // The request again, answering a digest challenge in `raw`.
       retry(raw) {
-        if (auth !== "digest" || !credentials || raw.status !== 401) return;
-        const challenge = raw.headers.find(
+        if (auth !== "digest" || !credentials || raw[STATUS] !== 401) return;
+        const challenge = headerPairs(raw).find(
           ([name, value]) => name.toLowerCase() === "www-authenticate" && /^digest /i.test(value)
         );
         if (!challenge) return;
         headers.Authorization = digestAuth(challenge[1], credentials, method, url);
-        return this.call;
+        return this.call();
       },
     };
   };
 
   const send = (requests) => {
-    const raws = __loadr_http_batch(requests.map((request) => request.call));
+    const raws = __loadr_http_batch(requests.map((request) => request.call()));
     return requests.map((request, i) => {
       const again = request.retry(raws[i]);
       return request.finish(again ? __loadr_http_batch([again])[0] : raws[i]);

@@ -47,6 +47,30 @@ pub struct ExecEnv {
     pub external_target: Option<watch::Receiver<u64>>,
 }
 
+/// Start a VU; the receiver ends with it. A VU whose iterations are one script
+/// call blocks for most of its life, so it gets a thread: as a task it would
+/// hand its worker over to another thread for every call.
+fn spawn_vu(
+    env: &ExecEnv,
+    vu: impl std::future::Future<Output = ()> + Send + 'static,
+) -> oneshot::Receiver<()> {
+    let (done, ended) = oneshot::channel();
+    let vu = async move {
+        vu.await;
+        drop(done);
+    };
+    let program = &env.runner.program;
+    if env.script.is_none() || program.exec.is_none() || !program.steps.is_empty() {
+        tokio::spawn(vu);
+        return ended;
+    }
+    let runtime = tokio::runtime::Handle::current();
+    if let Err(e) = crate::stack::spawn(move || runtime.block_on(vu)) {
+        tracing::error!(error = %e, "failed to start a VU: the system is out of threads");
+    }
+    ended
+}
+
 struct VuWorker {
     ctx: VuContext,
     script: Option<Box<dyn crate::script::VuScript>>,
@@ -299,7 +323,7 @@ async fn run_constant_vus(
     for _ in 0..vus {
         let env = env.clone();
         let cancel = scenario_cancel.clone();
-        handles.push(tokio::spawn(async move {
+        handles.push(spawn_vu(&env.clone(), async move {
             let mut worker = env.new_worker();
             env.active_vus.fetch_add(1, Ordering::Relaxed);
             while Instant::now() < soft_deadline
@@ -411,7 +435,7 @@ async fn run_allocated_pool(
         let env = env.clone();
         let cancel = scenario_cancel.clone();
         let mut allowed = allowed_rx.clone();
-        handles.push(tokio::spawn(async move {
+        handles.push(spawn_vu(&env.clone(), async move {
             let mut worker: Option<VuWorker> = None;
             let mut active = false;
             loop {
@@ -511,7 +535,7 @@ async fn run_iterations(
         let env = env.clone();
         let cancel = scenario_cancel.clone();
         let shared = shared.clone();
-        handles.push(tokio::spawn(async move {
+        handles.push(spawn_vu(&env.clone(), async move {
             let mut worker = env.new_worker();
             env.active_vus.fetch_add(1, Ordering::Relaxed);
             let mut done = 0u64;
@@ -636,7 +660,7 @@ async fn run_arrival_rate(
          env: ExecEnv,
          cancel: CancellationToken,
          idle_tx: mpsc::UnboundedSender<oneshot::Sender<()>>| {
-            tokio::spawn(async move {
+            spawn_vu(&env.clone(), async move {
                 let mut worker = env.new_worker();
                 env.active_vus.fetch_add(1, Ordering::Relaxed);
                 let mut first = run_first;

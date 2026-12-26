@@ -102,9 +102,28 @@ pub fn apply_env(entries: &[String]) -> anyhow::Result<Option<String>> {
     Ok(block)
 }
 
+/// Files with a report's extension that other tools act on.
+const PROJECT_FILES: [&str; 14] = [
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "tsconfig.json",
+    "jsconfig.json",
+    "deno.json",
+    "composer.json",
+    "requirements.txt",
+    "constraints.txt",
+    "cmakelists.txt",
+    "pom.xml",
+    "build.xml",
+    "claude.md",
+    "agents.md",
+];
+
 /// Write a file that `handleSummary()` returned. Scripts may contain downloaded
 /// code, so it must land in `cwd` (which `path` is relative to) or `test_dir`,
-/// and never on a symlink or in something hidden such as `.git` or `.bashrc`.
+/// and never on a symlink, in something hidden such as `.git` or `.bashrc`, or on
+/// anything but a report: source code and project files run or steer other tools.
 pub fn write_summary(path: &str, content: &str, cwd: &Path, test_dir: &Path) -> anyhow::Result<()> {
     let target = cwd.join(path);
     let name = target.file_name().context("it is not a file name")?;
@@ -117,6 +136,19 @@ pub fn write_summary(path: &str, content: &str, cwd: &Path, test_dir: &Path) -> 
     anyhow::ensure!(
         inside,
         "it must be a visible file in the working directory or the test's directory"
+    );
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    let is_report = [".json", ".html", ".txt", ".xml", ".csv", ".md"]
+        .iter()
+        .any(|extension| name.ends_with(extension));
+    anyhow::ensure!(
+        is_report,
+        "its name must end in .json, .html, .txt, .xml, .csv or .md"
+    );
+    let in_packages = target.iter().any(|part| part == "node_modules");
+    anyhow::ensure!(
+        !in_packages && !PROJECT_FILES.contains(&name.as_str()),
+        "it is a project file"
     );
     anyhow::ensure!(!target.is_symlink(), "it is a symbolic link");
     std::fs::write(&target, content)?;
@@ -134,6 +166,7 @@ mod tests {
         let test_dir = root.path().join("tests");
         std::fs::create_dir_all(cwd.join(".git/hooks")).expect("mkdir");
         std::fs::create_dir_all(cwd.join("out")).expect("mkdir");
+        std::fs::create_dir_all(cwd.join("node_modules")).expect("mkdir");
         std::fs::create_dir_all(&test_dir).expect("mkdir");
         let write = |path: &str| write_summary(path, "x", &cwd, &test_dir);
 
@@ -148,6 +181,10 @@ mod tests {
             ".git/hooks/pre-commit",
             "out/../.bashrc",
             "missing/a.txt",
+            "test.js",
+            "Makefile",
+            "Package.json",
+            "node_modules/a.json",
             "..",
         ] {
             assert!(write(refused).is_err(), "{refused}");

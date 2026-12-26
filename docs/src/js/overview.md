@@ -83,7 +83,9 @@ export function buy() { http.post(`${__ENV.BASE_URL}/cart`, { sku: 1 }); }
 - An iteration may take 10 minutes, and starts without cookies.
 - `handleSummary(data)` may return an object of files to write, by path, with
   `stdout` for the console. They must be in the working directory or the test's
-  directory, and not hidden. `data.metrics.<name>.values` holds the results.
+  directory, not hidden, and end in `.json`, `.html`, `.txt`, `.xml`, `.csv` or
+  `.md`. Project files such as `package.json` are refused; other files with that
+  name are replaced. `data.metrics.<name>.values` holds the results.
 - `js.standalone: true` gives a YAML test the same cookie and summary behaviour.
 - Scripts run directly use V8. With `--controller`, `-e KEY=VALUE` is refused:
   set the variables where the agents run.
@@ -128,9 +130,11 @@ and dynamic `import()` work as they do in Node, with these limits:
   `package.json` below your home directory, or else the test's directory) and from
   the `node_modules` of that directory and its parents, stopping below any that
   every user can write to, such as `/tmp`.
-- `https://` imports run whatever the server returns, so pin a version and use
-  hosts you trust. They may import other modules from the same or another
-  `https://` address, never local files. Every agent downloads its own copy.
+- `https://` imports run whatever the server returns, with the same rights as your
+  script: like an npm package, they can use `open()` on files in the test's
+  directory, `__ENV` and secrets, and send requests. Pin a version and use hosts
+  you trust. Their own imports must be `https://` too. Every agent downloads its
+  own copy.
 - [Distributed runs](../distributed/controller-agents.md#data-files) send agents
   everything the script imports by a literal name; `require(someVariable)` is not
   found.

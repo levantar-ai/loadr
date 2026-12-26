@@ -224,6 +224,27 @@ async fn http_redirects_followed_and_not_followed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_redirects_keep_credentials_on_the_same_site_only() {
+    let server = HttpTestServer::spawn().await.expect("server");
+    let other = HttpTestServer::spawn().await.expect("other server");
+    let handler = http_handler();
+    let mut vu = vu();
+    for (site, kept) in [(&server, true), (&other, false)] {
+        let url = format!("/redirect-to?url={}", site.url("/headers"));
+        let mut request = req(&server.url(&url), "http");
+        for name in ["Authorization", "cookie", "Proxy-Authorization", "X-Other"] {
+            request.headers.push((name.into(), "a=b".into()));
+        }
+        let response = handler.execute(&mut vu, &request).await.expect("response");
+        let seen: serde_json::Value = serde_json::from_str(&response.body_text()).expect("json");
+        for name in ["authorization", "cookie", "proxy-authorization"] {
+            assert_eq!(seen.get(name).is_some(), kept, "{name}: {seen}");
+        }
+        assert_eq!(seen["x-other"], "a=b");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_cookies_stored_and_sent_automatically() {
     let server = HttpTestServer::spawn().await.expect("server");
     let handler = http_handler();

@@ -1466,6 +1466,11 @@ fn http_request<'s>(
     if let Ok(params) = v8::Local::<v8::Object>::try_from(args[3]) {
         let jar = get(scope, params, "jar")?;
         request.jar = jar_id(scope, jar);
+        let without = get(scope, params, "without_cookies")?;
+        if without.is_array() {
+            let names = js_to_json(scope, without)?;
+            request.without_cookies = serde_json::from_value(names).unwrap_or_default();
+        }
         let max_redirects = get(scope, params, "max_redirects")?;
         if max_redirects.is_number() {
             request.max_redirects = max_redirects.uint32_value(scope);

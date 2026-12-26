@@ -640,7 +640,7 @@ export const options = {
   scenarios: {
     shop: { executor: 'shared-iterations', vus: 2, iterations: 6, exec: 'shop' },
   },
-  thresholds: { seen: ['count==6'], 'http_reqs{kind:batch}': ['count==60'] },
+  thresholds: { checks: ['rate==1'], seen: ['count==6'], 'http_reqs{kind:batch}': ['count==60'] },
 };
 
 export function shop() {
@@ -648,6 +648,14 @@ export function shop() {
   const jar = http.cookieJar();
   const fresh = Object.keys(jar.cookiesForURL(base)).length === 0;
   jar.set(base, 'user', users[exec.scenario.iterationInTest % users.length].n);
+  const user = jar.cookiesForURL(base).user[0];
+  jar.set(base, 'safe', '1', { secure: true });
+  const { body } = http.get(`${base}/cookies`, { cookies: { user: { value: 'eve', replace: true } } });
+  check(body, {
+    'cookie replaced once': () => body.includes('eve') && !body.includes(user) && !body.includes('safe'),
+    'jar keeps its own': () => jar.cookiesForURL(base).user[0] === user
+      && jar.cookiesForURL(base.replace('http:', 'https:')).safe[0] === '1',
+  });
   const started = Date.now();
   const all = http.batch(
     Array.from({ length: 10 }, () => ['GET', `${base}/delay/100`, null, { tags: { kind: 'batch' } }])

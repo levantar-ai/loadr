@@ -332,8 +332,8 @@ const makeHttp = (alias) => {
     const { body, type } = encodeBody(input, alias);
     if (type && !has("content-type")) headers["Content-Type"] = type;
 
-    let jar = p.jar && CookieJar.id(p.jar);
-    let after;
+    const jar = p.jar && CookieJar.id(p.jar);
+    let without = [];
     if (p.cookies) {
       const cookies = Object.entries(p.cookies).map(([name, cookie]) =>
         defined(cookie?.value) ? { name, ...cookie } : { name, value: cookie }
@@ -341,27 +341,13 @@ const makeHttp = (alias) => {
       headers.Cookie = [headers.Cookie, ...cookies.map((c) => `${c.name}=${c.value}`)]
         .filter(defined)
         .join("; ");
-      const replaced = new Set(cookies.filter((c) => c.replace).map((c) => c.name));
-      if (replaced.size) {
-        // Send from a copy of the jar without them, then store what came back.
-        const own = new CookieJar(jar ?? 0);
-        const copy = new CookieJar();
-        for (const [name, values] of Object.entries(own.cookiesForURL(url))) {
-          if (!replaced.has(name)) copy.set(url, name, values[0]);
-        }
-        const target = jar ?? 0;
-        jar = CookieJar.id(copy);
-        after = (raw) => {
-          for (const [name, value] of raw.headers) {
-            if (name.toLowerCase() === "set-cookie") __loadr_jar_store(target, raw.url, value);
-          }
-        };
-      }
+      without = cookies.filter((c) => c.replace).map((c) => c.name);
     }
     const callback = p.responseCallback === undefined ? expected : p.responseCallback;
     method = String(method).toUpperCase();
     const native = {
       headers, tags, name, jar,
+      without_cookies: without,
       timeout: p.timeout,
       max_redirects: p.redirects,
       expected: callback === null ? [] : callback?.ranges,
@@ -371,7 +357,6 @@ const makeHttp = (alias) => {
     return {
       call: [method, url, body, native],
       finish(raw) {
-        after?.(raw);
         const sent = {
           method, url, body: isBytes(body) ? "" : (body ?? ""), cookies: p.cookies ?? {},
           headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, [v]])),

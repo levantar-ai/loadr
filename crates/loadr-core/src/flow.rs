@@ -2320,8 +2320,21 @@ impl ScriptHost for HostBridge<'_> {
             return no_http_handler();
         };
         let response = self.with_jar(req.jar, |host| {
-            host.handle
-                .block_on(execute_http(&*handler, host.vu, &prepared))
+            let jar = host.vu.cookies.clone();
+            if let Ok(url) = url::Url::parse(&prepared.url) {
+                for name in &req.without_cookies {
+                    host.vu.cookies.remove(&url, Some(name));
+                }
+            }
+            let sent = host.vu.cookies.clone();
+            let response = host
+                .handle
+                .block_on(execute_http(&*handler, host.vu, &prepared));
+            if !req.without_cookies.is_empty() {
+                let received = std::mem::replace(&mut host.vu.cookies, jar);
+                host.vu.cookies.merge_changes(&sent, &received);
+            }
+            response
         });
         self.finish(&req, &prepared, response)
     }
@@ -2331,7 +2344,8 @@ impl ScriptHost for HostBridge<'_> {
             return reqs.iter().map(|_| no_http_handler()).collect();
         };
         // Parallel requests share the VU's jar, so one with its own goes alone.
-        if reqs.len() < 2 || reqs.iter().any(|req| req.jar.is_some()) {
+        let own_jar = |r: &HostHttpRequest| r.jar.is_some() || !r.without_cookies.is_empty();
+        if reqs.len() < 2 || reqs.iter().any(own_jar) {
             return reqs.into_iter().map(|r| self.http_request(r)).collect();
         }
         let prepared: Vec<_> = reqs.iter_mut().map(|req| self.prepare(req)).collect();

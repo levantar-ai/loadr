@@ -677,10 +677,12 @@ impl HttpHandler {
         let mut bytes_sent = 0u64;
         let mut bytes_received = 0u64;
         let mut redirects = 0u32;
+        let mut without_credentials: Option<PreparedRequest> = None;
 
         loop {
+            let sent = without_credentials.as_ref().unwrap_or(request);
             let mut hop = self
-                .one_request(ctx, request, &url, &method, body.clone())
+                .one_request(ctx, sent, &url, &method, body.clone())
                 .await?;
             total.dns_ms += hop.timings.dns_ms;
             total.connect_ms += hop.timings.connect_ms;
@@ -709,6 +711,15 @@ impl HttpHandler {
                                 body = Bytes::new();
                             }
                             tracing::debug!(from = %url, to = %next, status = hop.status, "following redirect");
+                            // Credentials are for the site they were given to.
+                            if next.origin() != url.origin() && without_credentials.is_none() {
+                                let mut request = request.clone();
+                                request.headers.retain(|(name, _)| {
+                                    !["authorization", "cookie", "proxy-authorization"]
+                                        .contains(&name.to_ascii_lowercase().as_str())
+                                });
+                                without_credentials = Some(request);
+                            }
                             url = next;
                             continue;
                         }

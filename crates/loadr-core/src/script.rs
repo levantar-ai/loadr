@@ -71,6 +71,8 @@ pub struct HostHttpRequest {
     pub max_redirects: Option<u32>,
     /// Use this cookie jar instead of the VU's.
     pub jar: Option<u32>,
+    /// Cookies of the jar to leave out of this request.
+    pub without_cookies: Vec<String>,
     /// Drop the response body, `None`: as the plan says.
     pub discard_body: Option<bool>,
 }

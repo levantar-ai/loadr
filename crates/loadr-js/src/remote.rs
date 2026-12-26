@@ -22,7 +22,8 @@ pub fn is_remote(name: &str) -> bool {
 }
 
 /// The URL that `specifier` means in the module `referrer`, `None` if it is not
-/// a remote import. Remote modules cannot reach local files.
+/// a remote import. A remote module cannot import local files; that is a rule
+/// against mistakes, not a sandbox: it runs with the rights of the script.
 pub fn resolve(specifier: &str, referrer: &str) -> Option<Result<String, String>> {
     if specifier.starts_with("http://") {
         return Some(Err(format!("cannot import {specifier}: use https://")));

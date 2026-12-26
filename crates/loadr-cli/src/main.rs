@@ -1,12 +1,18 @@
 //! The `loadr` binary.
 
 mod commands;
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+mod glibc;
 mod output_flag;
 mod progress;
 mod report_html;
 mod script_test;
 
 use clap::{Parser, Subcommand};
+
+#[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+#[global_allocator]
+static ALLOCATOR: glibc::Malloc = glibc::Malloc;
 
 #[derive(Parser)]
 #[command(
@@ -85,6 +91,9 @@ fn main() {
         owo_colors::set_override(false);
     }
 
+    #[cfg(unix)]
+    raise_open_file_limit();
+
     let code = match run(cli) {
         Ok(code) => code,
         Err(e) => {
@@ -93,6 +102,23 @@ fn main() {
         }
     };
     std::process::exit(code);
+}
+
+/// VUs need open files for their connections, scripted ones a few more. Systems
+/// allow far more than the 1024 that a process usually starts with.
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    use rustix::process::{getrlimit, setrlimit, Resource};
+    let limit = getrlimit(Resource::Nofile);
+    // macOS reports "unlimited" and then refuses it.
+    for most in [limit.maximum, Some(10_240)] {
+        let mut new = limit;
+        new.current = most;
+        let raises = most.is_none() || most > limit.current;
+        if !raises || setrlimit(Resource::Nofile, new).is_ok() {
+            return;
+        }
+    }
 }
 
 fn run(cli: Cli) -> anyhow::Result<i32> {

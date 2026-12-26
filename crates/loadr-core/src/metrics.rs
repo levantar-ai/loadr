@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
+use crate::protocol::ProtocolResponse;
+
 /// Sorted tag set attached to samples.
 pub type Tags = BTreeMap<String, String>;
 
@@ -183,14 +185,69 @@ pub struct Sample {
     pub timestamp_ms: u64,
 }
 
+/// What one HTTP request measured. It travels as one message, not one per
+/// metric: this is the hottest path of a run.
+#[derive(Debug, Clone)]
+pub struct RequestSamples {
+    pub tags: Arc<Tags>,
+    pub timestamp_ms: u64,
+    /// In the order of [`BuiltinMetrics::request`].
+    pub values: [f64; 10],
+    /// `None` leaves the request out of `http_req_failed`.
+    pub failed: Option<bool>,
+}
+
+impl RequestSamples {
+    pub fn new(tags: Arc<Tags>, response: &ProtocolResponse, failed: Option<bool>) -> Self {
+        let t = &response.timings;
+        RequestSamples {
+            tags,
+            timestamp_ms: now_millis(),
+            values: [
+                1.0,
+                t.duration_ms,
+                t.blocked_ms,
+                t.connect_ms,
+                t.tls_ms,
+                t.sending_ms,
+                t.waiting_ms,
+                t.receiving_ms,
+                response.bytes_sent as f64,
+                response.bytes_received as f64,
+            ],
+            failed,
+        }
+    }
+
+    /// Each metric of the request with its value.
+    pub fn each<'a>(
+        &'a self,
+        builtins: &'a BuiltinMetrics,
+    ) -> impl Iterator<Item = (&'a Arc<str>, MetricKind, f64)> {
+        let failed = self.failed.map(|failed| {
+            let value = if failed { 1.0 } else { 0.0 };
+            (&builtins.http_req_failed, MetricKind::Rate, value)
+        });
+        let metrics = builtins.request().into_iter().zip(self.values);
+        metrics.map(|((m, k), v)| (m, k, v)).chain(failed)
+    }
+}
+
+/// What travels on the bus.
+#[derive(Debug, Clone)]
+pub enum Emission {
+    Sample(Sample),
+    Request(RequestSamples),
+}
+
 /// Cloneable fan-in handle that VUs use to emit samples.
 #[derive(Debug, Clone)]
 pub struct MetricsBus {
-    tx: tokio::sync::mpsc::UnboundedSender<Sample>,
+    tx: tokio::sync::mpsc::UnboundedSender<Emission>,
 }
 
 impl MetricsBus {
-    pub fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Sample>) {
+    pub fn new() -> (Self, tokio::sync::mpsc::UnboundedReceiver<Emission>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (MetricsBus { tx }, rx)
     }
@@ -198,7 +255,11 @@ impl MetricsBus {
     pub fn emit(&self, sample: Sample) {
         // The receiver only closes at the very end of a run; late samples
         // from draining VUs are intentionally dropped.
-        let _ = self.tx.send(sample);
+        let _ = self.tx.send(Emission::Sample(sample));
+    }
+
+    pub fn request(&self, samples: RequestSamples) {
+        let _ = self.tx.send(Emission::Request(samples));
     }
 
     pub fn emit_value(&self, metric: &Arc<str>, kind: MetricKind, value: f64, tags: &Arc<Tags>) {
@@ -282,6 +343,24 @@ impl BuiltinMetrics {
             data_received: name("data_received"),
         }
     }
+
+    /// The metrics every HTTP request has, in the order of
+    /// [`RequestSamples::values`].
+    fn request(&self) -> [(&Arc<str>, MetricKind); 10] {
+        use MetricKind::{Counter, Trend};
+        [
+            (&self.http_reqs, Counter),
+            (&self.http_req_duration, Trend),
+            (&self.http_req_blocked, Trend),
+            (&self.http_req_connecting, Trend),
+            (&self.http_req_tls_handshaking, Trend),
+            (&self.http_req_sending, Trend),
+            (&self.http_req_waiting, Trend),
+            (&self.http_req_receiving, Trend),
+            (&self.data_sent, Counter),
+            (&self.data_received, Counter),
+        ]
+    }
 }
 
 #[cfg(test)]
@@ -318,10 +397,11 @@ mod tests {
         let tags = Arc::new(Tags::new());
         bus.rate(&metric, true, &tags);
         bus.counter(&metric, 2.0, &tags);
-        let s1 = rx.recv().await.expect("sample");
-        assert_eq!(s1.value, 1.0);
-        assert_eq!(s1.kind, MetricKind::Rate);
-        let s2 = rx.recv().await.expect("sample");
-        assert_eq!(s2.value, 2.0);
+        for (value, kind) in [(1.0, MetricKind::Rate), (2.0, MetricKind::Counter)] {
+            let Some(Emission::Sample(sample)) = rx.recv().await else {
+                panic!("sample");
+            };
+            assert_eq!((sample.value, sample.kind), (value, kind));
+        }
     }
 }

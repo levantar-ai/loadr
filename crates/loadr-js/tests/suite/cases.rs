@@ -25,6 +25,8 @@ struct MockHost {
     response_body: String,
     response_headers: Vec<(String, String)>,
     sleeps: Vec<f64>,
+    /// `sleep` really sleeps.
+    slow: bool,
     checks: Vec<(String, bool)>,
     /// (metric, kind-as-str, value, tags)
     metrics: Vec<MetricSample>,
@@ -74,6 +76,9 @@ impl ScriptHost for MockHost {
 
     fn sleep(&mut self, seconds: f64) {
         self.sleeps.push(seconds);
+        if self.slow {
+            std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+        }
     }
 
     fn check(&mut self, name: &str, pass: bool, _tags: &[(String, String)]) {

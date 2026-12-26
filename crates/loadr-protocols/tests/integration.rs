@@ -82,6 +82,34 @@ fn http_handler() -> HttpHandler {
 // HTTP
 // ---------------------------------------------------------------------------
 
+/// Scripts run their requests on a runtime that stands still in between.
+#[test]
+fn a_connection_closed_between_requests_is_replaced() {
+    use std::io::Read as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept");
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let handler = http_handler();
+    let mut vu = vu();
+    for _ in 0..3 {
+        let response = runtime
+            .block_on(handler.execute(&mut vu, &req(&url, "http")))
+            .expect("request");
+        assert_eq!((response.status, response.error), (200, None));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_get_json_with_timings_and_connection_reuse() {
     let server = HttpTestServer::spawn().await.expect("server");

@@ -24,6 +24,7 @@ use loadr_core::protocol::{PreparedRequest, ProtocolHandler, ProtocolResponse, T
 use loadr_core::vu::VuContext;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tokio::runtime::RuntimeFlavor;
 use url::Url;
 
 use crate::net::{host_port, ms_since, resolve, IoStream};
@@ -89,10 +90,15 @@ impl Body for TimedBody {
 // Per-VU connection pool
 // ---------------------------------------------------------------------------
 
-type PoolKey = (String, String, u16);
+/// Runtime, scheme, host and port. A connection only works while the runtime that
+/// opened it runs, and scripts have a runtime of their own.
+type PoolKey = (tokio::runtime::Id, String, String, u16);
 
 /// `(request, body-sent timestamp cell, approximate request size in bytes)`.
 type BuiltRequest = (http::Request<TimedBody>, Arc<OnceLock<Instant>>, u64);
+
+/// Servers do not close connections that were used more recently than this.
+const IDLE: std::time::Duration = std::time::Duration::from_millis(50);
 
 enum PooledSender {
     H1(hyper::client::conn::http1::SendRequest<TimedBody>),
@@ -129,11 +135,11 @@ impl PooledSender {
     }
 }
 
-/// Per-VU connection pool keyed by `(scheme, host, port)`, stored in
+/// Per-VU connection pool with when each connection was last used, stored in
 /// `VuContext::extensions`.
 #[derive(Default)]
 struct HttpPool {
-    conns: HashMap<PoolKey, PooledSender>,
+    conns: HashMap<PoolKey, (PooledSender, Instant)>,
 }
 
 /// Per-VU HTTP cache (JMeter HTTP Cache Manager). Stores cacheable GET
@@ -500,13 +506,28 @@ impl HttpHandler {
         body: Bytes,
     ) -> Result<ProtocolResponse, ProtocolError> {
         let (host, port) = host_port(url).map_err(ProtocolError::InvalidRequest)?;
-        let key: PoolKey = (url.scheme().to_string(), host, port);
+        let runtime = tokio::runtime::Handle::current();
+        let key: PoolKey = (runtime.id(), url.scheme().to_string(), host, port);
         let mut timings = Timings::default();
 
         // Try to reuse a pooled connection for this VU.
         let pooled = {
             let pool = ctx.extensions.get_or_insert_with(HttpPool::default);
             pool.conns.remove(&key)
+        };
+        let pooled = match pooled {
+            Some((sender, last_used)) => {
+                // Nothing watched the connection since then if the runtime only
+                // runs during requests, so let it notice that the server hung up:
+                // the first turn collects the event, the second one handles it.
+                let own_runtime = runtime.runtime_flavor() == RuntimeFlavor::CurrentThread;
+                if own_runtime && last_used.elapsed() > IDLE {
+                    tokio::task::yield_now().await;
+                    tokio::task::yield_now().await;
+                }
+                Some(sender)
+            }
+            None => None,
         };
         let mut sender = match pooled {
             Some(mut s) if !s.is_closed() => match s.ready().await {
@@ -612,7 +633,7 @@ impl HttpHandler {
             .unwrap_or(false);
         if self.keep_alive && !conn_close && !sender.is_closed() {
             let pool = ctx.extensions.get_or_insert_with(HttpPool::default);
-            pool.conns.insert(key, sender);
+            pool.conns.insert(key, (sender, Instant::now()));
         }
 
         let headers: Vec<(String, String)> = parts

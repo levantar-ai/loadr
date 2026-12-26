@@ -20,6 +20,7 @@ pub mod output;
 pub mod pacing;
 pub mod protocol;
 pub mod script;
+mod stack;
 pub mod summary;
 pub mod thresholds;
 pub mod vu;

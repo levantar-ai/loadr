@@ -12,7 +12,7 @@ use loadr_config::{
 use crate::conditions::{CompiledCondition, ConditionResult};
 use crate::error::EngineError;
 use crate::extract::{CompiledExtractor, ExtractError};
-use crate::metrics::{BuiltinMetrics, MetricKind, Tags};
+use crate::metrics::{BuiltinMetrics, MetricKind, RequestSamples, Tags};
 use crate::pacing::sample_think_time;
 use crate::protocol::{
     GrpcRequest, PreparedRequest, ProtocolRegistry, ProtocolResponse, RequestOptions,
@@ -1299,20 +1299,15 @@ impl FlowRunner {
         let m = &vu.metrics;
         let t = &response.timings;
 
-        m.counter(&b.data_sent, response.bytes_sent as f64, &tags);
-        m.counter(&b.data_received, response.bytes_received as f64, &tags);
+        if !matches!(request.protocol.as_str(), "http" | "graphql") {
+            m.counter(&b.data_sent, response.bytes_sent as f64, &tags);
+            m.counter(&b.data_received, response.bytes_received as f64, &tags);
+        }
 
         match request.protocol.as_str() {
             "http" | "graphql" => {
-                m.counter(&b.http_reqs, 1.0, &tags);
-                m.trend(&b.http_req_duration, t.duration_ms, &tags);
-                m.trend(&b.http_req_blocked, t.blocked_ms, &tags);
-                m.trend(&b.http_req_connecting, t.connect_ms, &tags);
-                m.trend(&b.http_req_tls_handshaking, t.tls_ms, &tags);
-                m.trend(&b.http_req_sending, t.sending_ms, &tags);
-                m.trend(&b.http_req_waiting, t.waiting_ms, &tags);
-                m.trend(&b.http_req_receiving, t.receiving_ms, &tags);
-                m.rate(&b.http_req_failed, response.failed(), &tags);
+                let failed = Some(response.failed());
+                m.request(RequestSamples::new(tags.clone(), response, failed));
                 if request.protocol == "graphql" {
                     self.emit_named(vu, "graphql_reqs", MetricKind::Counter, 1.0, &tags);
                     self.emit_named(
@@ -2140,6 +2135,46 @@ struct ScriptState {
     batch: Vec<VuContext>,
     /// Extra cookie jars created by the script.
     jars: std::collections::HashMap<u32, crate::cookies::CookieJar>,
+    runtime: Option<Arc<VuRuntime>>,
+}
+
+/// Runs a VU's script requests on the VU's own thread, connections included:
+/// passing every request to a worker thread and back costs more than sending it.
+struct VuRuntime(Option<tokio::runtime::Runtime>);
+
+impl VuRuntime {
+    fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            // Enough for `BATCH`; the default reserves memory for 1024.
+            .max_io_events_per_tick(32)
+            .build();
+        if let Err(e) = &runtime {
+            tracing::warn!(error = %e, "script requests of this VU run on the shared runtime");
+        }
+        VuRuntime(runtime.ok())
+    }
+
+    fn block_on<F: std::future::Future>(
+        &self,
+        shared: &tokio::runtime::Handle,
+        future: F,
+    ) -> F::Output {
+        match &self.0 {
+            Some(runtime) => runtime.block_on(future),
+            None => shared.block_on(future),
+        }
+    }
+}
+
+impl Drop for VuRuntime {
+    fn drop(&mut self) {
+        // VUs retire in async code, where waiting for a runtime is an error.
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 impl HostBridge<'_> {
@@ -2149,7 +2184,6 @@ impl HostBridge<'_> {
         request: &PreparedRequest,
         response: &ProtocolResponse,
     ) {
-        let b = &self.builtins;
         let status = response.status.to_string();
         let mut extra: Vec<(&str, &str)> = req
             .tags
@@ -2177,21 +2211,9 @@ impl HostBridge<'_> {
             extra.push(("expected_response", expected));
         }
         let tags = self.vu.sample_tags(&extra);
-        let m = &self.vu.metrics;
-        let t = &response.timings;
-        m.counter(&b.http_reqs, 1.0, &tags);
-        m.trend(&b.http_req_duration, t.duration_ms, &tags);
-        m.trend(&b.http_req_blocked, t.blocked_ms, &tags);
-        m.trend(&b.http_req_connecting, t.connect_ms, &tags);
-        m.trend(&b.http_req_tls_handshaking, t.tls_ms, &tags);
-        m.trend(&b.http_req_sending, t.sending_ms, &tags);
-        m.trend(&b.http_req_waiting, t.waiting_ms, &tags);
-        m.trend(&b.http_req_receiving, t.receiving_ms, &tags);
-        if let Some(failed) = failed {
-            m.rate(&b.http_req_failed, failed, &tags);
-        }
-        m.counter(&b.data_sent, response.bytes_sent as f64, &tags);
-        m.counter(&b.data_received, response.bytes_received as f64, &tags);
+        self.vu
+            .metrics
+            .request(RequestSamples::new(tags, response, failed));
     }
 
     fn prepare(&self, req: &mut HostHttpRequest) -> PreparedRequest {
@@ -2263,6 +2285,11 @@ impl HostBridge<'_> {
         }
     }
 
+    fn runtime(&mut self) -> Arc<VuRuntime> {
+        let runtime = &mut self.state().runtime;
+        Arc::clone(runtime.get_or_insert_with(|| Arc::new(VuRuntime::new())))
+    }
+
     fn state(&mut self) -> &mut ScriptState {
         self.vu.extensions.get_or_insert_with(ScriptState::default)
     }
@@ -2319,7 +2346,12 @@ impl ScriptHost for HostBridge<'_> {
         let Some(handler) = self.protocols.get("http") else {
             return no_http_handler();
         };
+        let runtime = self.runtime();
         let response = self.with_jar(req.jar, |host| {
+            if req.without_cookies.is_empty() {
+                let request = execute_http(&*handler, host.vu, &prepared);
+                return runtime.block_on(&host.handle, request);
+            }
             let jar = host.vu.cookies.clone();
             if let Ok(url) = url::Url::parse(&prepared.url) {
                 for name in &req.without_cookies {
@@ -2327,13 +2359,10 @@ impl ScriptHost for HostBridge<'_> {
                 }
             }
             let sent = host.vu.cookies.clone();
-            let response = host
-                .handle
-                .block_on(execute_http(&*handler, host.vu, &prepared));
-            if !req.without_cookies.is_empty() {
-                let received = std::mem::replace(&mut host.vu.cookies, jar);
-                host.vu.cookies.merge_changes(&sent, &received);
-            }
+            let request = execute_http(&*handler, host.vu, &prepared);
+            let response = runtime.block_on(&host.handle, request);
+            let received = std::mem::replace(&mut host.vu.cookies, jar);
+            host.vu.cookies.merge_changes(&sent, &received);
             response
         });
         self.finish(&req, &prepared, response)
@@ -2361,6 +2390,7 @@ impl ScriptHost for HostBridge<'_> {
             })
             .collect();
 
+        let runtime = self.runtime();
         let mut workers = std::mem::take(&mut self.state().batch);
         while workers.len() < BATCH.min(prepared.len()) {
             workers.push(VuContext::new(
@@ -2389,9 +2419,8 @@ impl ScriptHost for HostBridge<'_> {
                 }
             }
         });
-        let mut done: Vec<_> = self
-            .handle
-            .block_on(futures::future::join_all(running))
+        let mut done: Vec<_> = runtime
+            .block_on(&self.handle, futures::future::join_all(running))
             .into_iter()
             .flatten()
             .collect();
@@ -2456,6 +2485,10 @@ impl ScriptHost for HostBridge<'_> {
 
     fn sleep(&mut self, seconds: f64) {
         if seconds > 0.0 {
+            // Takes some 10 us, which is not worth it for a short nap.
+            if seconds >= 0.1 {
+                crate::stack::release();
+            }
             std::thread::sleep(Duration::from_secs_f64(seconds.min(3600.0)));
         }
     }

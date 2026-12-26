@@ -33,7 +33,7 @@ flow:
 js:
   file: ./script.js          # or  script: |  (inline source)
   timeout: 10s               # per-call wall-clock limit (default 10s)
-  memory_limit_mb: 64        # per-VU heap limit (default 64)
+  memory_limit_mb: 64        # per-VU heap limit (see "Isolation & limits")
   engine: v8                 # or quickjs (default v8)
 ```
 
@@ -191,14 +191,20 @@ because whoever does can run code in the test.
 
 ## Isolation & limits
 
-Every VU gets its **own** JS runtime and context — no shared mutable state
-between VUs (each VU is fully isolated). Each runtime enforces:
+Every VU gets its **own** JS context — no shared mutable state between VUs (each
+VU is fully isolated). On V8, VUs share the engine around their contexts, which
+saves about 1 MB each; one that waits for a response or sleeps does not hold up
+the others. Each VU has:
 
-- a heap limit (`memory_limit_mb`) — exceeding it throws (on V8, `ArrayBuffer`
-  contents are not counted);
+- a heap limit (`memory_limit_mb`) — exceeding it throws. On V8, `ArrayBuffer`
+  contents are not counted, and VUs that share an engine also share their 64 MB
+  each; set `memory_limit_mb` to give every VU an engine and a limit to itself;
 - a wall-clock interrupt per call (`timeout`) — infinite loops are killed;
 - no filesystem or network access except through the provided APIs
   (`open()` is restricted to the test's directory).
+
+On x86-64 Linux, V8 has 4 GB for the scripts of all VUs in one process. Keep large data in a `SharedArray`, which does not count, and spread
+bigger tests over several [agents](../distributed/overview.md).
 
 ## Values flow both ways
 

@@ -15,7 +15,7 @@ use crate::aggregate::{Aggregator, Snapshot};
 use crate::error::EngineError;
 use crate::executor::{partition_spec, run_scenario, ExecEnv, ScenarioRunSpec};
 use crate::flow::{FlowRunner, ScenarioProgram};
-use crate::metrics::{BuiltinMetrics, MetricRegistry, MetricsBus, Sample, Tags};
+use crate::metrics::{BuiltinMetrics, Emission, MetricRegistry, MetricsBus, Sample, Tags};
 use crate::output::Output;
 use crate::protocol::ProtocolRegistry;
 use crate::script::ScriptEngine;
@@ -368,6 +368,7 @@ impl Engine {
             let interval = self.snapshot_interval;
             tokio::spawn(aggregator_loop(
                 samples_rx,
+                Arc::clone(&self.builtins),
                 outputs,
                 thresholds,
                 snapshots_tx,
@@ -531,7 +532,9 @@ impl Engine {
             }
         }
         if aborted.is_none() {
-            aborted = self.handle.stop_reason.lock().clone();
+            // The VU that asked for the abort may have been the last to finish.
+            let reason = abort_rx.try_recv().ok();
+            aborted = reason.or_else(|| self.handle.stop_reason.lock().clone());
         }
 
         // teardown()
@@ -643,10 +646,40 @@ impl Engine {
     }
 }
 
+fn record(
+    agg: &mut Aggregator,
+    builtins: &BuiltinMetrics,
+    emission: Emission,
+    samples: Option<&mut Vec<Sample>>,
+) {
+    match emission {
+        Emission::Sample(sample) => {
+            agg.record(&sample);
+            if let Some(samples) = samples {
+                samples.push(sample);
+            }
+        }
+        Emission::Request(request) => {
+            agg.record_all(&request.tags, request.each(builtins));
+            if let Some(samples) = samples {
+                samples.extend(request.each(builtins).map(|(metric, kind, value)| Sample {
+                    metric: Arc::clone(metric),
+                    kind,
+                    value,
+                    tags: Arc::clone(&request.tags),
+                    timestamp_ms: request.timestamp_ms,
+                }));
+            }
+        }
+    }
+}
+
 /// The aggregator loop: drains samples, snapshots once per interval, feeds
 /// outputs, and evaluates thresholds continuously.
+#[allow(clippy::too_many_arguments)]
 async fn aggregator_loop(
-    mut samples_rx: mpsc::UnboundedReceiver<Sample>,
+    mut samples_rx: mpsc::UnboundedReceiver<Emission>,
+    builtins: Arc<BuiltinMetrics>,
     mut outputs: Vec<Box<dyn Output>>,
     thresholds: Vec<CompiledThreshold>,
     snapshots_tx: watch::Sender<Arc<Snapshot>>,
@@ -670,18 +703,14 @@ async fn aggregator_loop(
         tokio::select! {
             maybe = samples_rx.recv() => {
                 match maybe {
-                    Some(sample) => {
-                        agg.record(&sample);
-                        batch.push(sample);
+                    Some(emission) => {
+                        // Only outputs need the samples themselves.
+                        let keep = !outputs.is_empty();
+                        record(&mut agg, &builtins, emission, keep.then_some(&mut batch));
                         // Opportunistically drain without yielding.
-                        while batch.len() < 8192 {
-                            match samples_rx.try_recv() {
-                                Ok(s) => {
-                                    agg.record(&s);
-                                    batch.push(s);
-                                }
-                                Err(_) => break,
-                            }
+                        for _ in 0..1024 {
+                            let Ok(emission) = samples_rx.try_recv() else { break };
+                            record(&mut agg, &builtins, emission, keep.then_some(&mut batch));
                         }
                         if batch.len() >= 8192 {
                             for output in &mut outputs {

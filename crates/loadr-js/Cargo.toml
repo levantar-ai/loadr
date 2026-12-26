@@ -40,3 +40,9 @@ tokio = { workspace = true }
 [dev-dependencies]
 rcgen = { workspace = true }
 tempfile = { workspace = true }
+
+# Compressed pointers save over a third of each VU's memory. On other platforms
+# there is no ready-made V8 library with them, or (macOS) nobody has checked what
+# its replacement for `malloc` costs: see `loadr-cli/src/glibc.rs`.
+[target.'cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))'.dependencies]
+v8 = { workspace = true, features = ["v8_enable_pointer_compression"] }

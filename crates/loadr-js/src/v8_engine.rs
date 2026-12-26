@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock, Once, Weak};
 use std::time::{Duration, Instant};
 
 use loadr_core::error::ScriptError;
-use loadr_core::script::{HostHttpRequest, HostHttpResponse, ScriptHost, VuScript};
+use loadr_core::script::{read_test_file, HostHttpRequest, HostHttpResponse, ScriptHost, VuScript};
 use parking_lot::Mutex;
 use serde_json::json;
 use url::{form_urlencoded, quirks, Url};
@@ -19,8 +19,8 @@ use url::{form_urlencoded, quirks, Url};
 use crate::devtools::{Attached, DevTools};
 use crate::globals;
 use crate::host_bridge::HostCell;
-use crate::modules;
 use crate::node_resolve::Resolver;
+use crate::remote;
 use crate::signing;
 use crate::source::Source;
 
@@ -215,6 +215,22 @@ impl V8VuScript {
             timeout,
             functions,
             devtools,
+        })
+    }
+}
+
+impl V8VuScript {
+    /// The module's export `name` as JSON, `Null` if there is none.
+    pub fn export(&self, name: &str) -> Result<serde_json::Value, ScriptError> {
+        run_guarded(&self.isolate, &self.watch, self.timeout, |isolate| {
+            v8::scope_with_context!(let scope, isolate, &self.context);
+            v8::tc_scope!(let tc, scope);
+            let exports = v8::Local::new(tc, &self.exports);
+            let value = v8::String::new(tc, name).and_then(|key| exports.get(tc, key.into()));
+            match value {
+                Some(value) => js_to_json(tc, value).map_err(|_| caught(tc)),
+                None => Err(caught(tc)),
+            }
         })
     }
 }
@@ -474,6 +490,9 @@ fn keep_module_code(scope: &mut v8::PinScope<'_, '_>, entry: &str, source: &Sour
 /// Bundle behind most of `node_modules.js`.
 static NODE_BUNDLE: LazyLock<Source> =
     LazyLock::new(|| Source::new(include_str!("vendor/node.js")));
+static HTML_BUNDLE: LazyLock<Source> =
+    LazyLock::new(|| Source::new(include_str!("vendor/html.js")));
+static STDLIB: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("stdlib.js")));
 
 /// Every module a VU has loaded, kept in an isolate slot. Modules are keyed by
 /// built-in name or absolute path.
@@ -530,10 +549,7 @@ fn import(
     specifier: &str,
     referrer: &str,
 ) -> Result<String, Thrown> {
-    let builtin = match modules::builtin_source(specifier) {
-        Some(source) => Some(source.to_string()),
-        None => node_module(scope, specifier)?,
-    };
+    let builtin = node_module(scope, specifier)?;
     let key = match builtin {
         Some(_) => specifier.to_string(),
         None => resolve_path(scope, specifier, referrer, false)?,
@@ -555,6 +571,9 @@ fn resolve_path(
     referrer: &str,
     require: bool,
 ) -> Result<String, Thrown> {
+    if let Some(url) = remote::resolve(specifier, referrer) {
+        return url.map_err(Thrown::Error);
+    }
     let path = graph(scope)?
         .resolver
         .resolve(specifier, referrer, require)
@@ -589,7 +608,7 @@ fn file_as_module(scope: &mut v8::PinScope<'_, '_>, path: &str) -> Result<Arc<So
     Ok(Arc::new(Source::new(&wrapper)))
 }
 
-/// Source for a Node.js module that loadr provides, `None` for any other name.
+/// Source for a module that loadr provides (its own or a Node.js one), `None` for any other name.
 fn node_module(scope: &mut v8::PinScope<'_, '_>, name: &str) -> Result<Option<String>, Thrown> {
     let exports = call_with_name(scope, "__loadr_node_module", name)?;
     if exports.is_undefined() {
@@ -980,7 +999,19 @@ const NATIVES: &[&str] = &[
     "__loadr_b64decode",
     "__loadr_resolve",
     "__loadr_load",
-    "__loadr_node_bundle",
+    "__loadr_bundle",
+    "__loadr_declare_metric",
+    "__loadr_http_batch",
+    "__loadr_jar_header",
+    "__loadr_jar_store",
+    "__loadr_jar_remove",
+    "__loadr_shared_length",
+    "__loadr_shared_store",
+    "__loadr_shared_item",
+    "__loadr_execution",
+    "__loadr_set_vu_tag",
+    "__loadr_abort",
+    "__loadr_secret",
     "__loadr_key_info",
     "__loadr_sign",
     "__loadr_pause",
@@ -1024,7 +1055,9 @@ fn native<'s>(
         "__loadr_check" => {
             let name = to_string(scope, args.get(0))?;
             let pass = args.get(1).boolean_value(scope);
-            cell.with_host(|h| h.check(&name, pass)).map_err(no_host)?;
+            let tags = string_pairs(scope, args.get(2))?;
+            cell.with_host(|h| h.check(&name, pass, &tags))
+                .map_err(no_host)?;
         }
         "__loadr_group_push" => {
             let name = to_string(scope, args.get(0))?;
@@ -1047,19 +1080,21 @@ fn native<'s>(
             globals::script_log(&cell, &level, &message);
         }
         "__loadr_env" => {
-            // `undefined` without a host: init-context reads of `__ENV` are fine.
+            // Without a host the module itself is being evaluated.
             let name = to_string(scope, args.get(0))?;
-            if let Ok(Some(value)) = cell.with_host(|h| h.env_var(&name)) {
+            let value = cell.with_host(|h| h.env_var(&name));
+            if let Some(value) = value.unwrap_or_else(|_| std::env::var(&name).ok()) {
                 return string(scope, &value);
             }
         }
         "__loadr_open" => {
             let path = to_string(scope, args.get(0))?;
             let mode = opt_string(scope, args.get(1))?;
-            let bytes = cell
-                .with_host(|h| h.open_file(&path))
-                .map_err(no_host)?
-                .map_err(Thrown::Error)?;
+            let bytes = match cell.with_host(|h| h.open_file(&path)) {
+                Ok(bytes) => bytes,
+                Err(_) => read_test_file(&graph(scope)?.resolver.base_dir, &path),
+            };
+            let bytes = bytes.map_err(Thrown::Error)?;
             return if mode.as_deref() == Some("b") {
                 from_bytes(scope, bytes)
             } else {
@@ -1108,6 +1143,7 @@ fn native<'s>(
             return json_to_js(scope, &row);
         }
         "__loadr_http" => {
+            let args = [args.get(0), args.get(1), args.get(2), args.get(3)];
             let request = http_request(scope, args)?;
             let response = cell
                 .with_host(|h| h.http_request(request))
@@ -1144,6 +1180,10 @@ fn native<'s>(
         "__loadr_b64decode" => {
             let data = to_string(scope, args.get(0))?;
             let variant = opt_string(scope, args.get(1))?;
+            if args.get(2).is_true() {
+                let bytes = globals::b64_decode_bytes(&data, variant.as_deref());
+                return from_bytes(scope, bytes.map_err(Thrown::Type)?);
+            }
             let text = globals::b64_decode(&data, variant.as_deref()).map_err(Thrown::Type)?;
             return string(scope, &text);
         }
@@ -1169,18 +1209,132 @@ fn native<'s>(
             run.call(scope, values[0], &values).ok_or(Thrown::Pending)?;
             source.keep_code(|| run.create_code_cache());
         }
-        "__loadr_node_bundle" => {
-            let run = NODE_BUNDLE
-                .compile_function(
-                    scope,
-                    "loadr:node-bundle",
-                    &["exports", "require", "module"],
-                )
+        "__loadr_bundle" => {
+            let name = to_string(scope, args.get(0))?;
+            let source = match name.as_str() {
+                "node" => &NODE_BUNDLE,
+                "html" => &HTML_BUNDLE,
+                "stdlib" => &STDLIB,
+                _ => return Err(Thrown::Error(format!("unknown bundle {name}"))),
+            };
+            let parameters = ["exports", "require", "module"];
+            let run = source
+                .compile_function(scope, &format!("loadr:{name}"), &parameters)
                 .ok_or(Thrown::Pending)?;
-            let module = v8::Object::new(scope).into();
-            run.call(scope, module, &[args.get(0), args.get(1), module])
+            let this = v8::undefined(scope).into();
+            run.call(scope, this, &[args.get(1), args.get(2), args.get(3)])
                 .ok_or(Thrown::Pending)?;
-            NODE_BUNDLE.keep_code(|| run.create_code_cache());
+            source.keep_code(|| run.create_code_cache());
+        }
+        "__loadr_declare_metric" => {
+            let name = to_string(scope, args.get(0))?;
+            let kind = to_string(scope, args.get(1))?;
+            graph(scope)?.resolver.metrics.lock().insert(name, kind);
+        }
+        "__loadr_http_batch" => {
+            let calls = args.get(0).cast::<v8::Array>();
+            let mut requests = Vec::new();
+            let mut binary = Vec::new();
+            for i in 0..calls.length() {
+                let call = calls.get_index(scope, i).ok_or(Thrown::Pending)?;
+                let call = call.cast::<v8::Array>();
+                let mut args = [v8::undefined(scope).into(); 4];
+                for (i, arg) in args.iter_mut().enumerate() {
+                    *arg = call.get_index(scope, i as u32).ok_or(Thrown::Pending)?;
+                }
+                requests.push(http_request(scope, args)?);
+                let options = args[3].to_object(scope).ok_or(Thrown::Pending)?;
+                binary.push(get(scope, options, "binary")?.is_true());
+            }
+            let responses = cell
+                .with_host(|h| h.http_batch(requests))
+                .map_err(no_host)?;
+            let list = v8::Array::new(scope, responses.len() as i32);
+            for (i, (response, binary)) in responses.into_iter().zip(binary).enumerate() {
+                let response = http_batch_response(scope, response, binary)?;
+                list.set_index(scope, i as u32, response)
+                    .ok_or(Thrown::Pending)?;
+            }
+            return Ok(list.into());
+        }
+        "__loadr_jar_header" => {
+            let jar = jar_id(scope, args.get(0));
+            let url = to_string(scope, args.get(1))?;
+            let header = cell.with_host(|h| h.jar_header(jar, &url));
+            if let Some(header) = header.map_err(no_host)? {
+                return string(scope, &header);
+            }
+        }
+        "__loadr_jar_store" => {
+            let jar = jar_id(scope, args.get(0));
+            let url = to_string(scope, args.get(1))?;
+            let cookie = to_string(scope, args.get(2))?;
+            cell.with_host(|h| h.jar_store(jar, &url, &cookie))
+                .map_err(no_host)?;
+        }
+        "__loadr_jar_remove" => {
+            let jar = jar_id(scope, args.get(0));
+            let url = to_string(scope, args.get(1))?;
+            let name = opt_string(scope, args.get(2))?;
+            cell.with_host(|h| h.jar_remove(jar, &url, name.as_deref()))
+                .map_err(no_host)?;
+        }
+        "__loadr_shared_length" => {
+            let name = to_string(scope, args.get(0))?;
+            let length = graph(scope)?
+                .resolver
+                .arrays
+                .lock()
+                .get(&name)
+                .map(|a| a.len());
+            if let Some(length) = length {
+                return Ok(v8::Number::new(scope, length as f64).into());
+            }
+        }
+        "__loadr_shared_store" => {
+            let name = to_string(scope, args.get(0))?;
+            let items = args.get(1).cast::<v8::Array>();
+            let items: Arc<[String]> = (0..items.length())
+                .map(|i| {
+                    let item = items.get_index(scope, i).ok_or(Thrown::Pending)?;
+                    to_string(scope, item)
+                })
+                .collect::<Result<_, _>>()?;
+            // Another VU may have been first; everyone uses its copy.
+            let length = {
+                let mut arrays = graph(scope)?.resolver.arrays.lock();
+                arrays.entry(name).or_insert(items).len()
+            };
+            return Ok(v8::Number::new(scope, length as f64).into());
+        }
+        "__loadr_shared_item" => {
+            let name = to_string(scope, args.get(0))?;
+            let index = args.get(1).uint32_value(scope).ok_or(Thrown::Pending)?;
+            let array = graph(scope)?.resolver.arrays.lock().get(&name).cloned();
+            if let Some(item) = array.as_ref().and_then(|a| a.get(index as usize)) {
+                return string(scope, item);
+            }
+        }
+        "__loadr_execution" => {
+            let info = cell.with_host(|h| h.execution()).map_err(no_host)?;
+            return json_to_js(scope, &info);
+        }
+        "__loadr_set_vu_tag" => {
+            let name = to_string(scope, args.get(0))?;
+            let value = opt_string(scope, args.get(1))?;
+            cell.with_host(|h| h.set_vu_tag(&name, value.as_deref()))
+                .map_err(no_host)?;
+        }
+        "__loadr_abort" => {
+            let reason = to_string(scope, args.get(0))?;
+            cell.with_host(|h| h.abort(&reason)).map_err(no_host)?;
+        }
+        "__loadr_secret" => {
+            let name = to_string(scope, args.get(0))?;
+            let secret = cell.with_host(|h| h.secret(&name).or_else(|| h.env_var(&name)));
+            if let Some(secret) = secret.map_err(no_host)? {
+                return string(scope, &secret);
+            }
         }
         "__loadr_key_info" => {
             let pem = to_bytes(scope, args.get(0))?;
@@ -1291,19 +1445,45 @@ fn url_parts(url: &Url) -> serde_json::Value {
     })
 }
 
+/// `None` (0 in scripts) is the VU's own jar.
+fn jar_id(scope: &mut v8::PinScope<'_, '_>, value: Value<'_>) -> Option<u32> {
+    value.uint32_value(scope).filter(|id| *id != 0)
+}
+
+/// `args` are the method, URL, body and options.
 fn http_request<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    args: &v8::FunctionCallbackArguments<'s>,
+    args: [Value<'s>; 4],
 ) -> Result<HostHttpRequest, Thrown> {
     let mut request = HostHttpRequest {
-        method: to_string(scope, args.get(0))?,
-        url: to_string(scope, args.get(1))?,
+        method: to_string(scope, args[0])?,
+        url: to_string(scope, args[1])?,
         ..Default::default()
     };
-    if !args.get(2).is_null_or_undefined() {
-        request.body = Some(to_bytes(scope, args.get(2))?);
+    if !args[2].is_null_or_undefined() {
+        request.body = Some(to_bytes(scope, args[2])?);
     }
-    if let Ok(params) = v8::Local::<v8::Object>::try_from(args.get(3)) {
+    if let Ok(params) = v8::Local::<v8::Object>::try_from(args[3]) {
+        let jar = get(scope, params, "jar")?;
+        request.jar = jar_id(scope, jar);
+        let without = get(scope, params, "without_cookies")?;
+        if without.is_array() {
+            let names = js_to_json(scope, without)?;
+            request.without_cookies = serde_json::from_value(names).unwrap_or_default();
+        }
+        let max_redirects = get(scope, params, "max_redirects")?;
+        if max_redirects.is_number() {
+            request.max_redirects = max_redirects.uint32_value(scope);
+        }
+        let discard = get(scope, params, "discard")?;
+        if discard.is_boolean() {
+            request.discard_body = Some(discard.is_true());
+        }
+        let expected = get(scope, params, "expected")?;
+        if expected.is_array() {
+            let ranges = js_to_json(scope, expected)?;
+            request.expected_statuses = serde_json::from_value(ranges).ok();
+        }
         let headers = get(scope, params, "headers")?;
         request.headers = string_pairs(scope, headers)?;
         let tags = get(scope, params, "tags")?;
@@ -1327,10 +1507,10 @@ fn http_request<'s>(
 
 fn http_response<'s>(
     scope: &mut v8::PinScope<'s, '_>,
-    response: HostHttpResponse,
+    mut response: HostHttpResponse,
 ) -> Result<Value<'s>, Thrown> {
     let mut headers = serde_json::Map::new();
-    for (key, value) in response.headers {
+    for (key, value) in std::mem::take(&mut response.headers) {
         let key = key.to_ascii_lowercase();
         let merged = match headers.get(&key).and_then(|v| v.as_str()) {
             Some(existing) => format!("{existing}, {value}"),
@@ -1338,6 +1518,25 @@ fn http_response<'s>(
         };
         headers.insert(key, merged.into());
     }
+    response_object(scope, response, headers.into(), false)
+}
+
+/// Like [`http_response`], with the headers as they came: `[name, value]` pairs.
+fn http_batch_response<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    mut response: HostHttpResponse,
+    binary: bool,
+) -> Result<Value<'s>, Thrown> {
+    let headers = json!(std::mem::take(&mut response.headers));
+    response_object(scope, response, headers, binary)
+}
+
+fn response_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    response: HostHttpResponse,
+    headers: serde_json::Value,
+    binary: bool,
+) -> Result<Value<'s>, Thrown> {
     let timings = &response.timings;
     let value = json_to_js(
         scope,
@@ -1364,7 +1563,12 @@ fn http_response<'s>(
     // Set directly rather than through JSON: bodies can be large.
     let object = value.to_object(scope).ok_or(Thrown::Pending)?;
     let key = string(scope, "body")?;
-    let body = string(scope, &String::from_utf8_lossy(&response.body))?;
+    let body = if binary {
+        let store = v8::ArrayBuffer::new_backing_store_from_vec(response.body).make_shared();
+        v8::ArrayBuffer::with_backing_store(scope, &store).into()
+    } else {
+        string(scope, &String::from_utf8_lossy(&response.body))?
+    };
     object.set(scope, key, body).ok_or(Thrown::Pending)?;
     Ok(value)
 }

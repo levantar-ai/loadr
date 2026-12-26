@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use v8::script_compiler::{self, CachedData, CompileOptions, NoCacheReason};
 
 use crate::node_resolve::{self, Format};
-use crate::typescript;
+use crate::{remote, typescript};
 
 /// Text in one of V8's own encodings, so isolates can use it in place.
 #[derive(Debug)]
@@ -155,8 +155,11 @@ impl Sources {
         if let Some(source) = self.get(path) {
             return Ok(source);
         }
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("cannot read module {path}: {e}"))?;
+        let text = if remote::is_remote(path) {
+            remote::fetch(path)?
+        } else {
+            std::fs::read_to_string(path).map_err(|e| format!("cannot read module {path}: {e}"))?
+        };
         let text = typescript::to_javascript(text, Path::new(path))?;
         // CLI entry points of packages start with a shebang.
         let source = Source::new(&match text.strip_prefix("#!") {

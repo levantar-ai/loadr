@@ -3341,7 +3341,12 @@ name = "loadr-js"
 version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "hmac 0.13.0",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "loadr-config",
  "loadr-core",
  "md-5 0.11.0",
@@ -3351,6 +3356,7 @@ dependencies = [
  "regex",
  "ring",
  "rquickjs",
+ "rustls",
  "serde",
  "serde_json",
  "sha1 0.11.0",
@@ -3359,6 +3365,7 @@ dependencies = [
  "swc_ts_fast_strip",
  "tempfile",
  "thiserror 2.0.18",
+ "tokio",
  "tracing",
  "tungstenite 0.29.0",
  "url",

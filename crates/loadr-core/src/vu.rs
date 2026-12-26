@@ -53,6 +53,8 @@ pub struct RunContext {
     pub base_dir: std::path::PathBuf,
     /// Data from JS `setup()`.
     pub setup_data: parking_lot::RwLock<serde_json::Value>,
+    /// When the run was prepared.
+    pub started: std::time::Instant,
 }
 
 /// Everything one virtual user owns.
@@ -77,6 +79,10 @@ pub struct VuContext {
     pub current_rows: HashMap<String, Arc<crate::data::Row>>,
     /// Whether the most recent request failed (drives `retry` success).
     pub last_request_failed: bool,
+    /// Number of this iteration among all of the scenario's (0-based).
+    pub scenario_iteration: u64,
+    /// Set by a script to stop the whole test.
+    pub abort: Option<String>,
 }
 
 impl VuContext {
@@ -103,6 +109,8 @@ impl VuContext {
             data_state: crate::data::VuFeedState::new(),
             current_rows: HashMap::new(),
             last_request_failed: false,
+            scenario_iteration: 0,
+            abort: None,
         }
     }
 
@@ -222,6 +230,7 @@ mod tests {
             registry: Arc::new(MetricRegistry::with_builtins()),
             base_dir: ".".into(),
             setup_data: parking_lot::RwLock::new(serde_json::Value::Null),
+            started: std::time::Instant::now(),
         })
     }
 

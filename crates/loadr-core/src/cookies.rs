@@ -5,7 +5,7 @@ use std::time::SystemTime;
 use cookie::Cookie;
 use url::Url;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 struct StoredCookie {
     name: String,
     value: String,
@@ -145,6 +145,34 @@ impl CookieJar {
             })
             .map(|c| c.value.clone())
             .next()
+    }
+
+    /// Remove the cookies that apply to `url`, or only those called `name`.
+    pub fn remove(&mut self, url: &Url, name: Option<&str>) {
+        let host = url.host_str().unwrap_or("").to_ascii_lowercase();
+        self.cookies.retain(|c| {
+            !(domain_matches(&host, &c.domain, c.domain_wide)
+                && path_matches(url.path(), &c.path)
+                && name.is_none_or(|name| c.name == name))
+        });
+    }
+
+    /// Apply what changed between `before` and `after`, two states of a copy.
+    pub fn merge_changes(&mut self, before: &CookieJar, after: &CookieJar) {
+        let same = |a: &StoredCookie, b: &StoredCookie| {
+            a.name == b.name && a.domain == b.domain && a.path == b.path
+        };
+        for old in &before.cookies {
+            if !after.cookies.iter().any(|c| same(c, old)) {
+                self.cookies.retain(|c| !same(c, old));
+            }
+        }
+        for new in &after.cookies {
+            if !before.cookies.contains(new) {
+                self.cookies.retain(|c| !same(c, new));
+                self.cookies.push(new.clone());
+            }
+        }
     }
 
     pub fn clear(&mut self) {

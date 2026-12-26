@@ -243,6 +243,81 @@ impl Summary {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
     }
 
+    /// The `data` argument of a standalone script's `handleSummary()`.
+    pub fn to_script_json(&self, setup_data: serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let mut metrics = serde_json::Map::new();
+        for m in &self.metrics {
+            let a = &m.agg;
+            let passes = a.sum as u64;
+            let (kind, values) = match m.kind {
+                MetricKind::Trend => (
+                    "trend",
+                    json!({
+                        "avg": a.avg, "min": a.min, "med": a.med, "max": a.max,
+                        "p(90)": a.p90, "p(95)": a.p95, "p(99)": a.p99,
+                        "p(99.9)": a.p999, "count": a.count,
+                    }),
+                ),
+                MetricKind::Counter => ("counter", json!({ "count": a.sum, "rate": a.per_second })),
+                MetricKind::Rate => (
+                    "rate",
+                    json!({
+                        "rate": a.rate.unwrap_or(0.0),
+                        "passes": passes,
+                        "fails": a.count.saturating_sub(passes),
+                    }),
+                ),
+                MetricKind::Gauge => (
+                    "gauge",
+                    json!({ "value": a.last, "min": a.min, "max": a.max }),
+                ),
+            };
+            let contains = match m.metric.as_str() {
+                "data_sent" | "data_received" => "data",
+                name if name.starts_with("http_req_") && kind == "trend" => "time",
+                "iteration_duration" => "time",
+                _ => "default",
+            };
+            let mut metric = json!({ "type": kind, "contains": contains, "values": values });
+            let thresholds: serde_json::Map<_, _> = self
+                .thresholds
+                .iter()
+                .filter(|t| t.metric == m.metric)
+                .map(|t| (t.expression.clone(), json!({ "ok": t.passed })))
+                .collect();
+            if !thresholds.is_empty() {
+                metric["thresholds"] = thresholds.into();
+            }
+            metrics.insert(m.metric.clone(), metric);
+        }
+        let checks: Vec<_> = self
+            .checks
+            .iter()
+            .map(|c| {
+                json!({
+                    "name": c.name, "path": format!("::{}", c.name), "id": c.name,
+                    "passes": c.passes, "fails": c.fails,
+                })
+            })
+            .collect();
+        json!({
+            "metrics": metrics,
+            "root_group": { "name": "", "path": "", "id": "", "groups": [], "checks": checks },
+            "options": {
+                "summaryTrendStats": ["avg", "min", "med", "max", "p(90)", "p(95)"],
+                "summaryTimeUnit": "",
+                "noColor": false,
+            },
+            "state": {
+                "isStdOutTTY": false,
+                "isStdErrTTY": false,
+                "testRunDurationMs": self.duration_secs * 1000.0,
+            },
+            "setup_data": setup_data,
+        })
+    }
+
     /// Console summary rendering (plain text; the CLI adds color).
     pub fn render_console(&self) -> String {
         let mut out = String::new();

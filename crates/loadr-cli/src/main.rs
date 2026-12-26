@@ -4,6 +4,7 @@ mod commands;
 mod output_flag;
 mod progress;
 mod report_html;
+mod script_test;
 
 use clap::{Parser, Subcommand};
 

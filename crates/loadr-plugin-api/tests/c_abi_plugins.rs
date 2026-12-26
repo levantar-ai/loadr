@@ -14,6 +14,9 @@ use loadr_core::vu::RunContext;
 use loadr_core::{PreparedRequest, ProtocolHandler, RequestOptions, VuContext};
 use loadr_plugin_api::{is_c_abi_plugin, CAbiPlugin, LoadedPlugin, PluginRegistry};
 
+/// Plugin schemes are global: tests that load and clear them take turns.
+static SCHEMES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn minimal_vu() -> VuContext {
     let (bus, _rx) = MetricsBus::new();
     let run = Arc::new(RunContext {
@@ -24,6 +27,7 @@ fn minimal_vu() -> VuContext {
         registry: Arc::new(MetricRegistry::with_builtins()),
         base_dir: ".".into(),
         setup_data: parking_lot::RwLock::new(serde_json::Value::Null),
+        started: std::time::Instant::now(),
     });
     VuContext::new(1, Arc::from("test"), Arc::new(Tags::new()), bus, run, true)
 }
@@ -94,6 +98,7 @@ async fn c_plugin_execute_round_trip() {
 /// routing works just like an abi_stable plugin.
 #[test]
 fn c_plugin_loads_via_registry_and_registers_scheme() {
+    let _turn = SCHEMES.lock().unwrap_or_else(|e| e.into_inner());
     let root = common::workspace_root();
     let so = common::build_c_echo_example();
 
@@ -132,6 +137,7 @@ fn c_plugin_loads_via_registry_and_registers_scheme() {
 /// manifest omits the `abi` key entirely (backward-compatible default).
 #[test]
 fn c_plugin_auto_detected_without_abi_key() {
+    let _turn = SCHEMES.lock().unwrap_or_else(|e| e.into_inner());
     let so = common::build_c_echo_example();
 
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -163,6 +169,7 @@ fn c_plugin_auto_detected_without_abi_key() {
 /// A bare `.so` path with no manifest: kind/schemes come from `info()`.
 #[test]
 fn c_plugin_loads_by_explicit_path() {
+    let _turn = SCHEMES.lock().unwrap_or_else(|e| e.into_inner());
     let so = common::build_c_echo_example();
     let mut pref = plugin_ref("cecho", serde_json::Value::Null);
     pref.path = Some(so);

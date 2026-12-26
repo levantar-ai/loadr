@@ -1,7 +1,7 @@
 # Embedded JavaScript overview
 
 loadr embeds its JavaScript engines (V8 and QuickJS) so dynamic logic lives next to the
-declarative YAML. JS is usable three ways:
+declarative YAML. JS is usable four ways:
 
 ## 1. Inline expressions
 
@@ -51,6 +51,45 @@ export function beforeRequest(req) { /* around every YAML request */ return req;
 export function afterRequest(res) { /* ... */ }
 ```
 
+## 4. A test that is only a script
+
+```sh
+loadr run shop.js                                  # or .mjs, .ts, .mts
+loadr run shop.js --vus 20 --duration 1m           # replaces the script's load
+loadr run shop.js -e BASE_URL=https://test.example # __ENV.BASE_URL
+```
+
+```js
+import http from 'loadr/http';
+import { check, sleep } from 'loadr';
+
+export const options = {
+  scenarios: {
+    browse: { executor: 'constant-vus', vus: 10, duration: '1m' },
+    buy: { executor: 'constant-arrival-rate', rate: 5, duration: '1m',
+           preAllocatedVUs: 10, exec: 'buy' },
+  },
+  thresholds: { http_req_duration: ['p(95)<400'] },
+};
+
+export default function () { http.get(`${__ENV.BASE_URL}/`); sleep(1); }
+export function buy() { http.post(`${__ENV.BASE_URL}/cart`, { sku: 1 }); }
+```
+
+- `options` takes `scenarios` (or just `vus` with `duration`, `iterations` or
+  `stages`), `thresholds`, `tags`, `hosts`, `userAgent`, `maxRedirects`,
+  `insecureSkipTLSVerify`, `discardResponseBodies` and `noConnectionReuse`. loadr
+  warns about any other. Without `options` the test is one iteration.
+- An iteration may take 10 minutes, and starts without cookies.
+- `handleSummary(data)` may return an object of files to write, by path, with
+  `stdout` for the console. They must be in the working directory or the test's
+  directory, not hidden, and end in `.json`, `.html`, `.txt`, `.xml`, `.csv` or
+  `.md`. Project files such as `package.json` are refused; other files with that
+  name are replaced. `data.metrics.<name>.values` holds the results.
+- `js.standalone: true` gives a YAML test the same cookie and summary behaviour.
+- Scripts run directly use V8. With `--controller`, `-e KEY=VALUE` is refused:
+  set the variables where the agents run.
+
 ## Choosing an engine
 
 Both engines are compiled into the `loadr` binary and run the same scripts with
@@ -68,6 +107,7 @@ the same standard library; there is nothing else to install.
 import { login } from './lib/auth.js';   // local file
 import users from './users.json';        // JSON
 import dayjs from 'dayjs';               // from node_modules
+import { v4 } from 'https://example.com/uuid.js'; // downloaded once per run
 ```
 
 Run `npm install` next to the test to download packages; Node and npm are not
@@ -88,7 +128,13 @@ and dynamic `import()` work as they do in Node, with these limits:
   towards `timeout`. Any still waiting when the function finishes are dropped.
 - Imports may only read from the test's project (the closest directory with a
   `package.json` below your home directory, or else the test's directory) and from
-  the `node_modules` of that directory and its parents.
+  the `node_modules` of that directory and its parents, stopping below any that
+  every user can write to, such as `/tmp`.
+- `https://` imports run whatever the server returns, with the same rights as your
+  script: like an npm package, they can use `open()` on files in the test's
+  directory, `__ENV` and secrets, and send requests. Pin a version and use hosts
+  you trust. Their own imports must be `https://` too. Every agent downloads its
+  own copy.
 - [Distributed runs](../distributed/controller-agents.md#data-files) send agents
   everything the script imports by a literal name; `require(someVariable)` is not
   found.
@@ -97,7 +143,7 @@ and dynamic `import()` work as they do in Node, with these limits:
 
 `js.file` may be a `.ts` file on either engine, and imports may be too. loadr
 removes the types without checking them; run `tsc` for that. Import types with
-`import type`, as Node requires.
+`import type`: it is optional, but keeps line numbers in errors exact.
 
 For completion and checking in your editor, save
 [loadr.d.ts](https://loadr.io/docs/js/loadr.d.ts) next to the test with this

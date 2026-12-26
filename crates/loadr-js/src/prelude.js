@@ -28,7 +28,7 @@
   // ----- core scripting helpers ---------------------------------------------
   globalThis.sleep = (seconds) => __loadr_sleep(Number(seconds));
 
-  globalThis.check = function (val, checks, _tags) {
+  globalThis.check = function (val, checks, tags) {
     let all = true;
     if (checks) {
       for (const key of Object.keys(checks)) {
@@ -43,7 +43,7 @@
         } else {
           pass = !!c;
         }
-        __loadr_check(String(key), pass);
+        __loadr_check(String(key), pass, tags === null ? undefined : tags);
         if (!pass) all = false;
       }
     }
@@ -156,6 +156,23 @@
       has: (_t, p) => typeof p === "string" && __loadr_env(p) !== undefined,
     }
   );
+
+  // Both are 0 while the module itself is evaluated, before any VU runs.
+  for (const [name, field] of [
+    ["__VU", "vu"],
+    ["__ITER", "iteration"],
+  ]) {
+    Object.defineProperty(globalThis, name, {
+      configurable: true,
+      get() {
+        try {
+          return __loadr_vu_info()[field];
+        } catch (e) {
+          return 0;
+        }
+      },
+    });
+  }
 
   globalThis.open = (path, mode) => __loadr_open(String(path), mode);
 

@@ -187,6 +187,7 @@ fn router() -> Router {
         .route("/cookies", get(cookies_get))
         .route("/gzip", get(gzip))
         .route("/redirect/{n}", get(redirect_n))
+        .route("/redirect-to", get(redirect_to))
         .route("/login", post(login))
         .route("/large/{kb}", get(large))
         .route("/headers", get(headers_echo))
@@ -328,6 +329,12 @@ async fn gzip() -> Response {
         )
             .into_response(),
     }
+}
+
+/// Redirect to `?url=`.
+async fn redirect_to(Query(query): Query<HashMap<String, String>>) -> Response {
+    let url = query.get("url").cloned().unwrap_or_default();
+    (StatusCode::FOUND, [(header::LOCATION, url)]).into_response()
 }
 
 async fn redirect_n(Path(n): Path<u32>) -> Response {

@@ -26,7 +26,7 @@ use thiserror::Error;
 pub use accesslog::convert_accesslog;
 pub use har::convert_har;
 pub use jmx::convert_jmx;
-pub use k6::convert_k6;
+pub use k6::{convert_k6, plan_from_options};
 
 /// The result of a conversion: a loadr test plan plus best-effort warnings.
 #[derive(Debug)]

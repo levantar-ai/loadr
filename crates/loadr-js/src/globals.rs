@@ -52,8 +52,16 @@ pub fn register<'js>(ctx: &Ctx<'js>, host: &HostCell) -> rquickjs::Result<()> {
     globals.set(
         "__loadr_check",
         Func::from(
-            move |cx: Ctx<'js>, name: String, pass: bool| -> rquickjs::Result<()> {
-                host_call(&cx, &h, |host| host.check(&name, pass))
+            move |cx: Ctx<'js>,
+                  name: String,
+                  pass: bool,
+                  tags: Opt<Value<'js>>|
+                  -> rquickjs::Result<()> {
+                let tags = match opt_defined::<Object>(&cx, tags)? {
+                    Some(obj) => string_pairs(&obj)?,
+                    None => Vec::new(),
+                };
+                host_call(&cx, &h, |host| host.check(&name, pass, &tags))
             },
         ),
     )?;
@@ -584,10 +592,14 @@ pub(crate) fn b64_encode(data: &[u8], variant: Option<&str>) -> Result<String, S
 }
 
 pub(crate) fn b64_decode(data: &str, variant: Option<&str>) -> Result<String, String> {
-    let bytes = b64_engine(variant)?
-        .decode(data.trim())
-        .map_err(|e| format!("invalid base64 input: {e}"))?;
+    let bytes = b64_decode_bytes(data, variant)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn b64_decode_bytes(data: &str, variant: Option<&str>) -> Result<Vec<u8>, String> {
+    b64_engine(variant)?
+        .decode(data.trim())
+        .map_err(|e| format!("invalid base64 input: {e}"))
 }
 
 fn b64_engine(variant: Option<&str>) -> Result<&'static base64::engine::GeneralPurpose, String> {

@@ -65,6 +65,16 @@ pub struct HostHttpRequest {
     pub tags: Vec<(String, String)>,
     /// Metric name override.
     pub name: Option<String>,
+    /// Status ranges that count as success; empty means the request is left
+    /// out of `http_req_failed`. `None`: below 400.
+    pub expected_statuses: Option<Vec<(i64, i64)>>,
+    pub max_redirects: Option<u32>,
+    /// Use this cookie jar instead of the VU's.
+    pub jar: Option<u32>,
+    /// Cookies of the jar to leave out of this request.
+    pub without_cookies: Vec<String>,
+    /// Drop the response body, `None`: as the plan says.
+    pub discard_body: Option<bool>,
 }
 
 /// The response handed back to script code.
@@ -87,11 +97,16 @@ pub trait ScriptHost {
     /// Execute an HTTP request (blocking until the response arrives).
     fn http_request(&mut self, req: HostHttpRequest) -> HostHttpResponse;
 
+    /// Execute requests in parallel; responses are in the order of `reqs`.
+    fn http_batch(&mut self, reqs: Vec<HostHttpRequest>) -> Vec<HostHttpResponse> {
+        reqs.into_iter().map(|req| self.http_request(req)).collect()
+    }
+
     /// `sleep(seconds)`.
     fn sleep(&mut self, seconds: f64);
 
     /// Record a `checks` sample.
-    fn check(&mut self, name: &str, pass: bool);
+    fn check(&mut self, name: &str, pass: bool, tags: &[(String, String)]);
 
     /// Record to a custom metric (registering it on first use).
     fn metric_add(
@@ -124,9 +139,43 @@ pub trait ScriptHost {
     fn cookie_set(&mut self, url: &str, name: &str, value: &str);
     fn cookies_clear(&mut self);
 
+    /// `Cookie` header value for `url` from a jar (`None`: the VU's jar).
+    fn jar_header(&mut self, _jar: Option<u32>, _url: &str) -> Option<String> {
+        None
+    }
+    /// Store a `Set-Cookie` header value in a jar.
+    fn jar_store(&mut self, _jar: Option<u32>, _url: &str, _set_cookie: &str) {}
+    /// Remove the cookies that apply to `url`, or only those called `name`.
+    fn jar_remove(&mut self, _jar: Option<u32>, _url: &str, _name: Option<&str>) {}
+
+    /// What `loadr/execution` reports about the VU, scenario and run.
+    fn execution(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    /// Set or remove (`None`) a tag on everything this VU measures from now on.
+    fn set_vu_tag(&mut self, _name: &str, _value: Option<&str>) {}
+    /// Stop the whole test once the current script call returns.
+    fn abort(&mut self, _reason: &str) {}
+    /// A value from the plan's `secrets:`.
+    fn secret(&self, _name: &str) -> Option<String> {
+        None
+    }
+
     /// Info about the executing VU: (vu_id, iteration, scenario).
     fn vu_info(&self) -> (u64, u64, String);
 
     /// Data row access: `data('source')` returns the current row as JSON.
     fn data_row(&mut self, source: &str) -> Result<serde_json::Value, String>;
+}
+
+/// Read a file for `open(path)`, which may only reach files below `base_dir`.
+pub fn read_test_file(base_dir: &std::path::Path, path: &str) -> Result<Vec<u8>, String> {
+    let error = |e: std::io::Error| format!("open({path}): {e}");
+    let file = base_dir.join(path).canonicalize().map_err(error)?;
+    if !file.starts_with(base_dir.canonicalize().map_err(error)?) {
+        return Err(format!(
+            "open({path}): refusing to read outside the test directory"
+        ));
+    }
+    std::fs::read(&file).map_err(error)
 }

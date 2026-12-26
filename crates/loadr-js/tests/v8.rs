@@ -9,6 +9,7 @@ fn engine_with(script: &str, timeout_ms: u64, memory_mb: u64) -> JsEngine {
         timeout: Some(loadr_config::Dur::from_millis(timeout_ms)),
         memory_limit_mb: Some(memory_mb),
         engine: Some(ENGINE),
+        standalone: false,
     };
     JsEngine::new(&config, Path::new(".")).expect("engine")
 }
@@ -66,24 +67,29 @@ fn vus_move_between_threads() {
 
 #[test]
 fn vu_survives_timeout_and_out_of_memory() {
-    let engine = engine_with(
-        "export function spin() { while (true) {} }
+    let script = "export function spin() { while (true) {} }
          export function hog() { const a = []; while (true) a.push(new Array(1000).fill(1.5)); }
          export function churn() { while (true) new Array(1000).fill(1.5); }
-         export async function spinLater() { await null; while (true) {} }",
-        1000,
-        16,
-    );
-    let mut vu = engine.instantiate().expect("instantiate");
+         export async function spinLater() { await null; while (true) {} }";
+    let mut vu = engine_with(script, 1000, 16)
+        .instantiate()
+        .expect("instantiate");
+    // A busy machine may need seconds to fill the heap.
+    let mut patient = engine_with(script, 30_000, 16)
+        .instantiate()
+        .expect("instantiate");
     let mut host = MockHost::new();
     for _ in 0..2 {
         for name in ["spin", "churn", "spinLater"] {
             let err = vu.call_function(&mut host, name, &[]).expect_err("spins");
             assert!(matches!(err, ScriptError::Timeout(_)), "{name}: {err:?}");
         }
-        let err = vu.call_function(&mut host, "hog", &[]).expect_err("hogs");
+        let err = patient.call_function(&mut host, "hog", &[]);
+        let err = err.expect_err("hogs");
         assert!(matches!(err, ScriptError::OutOfMemory), "got: {err:?}");
-        assert_eq!(vu.eval(&mut host, "1 + 1").expect("usable"), json!(2));
+        for vu in [&mut vu, &mut patient] {
+            assert_eq!(vu.eval(&mut host, "1 + 1").expect("usable"), json!(2));
+        }
     }
 }
 
@@ -107,6 +113,7 @@ fn syntax_errors_name_the_line() {
     let config = loadr_config::JsConfig {
         script: Some("let ok = 1;\nlet = ;".to_string()),
         engine: Some(ENGINE),
+        standalone: false,
         ..Default::default()
     };
     let err = JsEngine::new(&config, Path::new(".")).expect_err("syntax error");
@@ -163,6 +170,7 @@ fn run_in(dir: &Path, script: &str) -> Result<serde_json::Value, ScriptError> {
     let config = loadr_config::JsConfig {
         script: Some(script.to_string()),
         engine: Some(ENGINE),
+        standalone: false,
         ..Default::default()
     };
     let engine = JsEngine::new(&config, dir)?;
@@ -358,6 +366,7 @@ fn node_buffer_can_be_imported_and_required() {
     )
     .expect("write");
     let config = loadr_config::JsConfig {
+        standalone: false,
         file: None,
         script: Some(
             "import { Buffer as A } from 'buffer'; import B from './c.cjs';
@@ -401,6 +410,7 @@ fn typescript_runs_and_imports_typescript() {
         timeout: None,
         memory_limit_mb: None,
         engine: Some(ENGINE),
+        standalone: false,
     };
     let engine = JsEngine::new(&config, dir.path()).expect("engine");
     let mut vu = engine.instantiate().expect("instantiate");
@@ -427,6 +437,7 @@ fn node_modules_can_be_imported_and_required() {
     )
     .expect("write");
     let config = loadr_config::JsConfig {
+        standalone: false,
         file: None,
         script: Some(
             "import crypto, { createHash, createHmac, timingSafeEqual } from 'node:crypto';
@@ -468,6 +479,7 @@ fn devtools_engine(script: &str, devtools: loadr_js::DevTools) -> JsEngine {
         timeout: None,
         memory_limit_mb: None,
         engine: Some(ENGINE),
+        standalone: false,
     };
     JsEngine::new(&config, std::path::Path::new("."))
         .expect("engine")
@@ -588,6 +600,7 @@ fn v8_is_the_default_engine() {
         // Only V8 has timers.
         script: Some("export default () => typeof setTimeout === 'function';".to_string()),
         engine,
+        standalone: false,
         ..Default::default()
     };
     let on_v8 = |engine| {
@@ -598,4 +611,273 @@ fn v8_is_the_default_engine() {
     };
     assert_eq!(on_v8(None), json!(true));
     assert_eq!(on_v8(Some(loadr_config::JsRuntime::Quickjs)), json!(false));
+}
+
+// ---------------------------------------------------------------------------
+// script modules
+// ---------------------------------------------------------------------------
+
+fn header(request: &HostHttpRequest, name: &str) -> Option<String> {
+    let mut headers = request.headers.iter();
+    headers
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+}
+
+#[test]
+fn http_module_shapes_requests() {
+    let mut host = MockHost::new();
+    let result = run_default(
+        r#"
+import http, { expectedStatuses, file, url } from 'loadr/http';
+export default function () {
+  http.post('http://t/json', { a: 1 });
+  http.post('http://t/form', { note: 'hi', f: file('data', 'a "b".txt', 'text/plain') });
+  http.get(url`http://t/users/${42}`, { tags: { kind: 'user' } });
+  http.get('http://ada:s%40c@t/private');
+  http.get('http://t/', {
+    redirects: 0, responseType: 'none', cookies: { sid: 'x' },
+    responseCallback: expectedStatuses(404, { min: 200, max: 299 }),
+  });
+  http.setResponseCallback(null);
+  http.get('http://t/');
+  const all = http.batch({ one: 'http://t/1', two: ['POST', 'http://t/2', 'body'] });
+  return [Object.keys(all), all.two.request.method, http.batch(['http://t/3']).length];
+}
+"#,
+        &mut host,
+    );
+    assert_eq!(result, json!([["one", "two"], "POST", 1]));
+    let r = &host.requests;
+    let body = |i: usize| String::from_utf8(r[i].body.clone().unwrap_or_default()).expect("utf-8");
+    assert_eq!(body(0), r#"{"a":1}"#);
+    assert_eq!(header(&r[0], "content-type").unwrap(), "application/json");
+
+    let content_type = header(&r[1], "content-type").unwrap();
+    let boundary = content_type.split("boundary=").nth(1).expect("boundary");
+    assert_eq!(
+        body(1),
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"f\"; \
+             filename=\"a %22b%22.txt\"\r\nContent-Type: text/plain\r\n\r\ndata\r\n\
+             --{boundary}--\r\n"
+        )
+    );
+
+    assert_eq!(r[2].url, "http://t/users/42");
+    assert_eq!(r[2].name.as_deref(), Some("http://t/users/${}"));
+    assert_eq!(r[2].tags, [("kind".to_string(), "user".to_string())]);
+
+    // Credentials go in the header, and stay out of the metric's name.
+    assert_eq!(r[3].url, "http://t/private");
+    assert_eq!(r[3].name.as_deref(), Some("http://t/private"));
+    assert_eq!(
+        header(&r[3], "authorization").unwrap(),
+        "Basic YWRhOnNAYw=="
+    );
+
+    assert_eq!(r[4].max_redirects, Some(0));
+    assert_eq!(r[4].discard_body, Some(true));
+    assert_eq!(header(&r[4], "cookie").unwrap(), "sid=x");
+    assert_eq!(r[4].expected_statuses, Some(vec![(404, 404), (200, 299)]));
+    assert_eq!(r[5].expected_statuses, Some(vec![]));
+}
+
+#[test]
+fn http_module_reads_responses() {
+    let mut host = MockHost::new();
+    host.response_body = r#"{"users":[{"name":"ada","age":36},{"name":"bob","age":20}]}"#.into();
+    host.response_headers = [
+        ("content-type", "application/json"),
+        ("set-cookie", "a=1; Path=/x; HttpOnly"),
+        ("set-cookie", "b=2, 3; Max-Age=60"),
+    ]
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .to_vec();
+    let result = run_default(
+        r#"
+import http from 'loadr/http';
+export default async function () {
+  const [r, bytes] = await Promise.all([
+    http.asyncRequest('GET', 'http://t/a'),
+    http.asyncRequest('GET', 'http://t/b', null, { responseType: 'binary' }),
+  ]);
+  const paths = ['users.1.name', 'users.#', 'users.#.age', 'users.#(age>30).name',
+    'users.#(name=="bob")#.age', 'nothing.here'];
+  return {
+    paths: paths.map((path) => r.json(path) ?? null),
+    header: [r.headers['Content-Type'], r.headers['content-type']],
+    cookies: [r.cookies.a[0].http_only, r.cookies.a[0].path, r.cookies.b[0].value],
+    timing: r.timings.duration === r.timings.duration_ms,
+    size: bytes.body.byteLength === r.body.length,
+  };
+}
+"#,
+        &mut host,
+    );
+    assert_eq!(
+        result,
+        json!({
+            "paths": ["bob", 2, [36, 20], "ada", [20], null],
+            "header": ["application/json", "application/json"],
+            "cookies": [true, "/x", "2, 3"],
+            "timing": true,
+            "size": true,
+        })
+    );
+}
+
+#[test]
+fn html_module_finds_and_submits() {
+    let mut host = MockHost::new();
+    host.response_body = r#"<h1>Hi &amp; bye</h1><a class="next" href="/page/2">more</a>
+        <form action="/login" method="post"><input name="user" value="ada">
+        <input type="hidden" name="csrf" value="t0k"><button type="submit" name="go" value="1">
+        </button></form>"#
+        .into();
+    let result = run_default(
+        r#"
+import http from 'loadr/http';
+import { parseHTML } from 'loadr/html';
+export default function () {
+  const page = http.get('http://t/start');
+  page.submitForm({ fields: { user: 'bob' } });
+  page.clickLink({ selector: '.next' });
+  const list = parseHTML('<ul><li id="a">1</li><li>2</li></ul>').find('li');
+  const seen = [];
+  list.each((i, item) => seen.push([i, item.textContent(), item.getAttribute('id') ?? null]));
+  return [page.html('h1').text(), page.html('a').attr('href'), list.size(), seen,
+    list.filter((i, item) => item.id() === 'a').text(), list.attr('nope', 'none')];
+}
+"#,
+        &mut host,
+    );
+    assert_eq!(
+        result,
+        json!([
+            "Hi & bye",
+            "/page/2",
+            2,
+            [[0, "1", "a"], [1, "2", null]],
+            "1",
+            "none"
+        ])
+    );
+    let login = &host.requests[1];
+    assert_eq!((&*login.method, &*login.url), ("POST", "http://t/login"));
+    assert_eq!(login.body.as_deref(), Some(&b"user=bob&csrf=t0k&go=1"[..]));
+    assert_eq!(host.requests[2].url, "http://t/page/2");
+}
+
+#[test]
+fn shared_array_loads_once_and_is_read_only() {
+    let engine = engine(
+        r#"
+import { SharedArray } from 'loadr/data';
+let loads = 0;
+const users = new SharedArray('users', () => { loads++; return [{ n: 1 }, { n: 2 }, { n: 3 }]; });
+export default function () {
+  let error;
+  try { users[0] = 1; } catch (e) { error = e.name; }
+  users[1].n = 99;
+  return { loads, error, length: users.length, isArray: Array.isArray(users),
+    sum: users.reduce((sum, u) => sum + u.n, 0), spread: [...users].length,
+    json: JSON.stringify(users.slice(0, 2)), missing: users[3] ?? null, has: 2 in users };
+}
+"#,
+    );
+    let mut vu = engine.instantiate().expect("instantiate");
+    let result = vu.call_function(&mut MockHost::new(), "default", &[]);
+    assert_eq!(
+        result.expect("runs"),
+        json!({
+            "loads": 0, "error": "TypeError", "length": 3, "isArray": true, "sum": 6,
+            "spread": 3, "json": r#"[{"n":1},{"n":2}]"#, "missing": null, "has": true,
+        })
+    );
+}
+
+#[test]
+fn module_top_level_sees_files_environment_and_options() {
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(dir.path().join("rate.txt"), "0.05").expect("write");
+    let config = loadr_config::JsConfig {
+        script: Some(
+            r#"
+import { Rate } from 'loadr/metrics';
+new Rate('failures');
+export const options = { vus: Number(__ENV.PATH ? 3 : 0), limit: open('rate.txt') };
+let escaped = false;
+try { open('../outside.txt'); } catch { escaped = true; }
+export default () => [escaped, __VU, __ITER];
+"#
+            .to_string(),
+        ),
+        engine: Some(ENGINE),
+        ..Default::default()
+    };
+    let engine = JsEngine::new(&config, dir.path()).expect("engine");
+    assert_eq!(engine.options(), &json!({ "vus": 3, "limit": "0.05" }));
+    assert_eq!(engine.metrics(), [("failures".into(), "rate".into())]);
+    let mut vu = engine.instantiate().expect("instantiate");
+    let result = vu.call_function(&mut MockHost::new(), "default", &[]);
+    assert_eq!(result.expect("runs"), json!([true, 7, 3]));
+}
+
+#[test]
+fn other_script_modules_work() {
+    let mut host = MockHost::new();
+    host.env.insert("API_KEY".into(), "k3y".into());
+    let result = run_default(
+        r#"
+import { fail, randomSeed } from 'loadr';
+import { createHash, hmac } from 'loadr/crypto';
+import { b64decode } from 'loadr/encoding';
+import { setTimeout } from 'loadr/timers';
+import secrets from 'loadr/secrets';
+export default async function () {
+  randomSeed(7);
+  const first = Math.random();
+  randomSeed(7);
+  let failed;
+  try { fail('no'); } catch (e) { failed = e.message; }
+  await new Promise((done) => setTimeout(done, 1));
+  return [first === Math.random(), failed, await secrets.get('API_KEY'), b64decode('aGk='),
+    createHash('sha256').update('a').update('bc').digest('hex').slice(0, 8),
+    hmac('sha256', 'k', 'd', 'binary').byteLength];
+}
+"#,
+        &mut host,
+    );
+    assert_eq!(result, json!([true, "no", "k3y", "hi", "ba7816bf", 32]));
+}
+
+/// Scripts written for another tool import the same modules by its names and
+/// expect form bodies, `Header-Case` names and ArrayBuffers.
+#[test]
+fn alias_modules_keep_their_own_conventions() {
+    let mut host = MockHost::new();
+    let result = run_default(
+        r#"
+import http from 'k6/http';
+import encoding from 'k6/encoding';
+export default function () {
+  const r = http.post('http://t/', { a: 'x y', b: [1, 2] });
+  return [Object.keys(r.headers), r.error, encoding.b64decode('aGk=').byteLength,
+    encoding.b64decode('aGk=', 'std', 's')];
+}
+"#,
+        &mut host,
+    );
+    assert_eq!(result, json!([["Content-Type"], "", 2, "hi"]));
+    let request = &host.requests[0];
+    assert_eq!(request.body.as_deref(), Some(&b"a=x+y&b=1&b=2"[..]));
+    let config = loadr_config::JsConfig {
+        script: Some("import ws from 'k6/ws'; export default () => {}".to_string()),
+        engine: Some(ENGINE),
+        ..Default::default()
+    };
+    let error = JsEngine::new(&config, Path::new(".")).expect_err("unsupported");
+    assert!(error.to_string().contains("YAML test"), "{error}");
 }

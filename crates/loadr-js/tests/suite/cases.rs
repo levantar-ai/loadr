@@ -76,7 +76,7 @@ impl ScriptHost for MockHost {
         self.sleeps.push(seconds);
     }
 
-    fn check(&mut self, name: &str, pass: bool) {
+    fn check(&mut self, name: &str, pass: bool, _tags: &[(String, String)]) {
         self.checks.push((name.to_string(), pass));
     }
 
@@ -171,6 +171,7 @@ fn engine(script: &str) -> JsEngine {
         timeout: None,
         memory_limit_mb: None,
         engine: Some(ENGINE),
+        standalone: false,
     };
     JsEngine::new(&config, Path::new(".")).expect("engine builds")
 }
@@ -699,6 +700,7 @@ export default function () {
 #[test]
 fn unknown_import_is_a_clean_error() {
     let config = loadr_config::JsConfig {
+        standalone: false,
         file: None,
         script: Some("import x from 'left-pad';\nexport default function () {}".to_string()),
         timeout: None,
@@ -764,6 +766,7 @@ fn eval_runtime_errors_are_exceptions() {
 #[test]
 fn infinite_loop_times_out() {
     let config = loadr_config::JsConfig {
+        standalone: false,
         file: None,
         script: Some("export default function () { while (true) {} }".to_string()),
         timeout: Some(loadr_config::Dur::from_millis(200)),
@@ -787,6 +790,7 @@ fn infinite_loop_times_out() {
 #[test]
 fn runaway_allocation_errors() {
     let config = loadr_config::JsConfig {
+        standalone: false,
         file: None,
         script: Some(
             "export default function () { let s = 'x'; while (true) { s += s; } }".to_string(),

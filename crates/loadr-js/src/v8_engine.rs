@@ -1704,7 +1704,7 @@ fn native<'s>(
         "__loadr_error_code" => {
             let status = args.get(0).integer_value(scope).unwrap_or(0);
             let error = args.get(1).to_rust_string_lossy(scope);
-            let error = Some(error).filter(|_| args.get(1).is_string());
+            let error = args.get(1).is_string().then_some(error);
             let code = loadr_core::protocol::error_code(status, error.as_deref());
             return Ok(v8::Number::new(scope, code as f64).into());
         }

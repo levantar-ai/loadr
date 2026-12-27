@@ -896,7 +896,7 @@ fn module_top_level_sees_files_environment_and_options() {
             r#"
 import { Rate } from 'loadr/metrics';
 new Rate('failures');
-export const options = { vus: Number(__ENV.PATH ? 3 : 0), limit: open('rate.txt') };
+export const options = { vus: Number(__ENV.PATH || __ENV.Path ? 3 : 0), limit: open('rate.txt') };
 let escaped = false;
 try { open('../outside.txt'); } catch { escaped = true; }
 export default () => [escaped, __VU, __ITER];

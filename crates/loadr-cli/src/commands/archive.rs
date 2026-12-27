@@ -329,8 +329,16 @@ pub fn deps(mut args: DepsArgs) -> anyhow::Result<i32> {
     Ok(0)
 }
 
-/// Replace what is written into a test but is nobody's business; `${…}` is only a name.
-fn hide(value: &mut Value) {
+/// Whether `text` is `${name}` and nothing else.
+fn is_reference(text: &str) -> bool {
+    let name = text.strip_prefix("${").and_then(|t| t.strip_suffix('}'));
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    name.is_some_and(|name| name.chars().all(plain))
+}
+
+/// Replace what is written into a test but is nobody's business. In YAML tests, but
+/// not in scripts, `${name}` only says where a value comes from.
+fn hide(value: &mut Value, is_script: bool) {
     const SECRET: [&str; 8] = [
         "password",
         "passphrase",
@@ -342,17 +350,17 @@ fn hide(value: &mut Value) {
         "apikey",
     ];
     match value {
-        Value::Array(items) => items.iter_mut().for_each(hide),
+        Value::Array(items) => items.iter_mut().for_each(|item| hide(item, is_script)),
         Value::Object(fields) => {
             for (name, value) in fields {
                 let name = name.to_lowercase().replace('_', "-");
                 match value {
                     Value::String(text) if SECRET.iter().any(|secret| name.contains(secret)) => {
-                        if !text.contains("${") {
+                        if is_script || !is_reference(text) {
                             *text = "***".to_string();
                         }
                     }
-                    value => hide(value),
+                    value => hide(value, is_script),
                 }
             }
         }
@@ -374,7 +382,7 @@ pub fn inspect(mut args: InspectArgs) -> anyhow::Result<i32> {
             .filter_map(|identity| identity.get_mut("key"));
         keys.for_each(|key| *key = "***".into());
     }
-    hide(&mut shown);
+    hide(&mut shown, is_script);
     if args.execution_requirements {
         let (duration, vus) = test.plan.requirements().map_err(anyhow::Error::msg)?;
         let duration = duration.map(|time| loadr_config::Dur(time).to_string().replace(' ', ""));
@@ -399,12 +407,17 @@ mod tests {
             "tls": { "key_password": "hunter2", "ca_file": "ca.pem" },
             "headers": [{ "Authorization": "Bearer hunter2", "X-Api-Key": "${env.KEY}" }],
         });
-        hide(&mut shown);
-        let hidden = serde_json::json!({
+        let mut script = shown.clone();
+        hide(&mut shown, false);
+        let mut hidden = serde_json::json!({
             "tls": { "key_password": "***", "ca_file": "ca.pem" },
             "headers": [{ "Authorization": "***", "X-Api-Key": "${env.KEY}" }],
         });
         assert_eq!(shown, hidden);
+        hide(&mut script, true);
+        hidden["headers"][0]["X-Api-Key"] = "***".into();
+        assert_eq!(script, hidden);
+        assert!(!is_reference("Bearer hunter2${env.KEY}") && !is_reference("${js: 'hunter2'}"));
     }
 
     fn packed(entries: &[(&str, &[u8])]) -> Vec<u8> {

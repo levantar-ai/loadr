@@ -909,6 +909,37 @@ async fn aggregator_loop(
     (agg, outputs, (thresholds, last_statuses), timeline)
 }
 
+/// Replace `${env.NAME}` in the settings that hold logins: those of the proxy, client
+/// certificates, outputs and `observe`. Called where a test runs, not where it is read,
+/// so that the values do not end up in anything written about the test.
+pub fn resolve_settings(plan: &mut TestPlan) -> Result<(), String> {
+    fn resolve<T: serde::Serialize + serde::de::DeserializeOwned>(
+        what: &str,
+        setting: &mut T,
+        env: &HashMap<String, String>,
+    ) -> Result<(), String> {
+        let named = |e: String| format!("{what}: {e}");
+        let given = serde_json::to_value(&*setting).map_err(|e| named(e.to_string()))?;
+        let resolved = resolve_static_value(&given, env).map_err(named)?;
+        if let Some((_, rest)) = resolved.to_string().split_once("${env.") {
+            let name = rest.split('}').next().unwrap_or_default();
+            return Err(named(format!("environment variable `{name}` is not set")));
+        }
+        if resolved != given {
+            // Without the reason, which could quote a value.
+            *setting = serde_json::from_value(resolved).map_err(|_| named("invalid".into()))?;
+        }
+        Ok(())
+    }
+    let env = crate::script::env();
+    let http = &mut plan.defaults.http;
+    resolve("defaults.http.proxy", &mut http.proxy, &env)?;
+    resolve("tls.key_password", &mut http.tls.key_password, &env)?;
+    resolve("tls.client_certs", &mut http.tls.client_certs, &env)?;
+    resolve("outputs", &mut plan.outputs, &env)?;
+    resolve("observe", &mut plan.observe, &env)
+}
+
 /// `value` with every `${env.NAME}` in it replaced.
 pub fn resolve_static_value(
     value: &serde_json::Value,
@@ -946,4 +977,41 @@ pub fn resolve_static_value(
         }
         other => other.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_take_variables() {
+        crate::script::give_env([("SETTING_KEY".to_string(), "hunter2".to_string())]);
+        let plan = |name: &str| {
+            let text = format!(
+                r#"
+defaults:
+  http:
+    proxy: "http://me:${{env.{name}}}@proxy.test:3128"
+    tls: {{ key_password: "${{env.{name}}}" }}
+outputs:
+  - {{ type: influxdb, url: "http://db.test", database: d, token: "${{env.{name}}}", interval: 5s }}
+scenarios: {{ s: {{ executor: constant-vus, vus: 1, duration: 1s, flow: [] }} }}
+"#
+            );
+            serde_yaml::from_str::<TestPlan>(&text).expect("plan")
+        };
+        let mut good = plan("SETTING_KEY");
+        resolve_settings(&mut good).expect("resolved");
+        let http = &good.defaults.http;
+        assert_eq!(
+            http.proxy.as_deref(),
+            Some("http://me:hunter2@proxy.test:3128")
+        );
+        assert_eq!(http.tls.key_password.as_deref(), Some("hunter2"));
+        let outputs = serde_json::to_string(&good.outputs).expect("json");
+        assert!(outputs.contains(r#""token":"hunter2""#), "{outputs}");
+
+        let error = resolve_settings(&mut plan("SETTING_NONE")).expect_err("not set");
+        assert!(error.contains("`SETTING_NONE` is not set"), "{error}");
+    }
 }

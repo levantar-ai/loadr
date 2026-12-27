@@ -42,6 +42,9 @@ Notes:
 - `variables` values may interpolate `${env.*}` — resolved once at startup.
   Other namespaces resolve per use, inside the iteration.
 - Secrets never appear in console output, summaries or validation messages.
+- `${env.NAME}` also works in the settings that hold logins: `outputs`, `observe`, and the
+  `proxy`, `key_password` and `client_certs` of `defaults.http`. A test stops if the
+  variable is not set.
 - `loadr validate` errors on `${vars.*}` / `${secrets.*}` / `${data.*}`
   references that don't exist (with did-you-mean), and warns on bare names no
   extractor produces.

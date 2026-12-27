@@ -575,6 +575,7 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
     // Capture observe (system-metric correlation) config + thresholds before the
     // plan is moved into the engine; collection happens post-run against the
     // summary, and observe-metric thresholds are evaluated then too.
+    loadr_core::engine::resolve_settings(&mut plan).map_err(|e| anyhow::anyhow!(e))?;
     let observe_cfg = plan.observe.clone();
     let plan_thresholds = plan.thresholds.clone();
 

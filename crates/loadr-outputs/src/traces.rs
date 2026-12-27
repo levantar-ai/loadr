@@ -33,19 +33,17 @@ const PAUSE: Duration = Duration::from_secs(2);
 pub struct TracesOutput {
     target: OtlpOutput,
     spans: Option<mpsc::Receiver<IterationSpan>>,
-    task: Option<(oneshot::Sender<Vec<Span>>, tokio::task::JoinHandle<()>)>,
-    ids: Ids,
+    task: Option<(oneshot::Sender<Summary>, tokio::task::JoinHandle<()>)>,
 }
 
 /// A scenario, or a VU in it.
 type Place = (Arc<str>, Option<u64>);
 
-/// Where spans belong, the same for sending and for finishing.
-#[derive(Clone)]
+/// Where spans belong.
 struct Ids {
     trace: [u8; 16],
     run: u64,
-    known: Arc<parking_lot::Mutex<HashMap<Place, Parent>>>,
+    known: HashMap<Place, Parent>,
 }
 
 /// The span of a place, and when its iterations ran.
@@ -89,12 +87,11 @@ impl Ids {
         }
     }
 
-    fn iteration(&self, done: &IterationSpan) -> Span {
+    fn iteration(&mut self, done: &IterationSpan) -> Span {
         let start_ms = done.end_ms.saturating_sub(done.duration.as_millis() as u64);
-        let mut known = self.known.lock();
         let mut parent = 0;
         for vu in [None, Some(done.vu)] {
-            let place = known.entry((done.scenario.clone(), vu));
+            let place = self.known.entry((done.scenario.clone(), vu));
             let place = place.or_insert_with(|| Parent {
                 id: random(),
                 start_ms,
@@ -134,7 +131,7 @@ impl Ids {
             None if !summary.thresholds_passed => Some(failed("the test failed".to_string())),
             None => None,
         };
-        let known = self.known.lock();
+        let known = &self.known;
         let below = known.iter().map(|((scenario, vu), place)| {
             let above = known
                 .get(&(scenario.clone(), None))
@@ -176,7 +173,6 @@ impl TracesOutput {
             target: OtlpOutput::new(endpoint, protocol, headers, PAUSE),
             spans: Some(spans),
             task: None,
-            ids: Ids::new(),
         };
         (output, sender)
     }
@@ -285,8 +281,8 @@ impl Output for TracesOutput {
         let Some(mut spans) = self.spans.take() else {
             return Ok(());
         };
-        let ids = self.ids.clone();
-        let (finish, mut finished) = oneshot::channel::<Vec<Span>>();
+        let mut ids = Ids::new();
+        let (finish, mut finished) = oneshot::channel::<Summary>();
         let task = tokio::spawn(async move {
             let mut last = None;
             while last.is_none() {
@@ -302,11 +298,20 @@ impl Output for TracesOutput {
                 tokio::select! {
                     () = full => {}
                     () = tokio::time::sleep(PAUSE) => {}
-                    rest = &mut finished => last = Some(rest.unwrap_or_default()),
+                    summary = &mut finished => last = Some(summary),
                 }
                 client.send(batch).await;
             }
-            client.send(last.unwrap_or_default()).await;
+            // Only complete with the iterations that still wait.
+            spans.close();
+            let mut waiting = Vec::new();
+            while spans.recv_many(&mut waiting, BATCH).await > 0 {
+                let batch = waiting.drain(..).map(|done| ids.iteration(&done));
+                client.send(batch.collect()).await;
+            }
+            if let Some(Ok(summary)) = last {
+                client.send(ids.finish(&summary)).await;
+            }
         });
         self.task = Some((finish, task));
         Ok(())
@@ -316,7 +321,7 @@ impl Output for TracesOutput {
         let Some((finish, task)) = self.task.take() else {
             return;
         };
-        let _ = finish.send(self.ids.finish(summary));
+        let _ = finish.send(summary.clone());
         let abort = task.abort_handle();
         if tokio::time::timeout(Duration::from_secs(10), task)
             .await
@@ -359,7 +364,8 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    // On one thread, so all iterations still wait when the run ends.
+    #[tokio::test]
     async fn spans_reach_the_collector_as_a_tree() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

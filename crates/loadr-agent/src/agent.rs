@@ -390,6 +390,7 @@ fn handle_assignment(
         complete(&mut plan, &run_dir)?;
     }
 
+    loadr_core::engine::resolve_settings(&mut plan)?;
     let protocols = (config.deps.protocols)(&plan.defaults.http, &run_dir)?;
     let script = match (&plan.js, &config.deps.script) {
         (Some(js), Some(factory)) => Some(factory(js, &run_dir)?),

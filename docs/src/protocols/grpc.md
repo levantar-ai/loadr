@@ -60,3 +60,7 @@ every streamed response; `extras.message_count` the count.
 - Channels are pooled per VU per endpoint; proto descriptor pools are
   compiled once and cached process-wide.
 - `grpcs://` uses the standard TLS config (custom CAs, mTLS).
+
+## From a script
+
+To decide what to send while the test runs, or stream both ways, use a [script](../js/api.md#grpc-v8).

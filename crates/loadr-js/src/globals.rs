@@ -52,8 +52,16 @@ pub fn register<'js>(ctx: &Ctx<'js>, host: &HostCell) -> rquickjs::Result<()> {
     globals.set(
         "__loadr_check",
         Func::from(
-            move |cx: Ctx<'js>, name: String, pass: bool| -> rquickjs::Result<()> {
-                host_call(&cx, &h, |host| host.check(&name, pass))
+            move |cx: Ctx<'js>,
+                  name: String,
+                  pass: bool,
+                  tags: Opt<Value<'js>>|
+                  -> rquickjs::Result<()> {
+                let tags = match opt_defined::<Object>(&cx, tags)? {
+                    Some(obj) => string_pairs(&obj)?,
+                    None => Vec::new(),
+                };
+                host_call(&cx, &h, |host| host.check(&name, pass, &tags))
             },
         ),
     )?;
@@ -584,10 +592,14 @@ pub(crate) fn b64_encode(data: &[u8], variant: Option<&str>) -> Result<String, S
 }
 
 pub(crate) fn b64_decode(data: &str, variant: Option<&str>) -> Result<String, String> {
-    let bytes = b64_engine(variant)?
-        .decode(data.trim())
-        .map_err(|e| format!("invalid base64 input: {e}"))?;
+    let bytes = b64_decode_bytes(data, variant)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) fn b64_decode_bytes(data: &str, variant: Option<&str>) -> Result<Vec<u8>, String> {
+    b64_engine(variant)?
+        .decode(data.trim())
+        .map_err(|e| format!("invalid base64 input: {e}"))
 }
 
 fn b64_engine(variant: Option<&str>) -> Result<&'static base64::engine::GeneralPurpose, String> {
@@ -599,6 +611,37 @@ fn b64_engine(variant: Option<&str>) -> Result<&'static base64::engine::GeneralP
         Some("rawurl") => Ok(&URL_SAFE_NO_PAD),
         Some(other) => Err(format!(
             "unsupported base64 variant `{other}` (expected std, rawstd, url, rawurl or s)"
+        )),
+    }
+}
+
+/// `data` in the format of a `Content-Encoding`.
+pub fn compress(format: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::{write, Compression};
+    use std::io::Write as _;
+    let failed = |e: std::io::Error| format!("cannot compress the body: {e}");
+    match format {
+        "gzip" => {
+            let mut encoder = write::GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(data).map_err(failed)?;
+            encoder.finish().map_err(failed)
+        }
+        "deflate" => {
+            let mut encoder = write::ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(data).map_err(failed)?;
+            encoder.finish().map_err(failed)
+        }
+        "br" => {
+            let mut out = Vec::new();
+            let params = brotli::enc::BrotliEncoderParams {
+                quality: 5,
+                ..Default::default()
+            };
+            brotli::BrotliCompress(&mut &data[..], &mut out, &params).map_err(failed)?;
+            Ok(out)
+        }
+        _ => Err(format!(
+            "compression: \"{format}\" is not supported (use gzip, deflate or br)"
         )),
     }
 }

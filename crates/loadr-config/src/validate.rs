@@ -36,14 +36,32 @@ pub const BUILTIN_METRICS: &[&str] = &[
     "faults_injected",
     "data_sent",
     "data_received",
+    "ws_sessions",
     "ws_connecting",
     "ws_session_duration",
     "ws_msgs_sent",
     "ws_msgs_received",
+    "ws_ping",
+    "grpc_reqs",
     "grpc_req_duration",
+    "grpc_streams",
+    "grpc_streams_msgs_sent",
+    "grpc_streams_msgs_received",
+    "tcp_reqs",
     "tcp_req_duration",
+    "udp_reqs",
     "udp_req_duration",
+    "graphql_reqs",
     "graphql_req_duration",
+    "browser_web_vital_ttfb",
+    "browser_web_vital_fcp",
+    "browser_web_vital_lcp",
+    "browser_web_vital_inp",
+    "browser_web_vital_cls",
+    "browser_http_req_duration",
+    "browser_http_req_failed",
+    "browser_data_sent",
+    "browser_data_received",
 ];
 
 const KNOWN_PROTOCOLS: &[&str] = &[
@@ -199,6 +217,18 @@ pub fn validate(plan: &TestPlan, source: Option<&str>, opts: &ValidateOptions) -
                 "defaults.http.base_url",
                 format!("invalid base URL `{base_url}` (must be absolute, e.g. https://host)"),
             );
+        }
+    }
+    let rate = plan.defaults.http.requests_per_second;
+    if rate.is_some_and(|rate| !rate.is_finite() || rate <= 0.0) {
+        ctx.error(
+            "defaults.http.requests_per_second",
+            "`requests_per_second` must be more than 0",
+        );
+    }
+    for stat in &plan.summary_trend_stats {
+        if let Err(e) = crate::threshold::parse_agg(stat) {
+            ctx.error("summary_trend_stats", e.to_string());
         }
     }
     for (path, tls_file) in [
@@ -972,6 +1002,17 @@ mod tests {
     fn empty_plan_needs_scenarios() {
         let diags = errors("name: x");
         assert!(diags.iter().any(|d| d.path == "scenarios"));
+    }
+
+    #[test]
+    fn rates_and_statistics_must_make_sense() {
+        let yaml = "summary_trend_stats: [avg, 'p(0)', often]\n\
+                    defaults: { http: { requests_per_second: 0 } }\n\
+                    scenarios: { s: { executor: constant-vus, vus: 1, duration: 1s, flow: [] } }";
+        let diags = errors(yaml);
+        let count = |path: &str| diags.iter().filter(|d| d.path == path).count();
+        assert_eq!(count("summary_trend_stats"), 2, "{diags:?}");
+        assert_eq!(count("defaults.http.requests_per_second"), 1, "{diags:?}");
     }
 
     #[test]

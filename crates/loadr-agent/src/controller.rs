@@ -176,6 +176,7 @@ struct ControllerRun {
     plan_yaml: String,
     scenarios: Vec<String>,
     thresholds: Vec<CompiledThreshold>,
+    summary_trend_stats: Vec<String>,
     on_agent_loss: OnAgentLoss,
     /// Agent ids in partition order.
     assigned: Vec<String>,
@@ -725,6 +726,7 @@ impl ControllerHandle {
             plan_yaml: plan_yaml.clone(),
             scenarios,
             thresholds,
+            summary_trend_stats: loaded.plan.summary_trend_stats.clone(),
             on_agent_loss: opts.on_agent_loss,
             assigned: selected.iter().map(|(id, _)| id.clone()).collect(),
             state: Mutex::new(RunState::Pending),
@@ -939,6 +941,7 @@ impl ControllerHandle {
             thresholds,
             aborted,
             timeline,
+            &run.summary_trend_stats,
         ))
     }
 

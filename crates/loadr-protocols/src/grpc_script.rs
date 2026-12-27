@@ -1,0 +1,459 @@
+//! gRPC for scripts: clients that connect once, and calls that send and receive
+//! message by message.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::future::BoxFuture;
+use loadr_core::error::ProtocolError;
+use loadr_core::script::test_file;
+use loadr_core::session::{Payload, SessionCommand, SessionEvent, SessionIo};
+use loadr_core::vu::VuContext;
+use prost::Message as _;
+use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor, SerializeOptions};
+use serde_json::json;
+use tonic::metadata::MetadataMap;
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Status};
+
+use super::{cache_get, cache_put, reflect, DynamicCodec, GrpcHandler};
+use crate::net::{ms_since, IoStream};
+use crate::tls::ScriptTls;
+
+/// What `loadr-js/src/stdlib.js` asks for.
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Options {
+    Connect(Box<Connect>),
+    Call {
+        client: u32,
+        method: String,
+        metadata: Vec<(String, String)>,
+        /// 0: no limit.
+        timeout_ms: f64,
+    },
+    Close {
+        client: u32,
+    },
+}
+
+#[derive(serde::Deserialize)]
+struct Connect {
+    client: u32,
+    /// `host:port`
+    address: String,
+    plaintext: bool,
+    timeout_ms: f64,
+    reflect: bool,
+    metadata: Vec<(String, String)>,
+    /// `.proto` files and the directories they are looked for in.
+    files: Vec<String>,
+    includes: Vec<String>,
+    /// Compiled descriptor sets.
+    sets: Vec<String>,
+    #[serde(default)]
+    tls: ScriptTls,
+    authority: Option<String>,
+    max_receive: Option<usize>,
+    max_send: Option<usize>,
+}
+
+#[derive(Clone)]
+struct Client {
+    channel: Channel,
+    pool: DescriptorPool,
+    max_receive: Option<usize>,
+    max_send: Option<usize>,
+}
+
+/// The clients of a VU. They stay connected between iterations.
+type Clients = Arc<Mutex<HashMap<u32, Client>>>;
+
+/// shortcut: scripts cannot tell when a client is garbage, so only the newest are
+/// kept; raise it if a VU ever needs more at once.
+const CLIENTS: usize = 100;
+
+pub(super) fn session(
+    handler: &GrpcHandler,
+    ctx: &mut VuContext,
+    options: serde_json::Value,
+    io: SessionIo,
+) -> Result<BoxFuture<'static, ()>, ProtocolError> {
+    let invalid = |e: String| ProtocolError::InvalidRequest(e);
+    let options: Options = serde_json::from_value(options).map_err(|e| invalid(e.to_string()))?;
+    let clients = ctx.extensions.get_or_insert_with(Clients::default).clone();
+    match options {
+        Options::Close { client } => {
+            if let Ok(mut clients) = clients.lock() {
+                clients.remove(&client);
+            }
+            Ok(Box::pin(async move {
+                let closed = SessionEvent::new("closed", Payload::None);
+                io.events.send(closed.last()).await;
+            }))
+        }
+        Options::Connect(options) => {
+            let handler = handler.clone();
+            Ok(Box::pin(async move {
+                let timeout = duration(options.timeout_ms);
+                let id = options.client;
+                let connecting = tokio::time::timeout(timeout, connect(&handler, *options));
+                let client = connecting
+                    .await
+                    .unwrap_or_else(|_| Err(format!("connecting timed out after {timeout:?}")));
+                let event = match client {
+                    Ok(client) => {
+                        if let Ok(mut clients) = clients.lock() {
+                            clients.insert(id, client);
+                            if clients.len() > CLIENTS {
+                                let oldest = clients.keys().min().copied();
+                                oldest.and_then(|oldest| clients.remove(&oldest));
+                            }
+                        }
+                        SessionEvent::new("open", Payload::None)
+                    }
+                    Err(e) => SessionEvent::new("error", Payload::Json(json!(e))),
+                };
+                io.events.send(event.last()).await;
+            }))
+        }
+        Options::Call {
+            client,
+            method,
+            metadata,
+            timeout_ms,
+        } => {
+            let client = clients.lock().ok().and_then(|c| c.get(&client).cloned());
+            let client = client.ok_or_else(|| {
+                invalid("the gRPC client is not connected: call connect() first".to_string())
+            })?;
+            let (service, name) = method
+                .trim_start_matches('/')
+                .rsplit_once('/')
+                .ok_or_else(|| invalid(format!("`{method}` is not `package.Service/Method`")))?;
+            let method = client
+                .pool
+                .get_service_by_name(service)
+                .ok_or_else(|| invalid(format!("no service `{service}` in the loaded protos")))?
+                .methods()
+                .find(|m| m.name() == name)
+                .ok_or_else(|| invalid(format!("`{service}` has no method `{name}`")))?;
+            let metadata = metadata_map(&metadata)?;
+            Ok(Box::pin(call(client, method, metadata, timeout_ms, io)))
+        }
+    }
+}
+
+fn duration(ms: f64) -> Duration {
+    Duration::from_secs_f64((ms / 1000.0).clamp(0.0, 86_400.0))
+}
+
+/// Values of `-bin` keys arrive in base64, the way they travel.
+fn metadata_map(pairs: &[(String, String)]) -> Result<MetadataMap, ProtocolError> {
+    let mut headers = http::HeaderMap::new();
+    for (name, value) in pairs {
+        let invalid = |e: String| ProtocolError::InvalidRequest(format!("metadata `{name}`: {e}"));
+        let key: http::HeaderName = name.parse().map_err(|e| invalid(format!("{e}")))?;
+        let value = value.parse().map_err(|e| invalid(format!("{e}")))?;
+        headers.append(key, value);
+    }
+    Ok(MetadataMap::from_headers(headers))
+}
+
+fn metadata_pairs(metadata: MetadataMap) -> Vec<(String, String)> {
+    let headers = metadata.into_headers();
+    let pairs = headers.iter().map(|(name, value)| {
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        (name.as_str().to_string(), value)
+    });
+    pairs.collect()
+}
+
+async fn connect(handler: &GrpcHandler, options: Connect) -> Result<Client, String> {
+    let file = |path: &String| {
+        test_file(&handler.base_dir, path).map_err(|e| format!("cannot load {path}: {e}"))
+    };
+    let mut includes = Vec::new();
+    for path in &options.includes {
+        includes.push(file(path)?);
+    }
+    let mut files = Vec::new();
+    for path in &options.files {
+        // Named relative to one of the include directories, or to the test.
+        let found = options
+            .includes
+            .iter()
+            .find_map(|dir| test_file(&handler.base_dir, &format!("{dir}/{path}")).ok());
+        files.push(match found {
+            Some(found) => found,
+            None => file(path)?,
+        });
+    }
+    let mut pool = DescriptorPool::new();
+    if !files.is_empty() {
+        pool = handler
+            .pool_from_protos(&files, &includes)
+            .map_err(|e| e.to_string())?;
+    }
+    for path in &options.sets {
+        let bytes = std::fs::read(file(path)?).map_err(|e| format!("cannot load {path}: {e}"))?;
+        pool.decode_file_descriptor_set(bytes.as_slice())
+            .map_err(|e| format!("{path} is not a descriptor set: {e}"))?;
+    }
+
+    let scheme = if options.plaintext { "http" } else { "https" };
+    let authority = options.authority.as_deref().unwrap_or(&options.address);
+    let origin = format!("{scheme}://{authority}");
+    let origin: http::Uri = origin.parse().map_err(|e| format!("{authority}: {e}"))?;
+    let endpoint = Endpoint::from_shared(format!("http://{}", options.address))
+        .map_err(|e| format!("invalid address `{}`: {e}", options.address))?
+        .origin(origin)
+        .tcp_nodelay(true);
+    let failed = |e: tonic::transport::Error| {
+        // The outer error only says "transport error".
+        let mut cause: &dyn std::error::Error = &e;
+        while let Some(source) = cause.source() {
+            cause = source;
+        }
+        format!("cannot connect to {}: {cause}", options.address)
+    };
+    let channel = if options.plaintext {
+        endpoint.connect().await.map_err(failed)?
+    } else {
+        let alpn = vec![b"h2".to_vec()];
+        let config = crate::tls::client_config_for(
+            &handler.script_tls,
+            &options.tls,
+            &handler.base_dir,
+            alpn,
+        );
+        let config = Arc::new(config.map_err(|e| e.to_string())?);
+        let name = handler.script_tls.server_name.clone();
+        let connector = tower::service_fn(move |uri: http::Uri| {
+            let (config, name) = (Arc::clone(&config), name.clone());
+            async move { connect_tls(&uri, config, name.as_deref()).await }
+        });
+        endpoint
+            .connect_with_connector(connector)
+            .await
+            .map_err(failed)?
+    };
+
+    if options.reflect {
+        let metadata = metadata_map(&options.metadata).map_err(|e| e.to_string())?;
+        // One server may show different users different services.
+        let key = format!(
+            "services:{origin:?}:{:?}",
+            options.metadata,
+            origin = authority
+        );
+        pool = match cache_get(&key) {
+            Some(pool) => pool,
+            None => {
+                let pool = reflect(channel.clone(), None, metadata).await?;
+                cache_put(key, pool.clone());
+                pool
+            }
+        };
+    }
+    Ok(Client {
+        channel,
+        pool,
+        max_receive: options.max_receive,
+        max_send: options.max_send,
+    })
+}
+
+async fn connect_tls(
+    uri: &http::Uri,
+    config: Arc<rustls::ClientConfig>,
+    server_name: Option<&str>,
+) -> std::io::Result<hyper_util::rt::TokioIo<Box<dyn IoStream>>> {
+    let url = url::Url::parse(&uri.to_string()).map_err(std::io::Error::other)?;
+    let name = crate::tls::server_name(server_name, &url).map_err(std::io::Error::other)?;
+    let (host, port) = crate::net::host_port(&url).map_err(std::io::Error::other)?;
+    let tcp = loadr_core::protocol::connect((host.trim_matches(['[', ']']), port)).await?;
+    tcp.set_nodelay(true)?;
+    let stream = tokio_rustls::TlsConnector::from(config)
+        .connect(name, tcp)
+        .await?;
+    Ok(hyper_util::rt::TokioIo::new(Box::new(stream)))
+}
+
+/// How a call ended.
+enum End {
+    Status(Status, MetadataMap),
+    /// The script sent something that is not a message of this method.
+    Invalid(String),
+}
+
+async fn call(
+    client: Client,
+    method: MethodDescriptor,
+    metadata: MetadataMap,
+    timeout_ms: f64,
+    io: SessionIo,
+) {
+    let SessionIo {
+        mut commands,
+        events,
+        ..
+    } = io;
+    let streams = method.is_client_streaming() || method.is_server_streaming();
+    let started = Instant::now();
+    let bytes_sent = std::sync::atomic::AtomicUsize::new(0);
+    let mut bytes_received = 0;
+    if streams {
+        let begun = SessionEvent::default().sample("grpc_streams", 1.0);
+        events.send(begun).await;
+    }
+
+    let (send, outgoing) = futures::channel::mpsc::unbounded();
+    let writing = async {
+        let mut send = Some(send);
+        // Ends when the script lets go of the call.
+        while let Some(SessionCommand { kind, payload }) = commands.recv().await {
+            match (kind.as_str(), payload) {
+                ("message", Payload::Json(json)) => {
+                    let message = match DynamicMessage::deserialize(method.input(), json) {
+                        Ok(message) => message,
+                        Err(e) => {
+                            let name = method.input().full_name().to_string();
+                            return End::Invalid(format!("the message does not match {name}: {e}"));
+                        }
+                    };
+                    let size = message.encoded_len() + 5;
+                    bytes_sent.fetch_add(size, std::sync::atomic::Ordering::Relaxed);
+                    let sent = send.as_ref().map(|send| send.unbounded_send(message));
+                    if streams && matches!(sent, Some(Ok(()))) {
+                        let sent = SessionEvent::default()
+                            .sample("grpc_streams_msgs_sent", 1.0)
+                            .sample("data_sent", size as f64);
+                        events.send(sent).await;
+                    }
+                }
+                ("end", _) => send = None,
+                ("cancel", _) => break,
+                _ => {}
+            }
+        }
+        End::Status(
+            Status::cancelled("cancelled by the script"),
+            MetadataMap::new(),
+        )
+    };
+
+    let reading = async {
+        let path = format!("/{}/{}", method.parent_service().full_name(), method.name());
+        let path = match http::uri::PathAndQuery::try_from(path) {
+            Ok(path) => path,
+            Err(e) => return End::Invalid(e.to_string()),
+        };
+        let mut grpc = tonic::client::Grpc::new(client.channel);
+        if let Some(limit) = client.max_receive {
+            grpc = grpc.max_decoding_message_size(limit);
+        }
+        if let Some(limit) = client.max_send {
+            grpc = grpc.max_encoding_message_size(limit);
+        }
+        if let Err(e) = grpc.ready().await {
+            let status = Status::unavailable(format!("connection failed: {e}"));
+            return End::Status(status, MetadataMap::new());
+        }
+        let mut request = tonic::Request::new(outgoing);
+        *request.metadata_mut() = metadata;
+        if timeout_ms > 0.0 {
+            request.set_timeout(duration(timeout_ms));
+        }
+        // On the wire a unary call is a stream of one message.
+        let codec = DynamicCodec::for_method(&method);
+        let response = match grpc.streaming(request, path, codec).await {
+            Ok(response) => response,
+            Err(status) => return failed(status),
+        };
+        let (headers, mut messages, _) = response.into_parts();
+        let headers = json!(metadata_pairs(headers));
+        events
+            .send(SessionEvent::new("headers", Payload::Json(headers)))
+            .await;
+        loop {
+            match messages.message().await {
+                Ok(Some(message)) => {
+                    let size = message.encoded_len() + 5;
+                    bytes_received += size;
+                    let mut event = SessionEvent::new("message", Payload::Json(to_json(&message)));
+                    if streams {
+                        event = event
+                            .sample("grpc_streams_msgs_received", 1.0)
+                            .sample("data_received", size as f64);
+                    }
+                    if !events.send(event).await {
+                        return failed(Status::cancelled("the test has ended"));
+                    }
+                }
+                Ok(None) => {
+                    let trailers = messages.trailers().await.ok().flatten();
+                    return End::Status(Status::ok(""), trailers.unwrap_or_default());
+                }
+                Err(status) => return failed(status),
+            }
+        }
+    };
+
+    let limit = async {
+        match timeout_ms > 0.0 {
+            true => tokio::time::sleep(duration(timeout_ms)).await,
+            false => std::future::pending().await,
+        }
+    };
+    let end = tokio::select! {
+        biased;
+        end = reading => end,
+        end = writing => end,
+        () = limit => End::Status(
+            Status::deadline_exceeded(format!("no answer within {:?}", duration(timeout_ms))),
+            MetadataMap::new(),
+        ),
+    };
+    let (status, trailers) = match end {
+        End::Status(status, trailers) => (status, trailers),
+        End::Invalid(message) => {
+            let event = SessionEvent::new("invalid", Payload::Json(json!(message)));
+            events.send(event.last()).await;
+            return;
+        }
+    };
+    let failed = status.code() != Code::Ok;
+    let end = json!({
+        "status": status.code() as i32,
+        "message": status.message(),
+        "trailers": metadata_pairs(trailers),
+    });
+    let mut event = SessionEvent::new("end", Payload::Json(end));
+    event.status = Some((status.code() as i32).into());
+    if !streams {
+        let bytes_sent = bytes_sent.load(std::sync::atomic::Ordering::Relaxed);
+        event = event
+            .sample("grpc_reqs", 1.0)
+            .sample("grpc_req_duration", ms_since(started))
+            .sample("data_sent", bytes_sent as f64)
+            .sample("data_received", bytes_received as f64);
+    }
+    let event = event.sample("http_req_failed", f64::from(failed));
+    events.send(event.last()).await;
+}
+
+fn failed(status: Status) -> End {
+    let trailers = status.metadata().clone();
+    End::Status(status, trailers)
+}
+
+/// Unlike in YAML tests, fields that have their default value are listed too, so
+/// that scripts can compare them.
+fn to_json(message: &DynamicMessage) -> serde_json::Value {
+    let options = SerializeOptions::new().skip_default_fields(false);
+    message
+        .serialize_with_options(serde_json::value::Serializer, &options)
+        .unwrap_or_default()
+}

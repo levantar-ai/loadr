@@ -8,28 +8,32 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use loadr_config::HttpDefaults;
 use loadr_core::error::ProtocolError;
 use loadr_core::protocol::{
     GrpcRequest, PreparedRequest, ProtocolHandler, ProtocolResponse, Timings,
 };
+use loadr_core::session::SessionIo;
 use loadr_core::vu::VuContext;
 use prost::Message as _;
 use prost_reflect::{DescriptorPool, DynamicMessage, MethodDescriptor};
 use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
-use tonic::metadata::{MetadataKey, MetadataValue};
+use tonic::metadata::{MetadataKey, MetadataMap, MetadataValue};
 use tonic::transport::{Channel, Endpoint};
 use tonic::Status;
-use tonic_reflection::pb::v1::server_reflection_client::ServerReflectionClient;
 use tonic_reflection::pb::v1::server_reflection_request::MessageRequest;
 use tonic_reflection::pb::v1::server_reflection_response::MessageResponse;
-use tonic_reflection::pb::v1::ServerReflectionRequest;
+use tonic_reflection::pb::v1::{ServerReflectionRequest, ServerReflectionResponse};
 
 use crate::net::ms_since;
+
+#[path = "grpc_script.rs"]
+mod script;
 
 // ---------------------------------------------------------------------------
 // Descriptor pool cache (global: compiling protos / reflection is expensive)
@@ -132,9 +136,12 @@ struct GrpcChannels {
 // ---------------------------------------------------------------------------
 
 /// Dynamic gRPC protocol handler.
+#[derive(Clone)]
 pub struct GrpcHandler {
     tls: Option<tonic::transport::ClientTlsConfig>,
     base_dir: PathBuf,
+    /// For connections made by scripts.
+    script_tls: Arc<loadr_config::TlsConfig>,
 }
 
 impl GrpcHandler {
@@ -164,12 +171,10 @@ impl GrpcHandler {
             }
             tls = Some(config);
         }
-        if tls_cfg.insecure_skip_verify {
-            tracing::warn!("grpc transport does not support insecure_skip_verify; ignoring");
-        }
         Ok(GrpcHandler {
             tls,
             base_dir: base_dir.to_path_buf(),
+            script_tls: Arc::new(tls_cfg.clone()),
         })
     }
 
@@ -209,6 +214,12 @@ impl GrpcHandler {
             ProtocolError::InvalidRequest(format!("invalid grpc endpoint `{endpoint}`: {e}"))
         })?;
         if tls {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            if self.script_tls.insecure_skip_verify {
+                WARNED.call_once(|| {
+                    tracing::warn!("grpc steps do not support insecure_skip_verify; ignoring");
+                });
+            }
             let config = self.tls.clone().unwrap_or_default();
             ep = ep
                 .tls_config(config)
@@ -223,14 +234,16 @@ impl GrpcHandler {
     }
 
     /// Compile `.proto` files in-process (cached globally per file set).
-    fn pool_from_protos(&self, grpc: &GrpcRequest) -> Result<DescriptorPool, ProtocolError> {
-        let files: Vec<PathBuf> = grpc
-            .proto_files
+    fn pool_from_protos(
+        &self,
+        proto_files: &[PathBuf],
+        proto_includes: &[PathBuf],
+    ) -> Result<DescriptorPool, ProtocolError> {
+        let files: Vec<PathBuf> = proto_files
             .iter()
             .map(|p| crate::tls::resolve_path(&self.base_dir, p))
             .collect();
-        let mut includes: Vec<PathBuf> = grpc
-            .proto_includes
+        let mut includes: Vec<PathBuf> = proto_includes
             .iter()
             .map(|p| crate::tls::resolve_path(&self.base_dir, p))
             .collect();
@@ -258,8 +271,12 @@ impl GrpcHandler {
                 .collect::<Vec<_>>()
                 .join("|"),
         );
-        if let Some(pool) = cache_get(&key) {
-            return Ok(pool);
+        // Held while compiling: all VUs of a test ask for the same files at once.
+        let mut cache = pool_cache()
+            .lock()
+            .map_err(|e| ProtocolError::InvalidRequest(e.to_string()))?;
+        if let Some(pool) = cache.get(&key) {
+            return Ok(pool.clone());
         }
 
         let fds = protox::compile(&files, &includes).map_err(|e| {
@@ -268,11 +285,11 @@ impl GrpcHandler {
         let pool = DescriptorPool::from_file_descriptor_set(fds).map_err(|e| {
             ProtocolError::InvalidRequest(format!("invalid file descriptor set: {e}"))
         })?;
-        cache_put(key, pool.clone());
+        cache.insert(key, pool.clone());
         Ok(pool)
     }
 
-    /// Fetch descriptors via gRPC server reflection v1 (cached per
+    /// Fetch descriptors via gRPC server reflection (cached per
     /// endpoint+symbol).
     async fn pool_from_reflection(
         &self,
@@ -284,45 +301,105 @@ impl GrpcHandler {
         if let Some(pool) = cache_get(&key) {
             return Ok(pool);
         }
-
-        let mut client = ServerReflectionClient::new(channel);
-        let request = ServerReflectionRequest {
-            host: String::new(),
-            message_request: Some(MessageRequest::FileContainingSymbol(symbol.to_string())),
-        };
-        let response = client
-            .server_reflection_info(futures::stream::iter([request]))
-            .await
-            .map_err(|e| format!("server reflection call failed: {e}"))?;
-        let mut stream = response.into_inner();
-        let message = stream
-            .message()
-            .await
-            .map_err(|e| format!("server reflection stream failed: {e}"))?
-            .ok_or_else(|| "server reflection returned no response".to_string())?;
-
-        let files = match message.message_response {
-            Some(MessageResponse::FileDescriptorResponse(fd)) => fd.file_descriptor_proto,
-            Some(MessageResponse::ErrorResponse(err)) => {
-                return Err(format!(
-                    "server reflection error {}: {}",
-                    err.error_code, err.error_message
-                ));
-            }
-            _ => return Err("unexpected server reflection response".to_string()),
-        };
-
-        let mut fds = prost_types::FileDescriptorSet::default();
-        for bytes in files {
-            let file = prost_types::FileDescriptorProto::decode(bytes.as_slice())
-                .map_err(|e| format!("invalid file descriptor from reflection: {e}"))?;
-            fds.file.push(file);
-        }
-        let pool = DescriptorPool::from_file_descriptor_set(fds)
-            .map_err(|e| format!("invalid descriptor set from reflection: {e}"))?;
+        let pool = reflect(channel, Some(symbol), MetadataMap::new()).await?;
         cache_put(key, pool.clone());
         Ok(pool)
     }
+}
+
+/// Descriptors from the server itself, for `symbol` or for all its services.
+async fn reflect(
+    channel: Channel,
+    symbol: Option<&str>,
+    metadata: MetadataMap,
+) -> Result<DescriptorPool, String> {
+    // Both versions use the same messages; many servers only have the older one.
+    let newer = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo";
+    let older = "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo";
+    let files = match reflect_with(channel.clone(), newer, symbol, metadata.clone()).await {
+        Err(status) if status.code() == tonic::Code::Unimplemented => {
+            reflect_with(channel, older, symbol, metadata).await
+        }
+        files => files,
+    }
+    .map_err(|e| format!("server reflection failed: {}", e.message()))?;
+    let set = prost_types::FileDescriptorSet { file: files };
+    DescriptorPool::from_file_descriptor_set(set)
+        .map_err(|e| format!("invalid descriptor set from reflection: {e}"))
+}
+
+async fn reflect_with(
+    channel: Channel,
+    path: &'static str,
+    symbol: Option<&str>,
+    metadata: MetadataMap,
+) -> Result<Vec<prost_types::FileDescriptorProto>, Status> {
+    let (ask, questions) = futures::channel::mpsc::unbounded();
+    let question = |message| {
+        let _ = ask.unbounded_send(ServerReflectionRequest {
+            host: String::new(),
+            message_request: Some(message),
+        });
+    };
+    question(match symbol {
+        Some(symbol) => MessageRequest::FileContainingSymbol(symbol.to_string()),
+        None => MessageRequest::ListServices(String::new()),
+    });
+    let mut open = 1;
+
+    let mut client = tonic::client::Grpc::new(channel);
+    client
+        .ready()
+        .await
+        .map_err(|e| Status::unavailable(format!("connection failed: {e}")))?;
+    let mut request = tonic::Request::new(questions);
+    *request.metadata_mut() = metadata;
+    let codec = tonic_prost::ProstCodec::<_, ServerReflectionResponse>::default();
+    let path = http::uri::PathAndQuery::from_static(path);
+    let mut answers = client.streaming(request, path, codec).await?.into_inner();
+
+    let mut asked = std::collections::HashSet::new();
+    let mut files = HashMap::new();
+    while open > 0 {
+        let answer = answers.message().await?;
+        open -= 1;
+        match answer.and_then(|answer| answer.message_response) {
+            Some(MessageResponse::ListServicesResponse(services)) => {
+                for service in services.service {
+                    question(MessageRequest::FileContainingSymbol(service.name));
+                    open += 1;
+                }
+            }
+            Some(MessageResponse::FileDescriptorResponse(found)) => {
+                for bytes in found.file_descriptor_proto {
+                    let file = prost_types::FileDescriptorProto::decode(bytes.as_slice())
+                        .map_err(|e| Status::internal(format!("invalid file descriptor: {e}")))?;
+                    asked.insert(file.name().to_string());
+                    files.insert(file.name().to_string(), file);
+                }
+                // Servers may leave out what a file imports.
+                let imports = files.values().flat_map(|file| file.dependency.iter());
+                let missing: Vec<String> = imports
+                    .filter(|name| !asked.contains(*name))
+                    .cloned()
+                    .collect();
+                for name in missing {
+                    if asked.insert(name.clone()) {
+                        question(MessageRequest::FileByFilename(name));
+                        open += 1;
+                    }
+                }
+            }
+            Some(MessageResponse::ErrorResponse(e)) => {
+                return Err(Status::unknown(format!(
+                    "{} (code {})",
+                    e.error_message, e.error_code
+                )));
+            }
+            _ => return Err(Status::unknown("unexpected answer")),
+        }
+    }
+    Ok(files.into_values().collect())
 }
 
 #[async_trait]
@@ -359,7 +436,7 @@ impl ProtocolHandler for GrpcHandler {
                 Err(_) => return Ok(crate::http::timeout_response(request, start)),
             }
         } else if !grpc.proto_files.is_empty() {
-            self.pool_from_protos(grpc)?
+            self.pool_from_protos(&grpc.proto_files, &grpc.proto_includes)?
         } else {
             return Err(ProtocolError::InvalidRequest(
                 "grpc request needs `proto_files` or `reflection: true`".to_string(),
@@ -470,6 +547,14 @@ impl ProtocolHandler for GrpcHandler {
                 })
             }
         }
+    }
+    fn session(
+        &self,
+        ctx: &mut VuContext,
+        options: serde_json::Value,
+        io: SessionIo,
+    ) -> Result<BoxFuture<'static, ()>, ProtocolError> {
+        script::session(self, ctx, options, io)
     }
 }
 

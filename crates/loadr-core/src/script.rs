@@ -2,6 +2,7 @@
 //! the engine only sees trait objects, keeping the runtime swappable.
 
 use crate::error::ScriptError;
+use crate::session::{SessionCommand, SessionEvent};
 
 /// Factory for per-VU script instances plus run-level lifecycle hooks.
 pub trait ScriptEngine: Send + Sync {
@@ -65,6 +66,16 @@ pub struct HostHttpRequest {
     pub tags: Vec<(String, String)>,
     /// Metric name override.
     pub name: Option<String>,
+    /// Status ranges that count as success; empty means the request is left
+    /// out of `http_req_failed`. `None`: below 400.
+    pub expected_statuses: Option<Vec<(i64, i64)>>,
+    pub max_redirects: Option<u32>,
+    /// Use this cookie jar instead of the VU's.
+    pub jar: Option<u32>,
+    /// Cookies of the jar to leave out of this request.
+    pub without_cookies: Vec<String>,
+    /// Drop the response body, `None`: as the plan says.
+    pub discard_body: Option<bool>,
 }
 
 /// The response handed back to script code.
@@ -79,6 +90,8 @@ pub struct HostHttpResponse {
     pub error: Option<String>,
     pub url: String,
     pub protocol_version: String,
+    /// See [`crate::protocol::LastConnection`].
+    pub connection: Option<std::sync::Arc<str>>,
 }
 
 /// Host services exposed to scripts. Implemented by the engine; methods are
@@ -87,11 +100,16 @@ pub trait ScriptHost {
     /// Execute an HTTP request (blocking until the response arrives).
     fn http_request(&mut self, req: HostHttpRequest) -> HostHttpResponse;
 
+    /// Execute requests in parallel; responses are in the order of `reqs`.
+    fn http_batch(&mut self, reqs: Vec<HostHttpRequest>) -> Vec<HostHttpResponse> {
+        reqs.into_iter().map(|req| self.http_request(req)).collect()
+    }
+
     /// `sleep(seconds)`.
     fn sleep(&mut self, seconds: f64);
 
     /// Record a `checks` sample.
-    fn check(&mut self, name: &str, pass: bool);
+    fn check(&mut self, name: &str, pass: bool, tags: &[(String, String)]);
 
     /// Record to a custom metric (registering it on first use).
     fn metric_add(
@@ -115,6 +133,11 @@ pub trait ScriptHost {
     /// `open(path)` — read a data file relative to the test definition.
     fn open_file(&self, path: &str) -> Result<Vec<u8>, String>;
 
+    /// Save a screenshot, relative to the working directory.
+    fn save_image(&self, path: &str, _data: &[u8]) -> Result<(), String> {
+        Err(format!("cannot save {path} here"))
+    }
+
     /// Per-VU variable store shared with YAML `${...}` interpolation.
     fn get_var(&self, name: &str) -> Option<serde_json::Value>;
     fn set_var(&mut self, name: &str, value: serde_json::Value);
@@ -124,9 +147,146 @@ pub trait ScriptHost {
     fn cookie_set(&mut self, url: &str, name: &str, value: &str);
     fn cookies_clear(&mut self);
 
+    /// `Cookie` header value for `url` from a jar (`None`: the VU's jar).
+    fn jar_header(&mut self, _jar: Option<u32>, _url: &str) -> Option<String> {
+        None
+    }
+    /// Store a `Set-Cookie` header value in a jar.
+    fn jar_store(&mut self, _jar: Option<u32>, _url: &str, _set_cookie: &str) {}
+    /// Remove the cookies that apply to `url`, or only those called `name`.
+    fn jar_remove(&mut self, _jar: Option<u32>, _url: &str, _name: Option<&str>) {}
+
+    /// What `loadr/execution` reports about the VU, scenario and run.
+    fn execution(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    /// Set or remove (`None`) a tag on everything this VU measures from now on.
+    fn set_vu_tag(&mut self, _name: &str, _value: Option<&str>) {}
+    /// Stop the whole test once the current script call returns.
+    fn abort(&mut self, _reason: &str) {}
+    /// A value from the plan's `secrets:`.
+    fn secret(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Open a connection, see [`crate::session`]. `tags` go on its samples, and
+    /// the iteration lasts until every connection opened with `hold` is gone.
+    fn session_open(
+        &mut self,
+        _protocol: &str,
+        _options: serde_json::Value,
+        _tags: Vec<(String, String)>,
+        _hold: bool,
+    ) -> Result<u32, String> {
+        Err("connections are not available here".to_string())
+    }
+    /// Pass a command on; ignored when the connection is gone.
+    fn session_send(&mut self, _id: u32, _command: SessionCommand) {}
+    /// The next event of any connection, waiting up to `wait` for one. An error
+    /// means that the VU has to stop.
+    fn session_next(
+        &mut self,
+        _wait: std::time::Duration,
+    ) -> Result<Option<(u32, SessionEvent)>, String> {
+        Ok(None)
+    }
+    /// Whether connections keep the iteration going.
+    fn sessions_held(&self) -> bool {
+        false
+    }
+    /// Close what the script left open. Ends every script call.
+    fn sessions_close(&mut self) {}
+
     /// Info about the executing VU: (vu_id, iteration, scenario).
     fn vu_info(&self) -> (u64, u64, String);
 
     /// Data row access: `data('source')` returns the current row as JSON.
     fn data_row(&mut self, source: &str) -> Result<serde_json::Value, String>;
+}
+
+/// Files with a report's extension that other tools act on.
+const PROJECT_FILES: [&str; 14] = [
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "tsconfig.json",
+    "jsconfig.json",
+    "deno.json",
+    "composer.json",
+    "requirements.txt",
+    "constraints.txt",
+    "cmakelists.txt",
+    "pom.xml",
+    "build.xml",
+    "claude.md",
+    "agents.md",
+];
+
+/// Write a file for a script. Scripts may contain downloaded code, so it must land
+/// in one of `roots` (`path` is relative to the first), and never on a symlink, in
+/// something hidden such as `.git` or `.bashrc`, or on a file whose name does not
+/// end in one of `kinds`: source code and project files run or steer other tools.
+pub fn write_file(
+    path: &str,
+    content: &[u8],
+    roots: [&std::path::Path; 2],
+    kinds: &[&str],
+) -> Result<(), String> {
+    let target = roots[0].join(path);
+    let name = target.file_name().ok_or("it is not a file name")?;
+    let dir = target.parent().unwrap_or(roots[0]).canonicalize();
+    let target = dir.map_err(|e| e.to_string())?.join(name);
+    let inside = roots
+        .iter()
+        .filter_map(|root| target.strip_prefix(root.canonicalize().ok()?).ok())
+        .any(|inner| !inner.iter().any(|part| part.as_encoded_bytes()[0] == b'.'));
+    if !inside {
+        return Err(
+            "it must be a visible file in the working directory or the test's directory".into(),
+        );
+    }
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    if !kinds.iter().any(|kind| name.ends_with(kind)) {
+        return Err(format!("its name must end in {}", kinds.join(", ")));
+    }
+    let in_packages = target.iter().any(|part| part == "node_modules");
+    if in_packages || PROJECT_FILES.contains(&name.as_str()) {
+        return Err("it is a project file".into());
+    }
+    if target.is_symlink() {
+        return Err("it is a symbolic link".into());
+    }
+    std::fs::write(&target, content).map_err(|e| e.to_string())
+}
+
+/// Read a file for `open(path)`.
+pub fn read_test_file(base_dir: &std::path::Path, path: &str) -> Result<Vec<u8>, String> {
+    let file = test_file(base_dir, path).map_err(|e| format!("open({path}): {e}"))?;
+    std::fs::read(&file).map_err(|e| format!("open({path}): {e}"))
+}
+
+/// The real path of `path`, which scripts may only use below `base_dir`.
+pub fn test_file(base_dir: &std::path::Path, path: &str) -> Result<std::path::PathBuf, String> {
+    let real = |path: &std::path::Path| path.canonicalize().map_err(|e| e.to_string());
+    let file = real(&base_dir.join(path))?;
+    let extra = READABLE.get().into_iter().flatten();
+    if !file.starts_with(real(base_dir)?) && !extra.into_iter().any(|dir| file.starts_with(dir)) {
+        return Err(
+            "refusing to read outside the test directory (allow more with --allow-read <DIR>)"
+                .to_string(),
+        );
+    }
+    Ok(file)
+}
+
+static READABLE: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+
+/// Let scripts also read files below `dirs`. Only the first call in a process counts.
+pub fn allow_reads(dirs: &[std::path::PathBuf]) -> Result<(), String> {
+    let real = |dir: &std::path::PathBuf| {
+        dir.canonicalize()
+            .map_err(|e| format!("--allow-read {}: {e}", dir.display()))
+    };
+    let _ = READABLE.set(dirs.iter().map(real).collect::<Result<_, _>>()?);
+    Ok(())
 }

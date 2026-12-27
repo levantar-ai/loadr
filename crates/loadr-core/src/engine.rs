@@ -14,8 +14,8 @@ use tokio_util::sync::CancellationToken;
 use crate::aggregate::{Aggregator, Snapshot};
 use crate::error::EngineError;
 use crate::executor::{partition_spec, run_scenario, ExecEnv, ScenarioRunSpec};
-use crate::flow::{FlowRunner, ScenarioProgram};
-use crate::metrics::{BuiltinMetrics, MetricRegistry, MetricsBus, Sample, Tags};
+use crate::flow::{FlowRunner, Goal, ScenarioProgram, Throttle};
+use crate::metrics::{BuiltinMetrics, Emission, MetricRegistry, MetricsBus, Sample, Tags};
 use crate::output::Output;
 use crate::protocol::ProtocolRegistry;
 use crate::script::ScriptEngine;
@@ -69,6 +69,8 @@ pub struct RunResult {
     pub aborted: Option<String>,
     /// Text returned by the JS `handleSummary(data)` hook, if exported (k6).
     pub custom_summary: Option<String>,
+    /// Files returned by `handleSummary()`: (path, content).
+    pub summary_files: Vec<(String, String)>,
 }
 
 /// Cloneable live handle: snapshots, status, stop/pause/scale.
@@ -165,6 +167,8 @@ pub struct Engine {
     builtins: Arc<BuiltinMetrics>,
     snapshot_interval: Duration,
     http_defaults: Arc<loadr_config::HttpDefaults>,
+    standalone: bool,
+    summary_trend_stats: Vec<String>,
     // Handle plumbing.
     handle: RunHandle,
     snapshots_tx: watch::Sender<Arc<Snapshot>>,
@@ -245,6 +249,8 @@ impl Engine {
             registry,
             base_dir: base_dir.clone(),
             setup_data: parking_lot::RwLock::new(serde_json::Value::Null),
+            started: parking_lot::RwLock::new(std::time::Instant::now()),
+            counts: Default::default(),
         });
 
         // Thresholds.
@@ -255,6 +261,10 @@ impl Engine {
         let mut external_targets = HashMap::new();
         let scale_map: HashMap<String, watch::Sender<u64>> = HashMap::new();
         let scale = Arc::new(parking_lot::Mutex::new(scale_map));
+        let test_throttle = plan.defaults.http.requests_per_second;
+        // Every agent sends its share.
+        let agents = opts.partition.map_or(1, |(_, count)| count) as f64;
+        let test_throttle = test_throttle.map(|rate| Arc::new(Throttle::new(rate / agents)));
         for (name, scenario) in &plan.scenarios {
             let mut spec = scenario
                 .executor_spec()
@@ -267,15 +277,13 @@ impl Engine {
                 scale.lock().insert(name.clone(), tx);
                 external_targets.insert(name.clone(), rx);
             }
-            let program = Arc::new(ScenarioProgram::compile(&plan, name, scenario, &base_dir)?);
+            let mut program = ScenarioProgram::compile(&plan, name, scenario, &base_dir)?;
+            program.test_throttle = test_throttle.clone();
+            let program = Arc::new(program);
             scenarios.push(PreparedScenario {
                 run_spec: ScenarioRunSpec {
                     name: Arc::from(name.as_str()),
                     spec,
-                    start_time: scenario
-                        .start_time
-                        .map(|d| d.as_duration())
-                        .unwrap_or(Duration::ZERO),
                     graceful_stop: scenario
                         .graceful_stop
                         .map(|d| d.as_duration())
@@ -327,6 +335,8 @@ impl Engine {
             builtins,
             snapshot_interval: opts.snapshot_interval,
             http_defaults: Arc::new(plan.defaults.http.clone()),
+            standalone: plan.js.as_ref().is_some_and(|js| js.standalone),
+            summary_trend_stats: plan.summary_trend_stats.clone(),
             handle,
             snapshots_tx,
             thresholds_tx,
@@ -363,6 +373,7 @@ impl Engine {
             let interval = self.snapshot_interval;
             tokio::spawn(aggregator_loop(
                 samples_rx,
+                Arc::clone(&self.builtins),
                 outputs,
                 thresholds,
                 snapshots_tx,
@@ -382,6 +393,7 @@ impl Engine {
             think_time: None,
             pacing: None,
             throttle: None,
+            test_throttle: None,
             faults: None,
             barriers: parking_lot::Mutex::new(std::collections::HashMap::new()),
             tags: Arc::new({
@@ -391,6 +403,13 @@ impl Engine {
             }),
             http: self.http_defaults.clone(),
             cookies_auto: self.http_defaults.cookies,
+            standalone: self.standalone,
+            env: Default::default(),
+            min_iteration_duration: Duration::ZERO,
+            goal: Goal::Iterations(1),
+            executor: Default::default(),
+            start_time: Duration::ZERO,
+            iterations: Default::default(),
         });
         let lifecycle_runner = Arc::new(FlowRunner {
             program: lifecycle_program,
@@ -428,6 +447,7 @@ impl Engine {
             .iter()
             .map(|_| Arc::new(AtomicU64::new(0)))
             .collect();
+        *self.run_ctx.counts.active.lock() = active_counters.clone();
         let gauge_task = {
             let bus = bus.clone();
             let builtins = self.builtins.clone();
@@ -456,6 +476,8 @@ impl Engine {
 
         // Spawn scenarios.
         let vu_ids = Arc::new(AtomicU64::new(0));
+        let (loading, mut loaded) = mpsc::channel(1);
+        let (start_tx, start) = watch::channel(None);
         let mut scenario_tasks = Vec::new();
         let scenario_names: Vec<String> = self
             .scenarios
@@ -480,6 +502,8 @@ impl Engine {
                 vu_ids: vu_ids.clone(),
                 active_vus: active_counters[i].clone(),
                 abort_tx: abort_tx.clone(),
+                loading: Some(loading.clone()),
+                start: start.clone(),
                 external_target: self
                     .external_targets
                     .get(prepared.run_spec.name.as_ref())
@@ -488,6 +512,15 @@ impl Engine {
             scenario_tasks.push(tokio::spawn(run_scenario(prepared.run_spec, env)));
         }
         drop(abort_tx);
+
+        // Nobody sends: this ends when every VU that starts with the test has
+        // loaded its script.
+        drop(loading);
+        let _ = loaded.recv().await;
+        let now = std::time::Instant::now();
+        *self.run_ctx.started.write() = now;
+        bus.start_clock();
+        let _ = start_tx.send(Some(now));
 
         // Wait for completion or abort.
         let mut aborted: Option<String> = None;
@@ -522,7 +555,9 @@ impl Engine {
             }
         }
         if aborted.is_none() {
-            aborted = self.handle.stop_reason.lock().clone();
+            // The VU that asked for the abort may have been the last to finish.
+            let reason = abort_rx.try_recv().ok();
+            aborted = reason.or_else(|| self.handle.stop_reason.lock().clone());
         }
 
         // teardown()
@@ -561,6 +596,7 @@ impl Engine {
             threshold_statuses,
             aborted.clone(),
             timeline,
+            &self.summary_trend_stats,
         );
         for output in &mut outputs {
             output.finish(&summary).await;
@@ -568,6 +604,7 @@ impl Engine {
 
         // handleSummary(data): let JS produce a custom end-of-run report (k6).
         let mut custom_summary = None;
+        let mut summary_files = Vec::new();
         if let Some(script) = &self.script {
             if script.has_function("handleSummary") {
                 match script.instantiate() {
@@ -583,13 +620,32 @@ impl Engine {
                             self.run_ctx.clone(),
                             self.http_defaults.cookies,
                         );
-                        let data = summary.to_json();
+                        let data = if self.standalone {
+                            let setup_data = self.run_ctx.setup_data.read().clone();
+                            summary.to_script_json(setup_data)
+                        } else {
+                            summary.to_json()
+                        };
                         let result = crate::flow::with_host(&lifecycle_runner, &mut vu, |host| {
                             vu_script.call_function(host, "handleSummary", &[data])
                         });
                         match result {
                             Ok(serde_json::Value::String(s)) => custom_summary = Some(s),
                             Ok(serde_json::Value::Null) => {}
+                            Ok(serde_json::Value::Object(outputs)) if self.standalone => {
+                                let mut text = String::new();
+                                for (target, content) in outputs {
+                                    let content = match content {
+                                        serde_json::Value::String(s) => s,
+                                        other => other.to_string(),
+                                    };
+                                    match target.as_str() {
+                                        "stdout" | "stderr" => text.push_str(&content),
+                                        _ => summary_files.push((target, content)),
+                                    }
+                                }
+                                custom_summary = Some(text);
+                            }
                             Ok(other) => {
                                 custom_summary =
                                     Some(serde_json::to_string_pretty(&other).unwrap_or_default())
@@ -609,14 +665,46 @@ impl Engine {
             summary,
             aborted,
             custom_summary,
+            summary_files,
         })
+    }
+}
+
+fn record(
+    agg: &mut Aggregator,
+    builtins: &BuiltinMetrics,
+    emission: Emission,
+    samples: Option<&mut Vec<Sample>>,
+) {
+    match emission {
+        Emission::Sample(sample) => {
+            agg.record(&sample);
+            if let Some(samples) = samples {
+                samples.push(sample);
+            }
+        }
+        Emission::StartClock => agg.start_clock(),
+        Emission::Request(request) => {
+            agg.record_all(&request.tags, request.each(builtins));
+            if let Some(samples) = samples {
+                samples.extend(request.each(builtins).map(|(metric, kind, value)| Sample {
+                    metric: Arc::clone(metric),
+                    kind,
+                    value,
+                    tags: Arc::clone(&request.tags),
+                    timestamp_ms: request.timestamp_ms,
+                }));
+            }
+        }
     }
 }
 
 /// The aggregator loop: drains samples, snapshots once per interval, feeds
 /// outputs, and evaluates thresholds continuously.
+#[allow(clippy::too_many_arguments)]
 async fn aggregator_loop(
-    mut samples_rx: mpsc::UnboundedReceiver<Sample>,
+    mut samples_rx: mpsc::UnboundedReceiver<Emission>,
+    builtins: Arc<BuiltinMetrics>,
     mut outputs: Vec<Box<dyn Output>>,
     thresholds: Vec<CompiledThreshold>,
     snapshots_tx: watch::Sender<Arc<Snapshot>>,
@@ -640,18 +728,14 @@ async fn aggregator_loop(
         tokio::select! {
             maybe = samples_rx.recv() => {
                 match maybe {
-                    Some(sample) => {
-                        agg.record(&sample);
-                        batch.push(sample);
+                    Some(emission) => {
+                        // Only outputs need the samples themselves.
+                        let keep = !outputs.is_empty();
+                        record(&mut agg, &builtins, emission, keep.then_some(&mut batch));
                         // Opportunistically drain without yielding.
-                        while batch.len() < 8192 {
-                            match samples_rx.try_recv() {
-                                Ok(s) => {
-                                    agg.record(&s);
-                                    batch.push(s);
-                                }
-                                Err(_) => break,
-                            }
+                        for _ in 0..1024 {
+                            let Ok(emission) = samples_rx.try_recv() else { break };
+                            record(&mut agg, &builtins, emission, keep.then_some(&mut batch));
                         }
                         if batch.len() >= 8192 {
                             for output in &mut outputs {

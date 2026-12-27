@@ -28,8 +28,29 @@ url = { workspace = true }
 swc_ts_fast_strip = { workspace = true }
 tungstenite = { workspace = true }
 ring = { workspace = true }
+aes = { workspace = true }
+aes-gcm = { workspace = true }
+p256 = { workspace = true }
+p384 = { workspace = true }
+p521 = { workspace = true }
+num-bigint = { workspace = true }
+flate2 = { workspace = true }
+brotli = { workspace = true }
 swc_common = { workspace = true }
+bytes = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-rustls = { workspace = true }
+hyper-util = { workspace = true }
+rustls = { workspace = true }
+tokio = { workspace = true }
 
 [dev-dependencies]
 rcgen = { workspace = true }
 tempfile = { workspace = true }
+
+# Compressed pointers save over a third of each VU's memory. On other platforms
+# there is no ready-made V8 library with them, or (macOS) nobody has checked what
+# its replacement for `malloc` costs: see `loadr-cli/src/glibc.rs`.
+[target.'cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))'.dependencies]
+v8 = { workspace = true, features = ["v8_enable_pointer_compression"] }

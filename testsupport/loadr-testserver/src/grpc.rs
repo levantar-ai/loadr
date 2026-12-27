@@ -31,6 +31,9 @@ struct EchoService;
 impl Echo for EchoService {
     async fn unary_echo(&self, request: Request<EchoRequest>) -> EchoResult<EchoResponse> {
         let req = request.into_inner();
+        if req.message == "error" {
+            return Err(Status::invalid_argument("asked for an error"));
+        }
         Ok(Response::new(EchoResponse {
             message: req.message,
             index: 0,

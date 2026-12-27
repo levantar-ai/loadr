@@ -2,7 +2,8 @@
 //! the template expression resolver.
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use rand::rngs::SmallRng;
@@ -20,6 +21,12 @@ pub struct Extensions {
 }
 
 impl Extensions {
+    pub fn get<T: Any + Send>(&self) -> Option<&T> {
+        self.map
+            .get(&TypeId::of::<T>())
+            .and_then(|b| b.downcast_ref())
+    }
+
     pub fn get_mut<T: Any + Send>(&mut self) -> Option<&mut T> {
         self.map
             .get_mut(&TypeId::of::<T>())
@@ -53,6 +60,21 @@ pub struct RunContext {
     pub base_dir: std::path::PathBuf,
     /// Data from JS `setup()`.
     pub setup_data: parking_lot::RwLock<serde_json::Value>,
+    /// When the test's clock started: once every VU had loaded its script.
+    pub started: parking_lot::RwLock<std::time::Instant>,
+    pub counts: RunCounts,
+}
+
+/// How far the run is, for scripts that ask.
+#[derive(Default)]
+pub struct RunCounts {
+    pub completed: AtomicU64,
+    /// Iterations cut short by the end of the test.
+    pub interrupted: AtomicU64,
+    /// VUs whose script is loaded.
+    pub initialized: AtomicU64,
+    /// Running VUs of each scenario.
+    pub active: parking_lot::Mutex<Vec<Arc<AtomicU64>>>,
 }
 
 /// Everything one virtual user owns.
@@ -69,6 +91,8 @@ pub struct VuContext {
     pub cookies: CookieJar,
     pub metrics: MetricsBus,
     pub run: Arc<RunContext>,
+    /// Environment variables of this scenario only.
+    pub env: Arc<BTreeMap<String, String>>,
     pub rng: SmallRng,
     pub extensions: Extensions,
     /// Per-VU data feeder state (cursors + shuffle orders).
@@ -77,6 +101,37 @@ pub struct VuContext {
     pub current_rows: HashMap<String, Arc<crate::data::Row>>,
     /// Whether the most recent request failed (drives `retry` success).
     pub last_request_failed: bool,
+    /// Number of this iteration among all of the scenario's (0-based).
+    pub scenario_iteration: u64,
+    /// Set by a script to stop the whole test.
+    pub abort: Option<String>,
+    /// Cancelled when the VU has to stop, even in the middle of an iteration.
+    pub stop: tokio_util::sync::CancellationToken,
+    /// The tag sets of the latest samples.
+    tag_sets: parking_lot::Mutex<std::collections::VecDeque<TagSet>>,
+}
+
+const TAG_SETS: usize = 16;
+
+/// A tag set and what it was made from. VUs repeat the same few.
+struct TagSet {
+    base: Arc<Tags>,
+    groups: Vec<String>,
+    extras: Vec<(String, String)>,
+    tags: Arc<Tags>,
+}
+
+impl TagSet {
+    fn is_for(&self, vu: &VuContext, extras: &[(&str, &str)]) -> bool {
+        Arc::ptr_eq(&self.base, &vu.base_tags)
+            && self.groups == vu.groups
+            && self.extras.len() == extras.len()
+            && self
+                .extras
+                .iter()
+                .zip(extras)
+                .all(|((k, v), e)| (k.as_str(), v.as_str()) == *e)
+    }
 }
 
 impl VuContext {
@@ -98,11 +153,16 @@ impl VuContext {
             cookies: CookieJar::new(cookies_auto),
             metrics,
             run,
+            env: Default::default(),
             rng: SmallRng::seed_from_u64(0x10ad ^ vu_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             extensions: Extensions::default(),
             data_state: crate::data::VuFeedState::new(),
             current_rows: HashMap::new(),
             last_request_failed: false,
+            scenario_iteration: 0,
+            abort: None,
+            stop: Default::default(),
+            tag_sets: Default::default(),
         }
     }
 
@@ -111,6 +171,10 @@ impl VuContext {
         if extras.is_empty() && self.groups.is_empty() {
             return self.base_tags.clone();
         }
+        let mut sets = self.tag_sets.lock();
+        if let Some(set) = sets.iter().find(|set| set.is_for(self, extras)) {
+            return Arc::clone(&set.tags);
+        }
         let mut tags = (*self.base_tags).clone();
         if !self.groups.is_empty() {
             tags.insert("group".to_string(), format!("::{}", self.groups.join("::")));
@@ -118,7 +182,20 @@ impl VuContext {
         for (k, v) in extras {
             tags.insert((*k).to_string(), (*v).to_string());
         }
-        Arc::new(tags)
+        let tags = Arc::new(tags);
+        if sets.len() == TAG_SETS {
+            sets.pop_front();
+        }
+        sets.push_back(TagSet {
+            base: Arc::clone(&self.base_tags),
+            groups: self.groups.clone(),
+            extras: extras
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            tags: Arc::clone(&tags),
+        });
+        tags
     }
 
     /// Begin a new iteration: bump the counter, clear per-iteration row cache.
@@ -140,6 +217,10 @@ impl VuContext {
         Ok(row)
     }
 
+    pub fn env_var(&self, name: &str) -> Option<&String> {
+        self.env.get(name).or_else(|| self.run.env.get(name))
+    }
+
     /// Resolve a `${...}` template expression. Returns `None` for unknown
     /// references and `Err` for exhausted `stop`-mode data sources.
     ///
@@ -147,7 +228,7 @@ impl VuContext {
     pub fn resolve_expr(&mut self, expr: &str) -> Result<Option<String>, NextRowError> {
         // Namespaced references.
         if let Some(name) = expr.strip_prefix("env.") {
-            return Ok(self.run.env.get(name).cloned());
+            return Ok(self.env_var(name).cloned());
         }
         if let Some(name) = expr.strip_prefix("vars.") {
             return Ok(self.run.variables.get(name).map(json_to_string));
@@ -222,6 +303,8 @@ mod tests {
             registry: Arc::new(MetricRegistry::with_builtins()),
             base_dir: ".".into(),
             setup_data: parking_lot::RwLock::new(serde_json::Value::Null),
+            started: parking_lot::RwLock::new(std::time::Instant::now()),
+            counts: Default::default(),
         })
     }
 
@@ -281,6 +364,23 @@ mod tests {
         let tags = vu.sample_tags(&[("name", "pay")]);
         assert_eq!(tags.get("group").unwrap(), "::checkout::payment");
         assert_eq!(tags.get("name").unwrap(), "pay");
+    }
+
+    #[test]
+    fn tag_sets_are_reused_until_what_they_are_made_from_changes() {
+        let mut vu = vu();
+        let status = |vu: &VuContext, status: &str| vu.sample_tags(&[("status", status)]);
+        let first = status(&vu, "200");
+        assert!(Arc::ptr_eq(&first, &status(&vu, "200")));
+        assert_eq!(status(&vu, "500")["status"], "500");
+        vu.groups.push("login".to_string());
+        assert_eq!(status(&vu, "200")["group"], "::login");
+        vu.groups.clear();
+        Arc::make_mut(&mut vu.base_tags).insert("team".to_string(), "a".to_string());
+        assert_eq!(status(&vu, "200")["team"], "a");
+        for i in 0..100 {
+            assert_eq!(status(&vu, &i.to_string())["status"], i.to_string());
+        }
     }
 
     #[test]

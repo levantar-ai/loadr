@@ -1,7 +1,10 @@
 //! Turns TypeScript into JavaScript by removing the types. Nothing is checked.
 
+use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::LazyLock;
 
+use regex::Regex;
 use swc_common::errors::Handler;
 use swc_common::sync::Lrc;
 use swc_common::{SourceMap, GLOBALS};
@@ -25,6 +28,12 @@ pub fn to_javascript(source: String, path: &Path) -> Result<String, String> {
         Err(e) if matches!(e.code, ErrorCode::UnsupportedSyntax) => {
             convert(source, path, Mode::Transform)
         }
+        // Types can also be imported and exported without the word `type`. The
+        // full transform finds and drops those.
+        Ok(stripped) => Ok(match convert(source, path, Mode::Transform) {
+            Ok(full) if linked_names(&full) != linked_names(&stripped) => full,
+            _ => stripped,
+        }),
         result => result,
     }
     .map_err(|e| {
@@ -34,6 +43,23 @@ pub fn to_javascript(source: String, path: &Path) -> Result<String, String> {
             e.message
         )
     })
+}
+
+/// Words in the import and export lists of a module.
+fn linked_names(js: &str) -> BTreeSet<&str> {
+    static LISTS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\b(?:import\b([^'"();]*?)\bfrom\b|export\s*\{([^}]*)\})"#)
+            .expect("valid regex")
+    });
+    LISTS
+        .captures_iter(js)
+        .filter_map(|lists| lists.get(1).or(lists.get(2)))
+        .flat_map(|list| {
+            list.as_str()
+                .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
 }
 
 fn convert(source: String, path: &Path, mode: Mode) -> Result<String, TsError> {
@@ -62,6 +88,21 @@ mod tests {
         assert_eq!(js.find("a.n"), None);
         assert_eq!(js.find("const a"), ts.find("const a"));
         assert_eq!(to_javascript(ts.into(), Path::new("a.js")).expect("js"), ts);
+    }
+
+    #[test]
+    fn types_can_be_imported_without_saying_so() {
+        let ts = "import http, { Response } from 'loadr/http';\nimport { Options } from 'types';\n\
+                  interface User { n: number }\nconst u: User = { n: 1 };\n\
+                  export default (r: Response, o: Options) => http.get('/');\nexport { u, User };";
+        let js = to_javascript(ts.into(), Path::new("a.ts")).expect("strip");
+        for gone in ["Response", "Options", "User", "types"] {
+            assert!(!js.contains(gone), "{gone}: {js}");
+        }
+        assert!(
+            js.contains("import http from") && js.contains("export { u }"),
+            "{js}"
+        );
     }
 
     #[test]

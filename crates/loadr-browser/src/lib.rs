@@ -21,8 +21,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::network::{
+    EventResponseReceived, ResourceType, Response,
+};
+use chromiumoxide::error::CdpError;
+use chromiumoxide::handler::{Handler, HandlerConfig};
 use chromiumoxide::page::Page;
-use futures::StreamExt;
+use futures::future::BoxFuture;
+use futures::{FutureExt as _, StreamExt};
 use serde::Deserialize;
 use tokio::sync::{Mutex, OnceCell};
 use tracing::{debug, warn};
@@ -30,12 +36,20 @@ use tracing::{debug, warn};
 use loadr_config::HttpDefaults;
 use loadr_core::error::ProtocolError;
 use loadr_core::protocol::{
-    PreparedRequest, ProtocolHandler, ProtocolRegistry, ProtocolResponse, Timings,
+    PreparedRequest, PrivatePort, ProtocolHandler, ProtocolRegistry, ProtocolResponse, Timings,
 };
+use loadr_core::session::SessionIo;
 use loadr_core::vu::VuContext;
 
-/// Path to the Chrome executable used to launch the headless browser.
-const CHROME_EXECUTABLE: &str = "/usr/bin/google-chrome";
+mod chrome;
+
+/// Chrome or Chromium: `CHROME` from the environment, or where it is usually
+/// installed.
+fn chrome_executable() -> Result<std::path::PathBuf, String> {
+    chromiumoxide::detection::default_executable(Default::default()).map_err(|_| {
+        "Chrome was not found: install Chrome or Chromium, or set CHROME to its path".to_string()
+    })
+}
 
 /// Default navigation timeout when a request specifies none.
 const DEFAULT_NAV_TIMEOUT: Duration = Duration::from_secs(30);
@@ -167,11 +181,14 @@ fn non_neg(v: f64) -> f64 {
 /// clone-share behind an `Arc` (as the registry stores it).
 pub struct BrowserHandler {
     /// The shared Chrome process, launched on first use.
-    browser: OnceCell<Browser>,
+    browser: OnceCell<(Browser, Option<PrivatePort>)>,
+    chrome: chrome::SharedChrome,
     /// One open tab per VU id, reused across `execute` calls.
     pages: Mutex<HashMap<u64, Page>>,
     /// Navigation timeout fallback (from HTTP defaults) when a request gives none.
     default_timeout: Duration,
+    /// The Chrome that scripts use.
+    script_chrome: chrome::SharedChrome,
 }
 
 impl Default for BrowserHandler {
@@ -187,6 +204,8 @@ impl BrowserHandler {
             browser: OnceCell::new(),
             pages: Mutex::new(HashMap::new()),
             default_timeout: DEFAULT_NAV_TIMEOUT,
+            chrome: Default::default(),
+            script_chrome: Default::default(),
         }
     }
 
@@ -206,12 +225,16 @@ impl BrowserHandler {
             browser: OnceCell::new(),
             pages: Mutex::new(HashMap::new()),
             default_timeout,
+            chrome: Default::default(),
+            script_chrome: Default::default(),
         })
     }
 
     /// Get (launching on first call) the shared headless Chrome browser.
     async fn browser(&self) -> Result<&Browser, ProtocolError> {
-        self.browser.get_or_try_init(launch_browser).await
+        let launch = || launch_browser(&self.chrome);
+        let (browser, _) = self.browser.get_or_try_init(launch).await?;
+        Ok(browser)
     }
 
     /// Get or open the page (tab) dedicated to `vu_id`, reusing it if present.
@@ -254,21 +277,44 @@ fn unique_user_data_dir() -> std::path::PathBuf {
     ))
 }
 
-/// Launch the shared headless Chrome process and spawn its CDP event pump.
-async fn launch_browser() -> Result<Browser, ProtocolError> {
+async fn launch_with_port() -> Result<(Browser, Handler, Option<PrivatePort>), CdpError> {
     let config = BrowserConfig::builder()
-        .chrome_executable(CHROME_EXECUTABLE)
+        .chrome_executable(chrome_executable().map_err(CdpError::msg)?)
         .user_data_dir(unique_user_data_dir())
         .arg("--no-sandbox")
         .arg("--headless=new")
         .arg("--disable-gpu")
         .arg("--disable-dev-shm-usage")
         .build()
-        .map_err(ProtocolError::Connect)?;
+        .map_err(CdpError::msg)?;
+    let (browser, handler) = Browser::launch(config).await?;
+    let port = browser.websocket_address().split([':', '/']).nth(4);
+    let port = port.and_then(|port| port.parse().ok());
+    let port = port.ok_or_else(|| CdpError::msg("its port is unknown"))?;
+    Ok((browser, handler, Some(PrivatePort::new(port))))
+}
 
-    let (browser, mut handler) = Browser::launch(config)
-        .await
-        .map_err(|e| ProtocolError::Connect(format!("failed to launch chrome: {e}")))?;
+/// Launch the shared headless Chrome process and spawn its CDP event pump.
+async fn launch_browser(
+    chrome: &chrome::SharedChrome,
+) -> Result<(Browser, Option<PrivatePort>), ProtocolError> {
+    let failed = |e| ProtocolError::Connect(format!("failed to launch chrome: {e}"));
+    let (browser, mut handler, port) = if cfg!(unix) {
+        let address = chrome::address(chrome)
+            .await
+            .map_err(ProtocolError::Connect)?;
+        let config = HandlerConfig {
+            viewport: Some(Default::default()),
+            ..Default::default()
+        };
+        let connected = Browser::connect_with_config(address, config).await;
+        let (browser, handler) = connected.map_err(failed)?;
+        (browser, handler, None)
+    } else {
+        // shortcut: other users of this machine can reach this port, which has no login;
+        // use `chrome::address` once `chrome::launch` works on Windows.
+        launch_with_port().await.map_err(failed)?
+    };
 
     // The CDP handler stream MUST be polled for the browser to make progress.
     // Detach it onto the runtime; it ends when the browser is dropped/closed.
@@ -282,7 +328,7 @@ async fn launch_browser() -> Result<Browser, ProtocolError> {
     });
 
     debug!("launched shared headless chrome");
-    Ok(browser)
+    Ok((browser, port))
 }
 
 #[async_trait]
@@ -301,6 +347,9 @@ impl ProtocolHandler for BrowserHandler {
                 "browser request requires a url".to_string(),
             ));
         }
+        chrome::openable(&request.url)
+            .inspect_err(|err| warn!(url = %request.url, error = %err, "browser step refused"))
+            .map_err(ProtocolError::InvalidRequest)?;
 
         let timeout = if request.timeout.is_zero() {
             self.default_timeout
@@ -322,6 +371,15 @@ impl ProtocolHandler for BrowserHandler {
                 Err(ProtocolError::Timeout(timeout))
             }
         }
+    }
+
+    fn session(
+        &self,
+        _ctx: &mut VuContext,
+        _options: serde_json::Value,
+        io: SessionIo,
+    ) -> Result<BoxFuture<'static, ()>, ProtocolError> {
+        Ok(Box::pin(chrome::session(self.script_chrome.clone(), io)))
     }
 }
 
@@ -372,16 +430,10 @@ async fn navigate_and_measure(page: &Page, url: &str) -> Result<NavOutcome, Stri
         debug!(error = %e, "failed to arm LCP observer (continuing)");
     }
 
+    let responses = page.event_listener::<EventResponseReceived>().await;
+    let mut responses = responses.map_err(|e| e.to_string())?;
     let started = Instant::now();
     page.goto(url).await.map_err(|e| e.to_string())?;
-
-    // The navigation response carries the real HTTP status / headers.
-    let (status, status_text, headers) = match page.wait_for_navigation_response().await {
-        Ok(Some(req)) => response_meta(&req),
-        Ok(None) => (200, "OK".to_string(), Vec::new()),
-        Err(e) => return Err(e.to_string()),
-    };
-
     page.wait_for_navigation()
         .await
         .map_err(|e| e.to_string())?;
@@ -389,6 +441,18 @@ async fn navigate_and_measure(page: &Page, url: &str) -> Result<NavOutcome, Stri
     // Give async vitals (LCP) a brief moment to flush.
     tokio::time::sleep(VITALS_SETTLE).await;
     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    // `wait_for_navigation_response` gives the request that finished last, which may be
+    // the page's icon or data that it loads.
+    let main_frame = page.mainframe().await.map_err(|e| e.to_string())?;
+    let mut document = None;
+    while let Some(Some(event)) = responses.next().now_or_never() {
+        if event.r#type == ResourceType::Document && event.frame_id == main_frame {
+            document = Some(event);
+        }
+    }
+    let (status, status_text, headers) =
+        response_meta(document.as_ref().map(|event| &event.response));
 
     let metrics = collect_metrics(page).await?;
     let body = page
@@ -408,10 +472,8 @@ async fn navigate_and_measure(page: &Page, url: &str) -> Result<NavOutcome, Stri
 }
 
 /// Extract status, status text and headers from the navigation response.
-fn response_meta(
-    req: &chromiumoxide::handler::http::HttpRequest,
-) -> (i64, String, Vec<(String, String)>) {
-    match &req.response {
+fn response_meta(response: Option<&Response>) -> (i64, String, Vec<(String, String)>) {
+    match response {
         Some(resp) => {
             let status = resp.status;
             let status_text = if resp.status_text.is_empty() {

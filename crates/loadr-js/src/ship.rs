@@ -138,6 +138,7 @@ mod tests {
             timeout: None,
             memory_limit_mb: None,
             engine: Some(JsRuntime::V8),
+            standalone: false,
         }
     }
 

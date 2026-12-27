@@ -69,6 +69,8 @@ than its `max_version` (so no version remains) is rejected at startup.
 
 ## Redirects, compression, proxies
 
+- A redirect to another scheme, host or port drops the request's `Authorization`,
+  `Cookie` and `Proxy-Authorization` headers.
 - Redirects followed by default (`max_redirects: 10`); 301/302/303 switch to
   GET, 307/308 preserve method and body. Timings accumulate across hops; the
   reported `url` is the final one.

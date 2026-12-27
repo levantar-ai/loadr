@@ -12,13 +12,15 @@ use loadr_config::{
 use crate::conditions::{CompiledCondition, ConditionResult};
 use crate::error::EngineError;
 use crate::extract::{CompiledExtractor, ExtractError};
-use crate::metrics::{BuiltinMetrics, MetricKind, Tags};
+use crate::metrics::{BuiltinMetrics, MetricKind, RequestSamples, Tags};
 use crate::pacing::sample_think_time;
+use crate::protocol::LastConnection;
 use crate::protocol::{
     GrpcRequest, PreparedRequest, ProtocolRegistry, ProtocolResponse, RequestOptions,
     SocketRequest, WsFrame, WsRequest,
 };
 use crate::script::{HostHttpRequest, HostHttpResponse, ScriptHost, ScriptLogLevel, VuScript};
+use crate::session::{SessionCommand, SessionEvent, SessionEvents, SessionIo};
 use crate::vu::{json_to_string, VuContext};
 
 /// Outcome of one iteration.
@@ -50,6 +52,8 @@ pub struct ScenarioProgram {
     pub pacing: Option<f64>,
     /// Global request-rate ceiling (Gatling throttle), shared across all VUs.
     pub throttle: Option<Arc<Throttle>>,
+    /// The ceiling of the whole test, shared by its scenarios.
+    pub test_throttle: Option<Arc<Throttle>>,
     /// Chaos fault injection: extra latency and/or dropped requests.
     pub faults: Option<FaultSpec>,
     /// Named rendezvous barriers, created lazily and shared across VUs.
@@ -58,6 +62,59 @@ pub struct ScenarioProgram {
     pub tags: Arc<Tags>,
     pub http: Arc<HttpDefaults>,
     pub cookies_auto: bool,
+    /// `js.standalone`: clear cookies before each iteration.
+    pub standalone: bool,
+    /// Environment variables of this scenario.
+    pub env: Arc<std::collections::BTreeMap<String, String>>,
+    pub min_iteration_duration: Duration,
+    /// What there is to do in all.
+    pub goal: Goal,
+    pub executor: loadr_config::ExecutorKind,
+    /// Delay before the scenario starts.
+    pub start_time: Duration,
+    /// Iterations started in this scenario.
+    pub iterations: std::sync::atomic::AtomicU64,
+}
+
+/// When a scenario is complete.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Goal {
+    Time(Duration),
+    Iterations(u64),
+}
+
+impl Goal {
+    fn of(scenario: &Scenario) -> Goal {
+        use loadr_config::ExecutorKind::*;
+        let (vus, iterations) = (scenario.vus.unwrap_or(1), scenario.iterations.unwrap_or(1));
+        match scenario.executor {
+            SharedIterations => Goal::Iterations(iterations),
+            PerVuIterations => Goal::Iterations(iterations.saturating_mul(vus)),
+            RampingVus | RampingArrivalRate => {
+                let stages = scenario.stages.iter();
+                Goal::Time(stages.map(|stage| stage.duration.as_duration()).sum())
+            }
+            _ => Goal::Time(
+                scenario
+                    .duration
+                    .map(|d| d.as_duration())
+                    .unwrap_or_default(),
+            ),
+        }
+    }
+
+    /// The share that is done, from 0 to 1.
+    fn progress(self, elapsed: Duration, iterations: u64) -> f64 {
+        let (done, all) = match self {
+            Goal::Time(all) => (elapsed.as_secs_f64(), all.as_secs_f64()),
+            Goal::Iterations(all) => (iterations as f64, all as f64),
+        };
+        if all > 0.0 {
+            (done / all).min(1.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 /// A token-bucket-style request-rate limiter shared across a scenario's VUs.
@@ -242,12 +299,35 @@ impl ScenarioProgram {
             throttle: scenario
                 .throttle
                 .map(|t| Arc::new(Throttle::new(t.requests_per_second))),
+            test_throttle: None,
             faults: scenario.faults,
             barriers: parking_lot::Mutex::new(std::collections::HashMap::new()),
             tags: Arc::new(tags),
             http: Arc::new(plan.defaults.http.clone()),
             cookies_auto: plan.defaults.http.cookies,
+            standalone: plan.js.as_ref().is_some_and(|js| js.standalone),
+            env: Arc::new(scenario.env.clone()),
+            min_iteration_duration: scenario
+                .min_iteration_duration
+                .map(|d| d.as_duration())
+                .unwrap_or_default(),
+            goal: Goal::of(scenario),
+            executor: scenario.executor,
+            start_time: scenario
+                .start_time
+                .map(|d| d.as_duration())
+                .unwrap_or_default(),
+            iterations: Default::default(),
         })
+    }
+}
+
+impl ScenarioProgram {
+    /// Wait until the rate limits allow another request.
+    async fn wait_turn(&self) {
+        for throttle in [&self.throttle, &self.test_throttle].into_iter().flatten() {
+            throttle.acquire().await;
+        }
     }
 }
 
@@ -532,6 +612,13 @@ impl FlowRunner {
                 }
             }
         }
+        vu.scenario_iteration = self
+            .program
+            .iterations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.program.standalone && !self.program.http.keep_cookies {
+            vu.cookies.clear();
+        }
         let started = Instant::now();
         let mut outcome = self.run_steps(&self.program.steps, vu, script).await;
 
@@ -550,10 +637,20 @@ impl FlowRunner {
                         vu_script.as_mut(),
                         ScriptInvocation::Call(exec.clone(), vec![setup, context]),
                     );
-                    if let Err(e) = result {
+                    if result.is_err() && vu.stop.is_cancelled() {
+                        // Cut short by the end of the test, so it does not count.
+                        let interrupted = &vu.run.counts.interrupted;
+                        interrupted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return IterationOutcome::StopVu;
+                    }
+                    if let (Err(e), None) = (result, &vu.abort) {
                         tracing::warn!(scenario = %self.program.name, error = %e, "exec function failed");
-                        let tags = vu.sample_tags(&[("scenario_fn", exec)]);
-                        vu.metrics.rate(&self.builtins.http_req_failed, true, &tags);
+                        // A standalone script records its own requests, and an
+                        // error in it is not one of those.
+                        if !self.program.standalone {
+                            let tags = vu.sample_tags(&[("scenario_fn", exec)]);
+                            vu.metrics.rate(&self.builtins.http_req_failed, true, &tags);
+                        }
                         self.record_exception(vu, "exec", &e.to_string());
                     }
                 } else {
@@ -567,12 +664,29 @@ impl FlowRunner {
 
         let tags = vu.sample_tags(&[]);
         vu.metrics.counter(&self.builtins.iterations, 1.0, &tags);
+        let completed = &vu.run.counts.completed;
+        completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         vu.metrics.trend(
             &self.builtins.iteration_duration,
             started.elapsed().as_secs_f64() * 1000.0,
             &tags,
         );
-        outcome
+        if vu.abort.is_none() && matches!(outcome, IterationOutcome::Completed) {
+            let rest = self
+                .program
+                .min_iteration_duration
+                .saturating_sub(started.elapsed());
+            if !rest.is_zero() {
+                tokio::select! {
+                    () = vu.stop.cancelled() => {}
+                    () = tokio::time::sleep(rest) => {}
+                }
+            }
+        }
+        match vu.abort.take() {
+            Some(reason) => IterationOutcome::AbortTest(reason),
+            None => outcome,
+        }
     }
 
     /// Run the per-VU `on_stop` hook (Locust on_stop), once when the VU retires.
@@ -993,9 +1107,7 @@ impl FlowRunner {
         script: &mut Option<Box<dyn VuScript>>,
     ) -> RequestFlow {
         // 0. Global rate ceiling (Gatling throttle): wait for a request slot.
-        if let Some(throttle) = &self.program.throttle {
-            throttle.acquire().await;
-        }
+        self.program.wait_turn().await;
 
         // 0.5 Chaos fault injection: extra latency before the request is sent,
         // sampled from the VU's seeded rng so runs stay deterministic.
@@ -1271,20 +1383,15 @@ impl FlowRunner {
         let m = &vu.metrics;
         let t = &response.timings;
 
-        m.counter(&b.data_sent, response.bytes_sent as f64, &tags);
-        m.counter(&b.data_received, response.bytes_received as f64, &tags);
+        if !matches!(request.protocol.as_str(), "http" | "graphql") {
+            m.counter(&b.data_sent, response.bytes_sent as f64, &tags);
+            m.counter(&b.data_received, response.bytes_received as f64, &tags);
+        }
 
         match request.protocol.as_str() {
             "http" | "graphql" => {
-                m.counter(&b.http_reqs, 1.0, &tags);
-                m.trend(&b.http_req_duration, t.duration_ms, &tags);
-                m.trend(&b.http_req_blocked, t.blocked_ms, &tags);
-                m.trend(&b.http_req_connecting, t.connect_ms, &tags);
-                m.trend(&b.http_req_tls_handshaking, t.tls_ms, &tags);
-                m.trend(&b.http_req_sending, t.sending_ms, &tags);
-                m.trend(&b.http_req_waiting, t.waiting_ms, &tags);
-                m.trend(&b.http_req_receiving, t.receiving_ms, &tags);
-                m.rate(&b.http_req_failed, response.failed(), &tags);
+                let failed = Some(response.failed());
+                m.request(RequestSamples::new(tags.clone(), response, failed));
                 if request.protocol == "graphql" {
                     self.emit_named(vu, "graphql_reqs", MetricKind::Counter, 1.0, &tags);
                     self.emit_named(
@@ -1763,7 +1870,11 @@ pub fn with_host<R>(
         builtins: runner.builtins.clone(),
         handle,
     };
-    tokio::task::block_in_place(|| f(&mut host))
+    tokio::task::block_in_place(|| {
+        let result = f(&mut host);
+        host.sessions_close();
+        result
+    })
 }
 
 /// Bucket a free-form transport error string into a coarse, stable kind so the
@@ -1904,9 +2015,13 @@ fn run_script(
         builtins: runner.builtins.clone(),
         handle,
     };
-    tokio::task::block_in_place(|| match invocation {
-        ScriptInvocation::Call(name, args) => script.call_function(&mut host, &name, &args),
-        ScriptInvocation::Eval(code) => script.eval(&mut host, &code),
+    tokio::task::block_in_place(|| {
+        let result = match invocation {
+            ScriptInvocation::Call(name, args) => script.call_function(&mut host, &name, &args),
+            ScriptInvocation::Eval(code) => script.eval(&mut host, &code),
+        };
+        host.sessions_close();
+        result
     })
 }
 
@@ -2101,34 +2216,154 @@ struct HostBridge<'a> {
     handle: tokio::runtime::Handle,
 }
 
-impl HostBridge<'_> {
-    fn emit_http_metrics(&mut self, request: &PreparedRequest, response: &ProtocolResponse) {
-        let b = &self.builtins;
-        let status = response.status.to_string();
-        let tags = self.vu.sample_tags(&[
-            ("name", &request.name),
-            ("method", &request.method),
-            ("status", &status),
-            ("proto", "http"),
-        ]);
-        let m = &self.vu.metrics;
-        let t = &response.timings;
-        m.counter(&b.http_reqs, 1.0, &tags);
-        m.trend(&b.http_req_duration, t.duration_ms, &tags);
-        m.trend(&b.http_req_blocked, t.blocked_ms, &tags);
-        m.trend(&b.http_req_connecting, t.connect_ms, &tags);
-        m.trend(&b.http_req_tls_handshaking, t.tls_ms, &tags);
-        m.trend(&b.http_req_sending, t.sending_ms, &tags);
-        m.trend(&b.http_req_waiting, t.waiting_ms, &tags);
-        m.trend(&b.http_req_receiving, t.receiving_ms, &tags);
-        m.rate(&b.http_req_failed, response.failed(), &tags);
-        m.counter(&b.data_sent, response.bytes_sent as f64, &tags);
-        m.counter(&b.data_received, response.bytes_received as f64, &tags);
+/// Limits for parallel requests of one VU.
+const BATCH: usize = 20;
+const BATCH_PER_HOST: usize = 6;
+
+/// State a VU keeps for scripts between calls.
+#[derive(Default)]
+struct ScriptState {
+    /// Contexts that parallel requests run on, kept for their connections.
+    batch: Vec<VuContext>,
+    /// Extra cookie jars created by the script.
+    jars: std::collections::HashMap<u32, crate::cookies::CookieJar>,
+    runtime: Option<Arc<VuRuntime>>,
+    sessions: Sessions,
+}
+
+/// The connections of a VU's current script call.
+#[derive(Default)]
+struct Sessions {
+    open: std::collections::HashMap<u32, OpenSession>,
+    last_id: u32,
+    queue: Option<(SessionSender, SessionReceiver)>,
+}
+
+type SessionSender = tokio::sync::mpsc::Sender<(u32, SessionEvent)>;
+type SessionReceiver = tokio::sync::mpsc::Receiver<(u32, SessionEvent)>;
+
+struct OpenSession {
+    commands: Option<tokio::sync::mpsc::UnboundedSender<SessionCommand>>,
+    task: tokio::task::AbortHandle,
+    tags: Vec<(String, String)>,
+    /// The tag set made from `tags` and the latest status.
+    sample_tags: Option<Arc<crate::metrics::Tags>>,
+    status: i64,
+    hold: bool,
+}
+
+/// How long connections may take to close when the script did not wait for it.
+const CLOSE_TIME: Duration = Duration::from_secs(1);
+
+/// Runs a VU's script requests on the VU's own thread, connections included:
+/// passing every request to a worker thread and back costs more than sending it.
+struct VuRuntime(Option<tokio::runtime::Runtime>);
+
+impl VuRuntime {
+    fn new() -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            // Enough for `BATCH`; the default reserves memory for 1024.
+            .max_io_events_per_tick(32)
+            .build();
+        if let Err(e) = &runtime {
+            tracing::warn!(error = %e, "script requests of this VU run on the shared runtime");
+        }
+        VuRuntime(runtime.ok())
+    }
+
+    fn handle<'a>(&'a self, shared: &'a tokio::runtime::Handle) -> &'a tokio::runtime::Handle {
+        self.0.as_ref().map_or(shared, |runtime| runtime.handle())
+    }
+
+    fn block_on<F: std::future::Future>(
+        &self,
+        shared: &tokio::runtime::Handle,
+        future: F,
+    ) -> F::Output {
+        match &self.0 {
+            Some(runtime) => runtime.block_on(future),
+            None => shared.block_on(future),
+        }
     }
 }
 
-impl ScriptHost for HostBridge<'_> {
-    fn http_request(&mut self, req: HostHttpRequest) -> HostHttpResponse {
+impl Drop for VuRuntime {
+    fn drop(&mut self) {
+        // VUs retire in async code, where waiting for a runtime is an error.
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+impl HostBridge<'_> {
+    /// The upgrade request takes part in cookie sessions like any other.
+    fn add_ws_cookies(&mut self, options: &mut serde_json::Value) {
+        let url = options["url"].as_str().unwrap_or_default();
+        let Some(url) = url
+            .strip_prefix("ws")
+            .and_then(|rest| url::Url::parse(&format!("http{rest}")).ok())
+        else {
+            return;
+        };
+        let cookies = self
+            .vu
+            .cookies
+            .auto
+            .then(|| self.vu.cookies.header_for(&url));
+        let headers = options["headers"].as_array_mut();
+        if let (Some(cookies), Some(headers)) = (cookies.flatten(), headers) {
+            let own = |h: &serde_json::Value| {
+                h[0].as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("cookie"))
+            };
+            if !headers.iter().any(own) {
+                headers.push(serde_json::json!(["Cookie", cookies]));
+            }
+        }
+    }
+
+    fn emit_http_metrics(
+        &mut self,
+        req: &HostHttpRequest,
+        request: &PreparedRequest,
+        response: &ProtocolResponse,
+    ) {
+        let status = response.status.to_string();
+        let mut extra: Vec<(&str, &str)> = req
+            .tags
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        extra.extend([
+            ("name", request.name.as_str()),
+            ("method", request.method.as_str()),
+            ("status", status.as_str()),
+            ("proto", "http"),
+        ]);
+        let failed = match &req.expected_statuses {
+            None => Some(response.failed()),
+            Some(ranges) if ranges.is_empty() => None,
+            Some(ranges) => Some(
+                response.error.is_some()
+                    || !ranges
+                        .iter()
+                        .any(|(low, high)| (*low..=*high).contains(&response.status)),
+            ),
+        };
+        let expected = failed.map(|failed| (!failed).to_string());
+        if let (Some(expected), true) = (&expected, self.program.standalone) {
+            extra.push(("expected_response", expected));
+        }
+        let tags = self.vu.sample_tags(&extra);
+        self.vu
+            .metrics
+            .request(RequestSamples::new(tags, response, failed));
+    }
+
+    fn prepare(&self, req: &mut HostHttpRequest) -> PreparedRequest {
         let http = &self.program.http;
         let mut url = req.url.clone();
         if !url.contains("://") {
@@ -2149,59 +2384,456 @@ impl ScriptHost for HostBridge<'_> {
             headers.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
             headers.push((k.clone(), v.clone()));
         }
-        let prepared = PreparedRequest {
+        PreparedRequest {
             name: req.name.clone().unwrap_or_else(|| req.url.clone()),
             protocol: "http".to_string(),
             method: req.method.to_ascii_uppercase(),
             url,
             headers,
-            body: req.body.map(Bytes::from).unwrap_or_default(),
+            body: req.body.take().map(Bytes::from).unwrap_or_default(),
             timeout: req
                 .timeout_ms
-                .map(|ms| Duration::from_secs_f64(ms / 1000.0))
+                .map(|ms| Duration::from_secs_f64(ms.max(0.0) / 1000.0))
                 .unwrap_or(http.timeout.as_duration()),
-            follow_redirects: http.follow_redirects,
-            max_redirects: http.max_redirects,
+            follow_redirects: match req.max_redirects {
+                Some(max) => max > 0,
+                None => http.follow_redirects,
+            },
+            max_redirects: req.max_redirects.unwrap_or(http.max_redirects),
             options: RequestOptions::default(),
-        };
-        let Some(handler) = self.protocols.get("http") else {
-            return HostHttpResponse {
-                error: Some("no http protocol handler registered".to_string()),
-                ..Default::default()
-            };
-        };
-        let response = self.handle.block_on(async {
-            match handler.execute(self.vu, &prepared).await {
-                Ok(r) => r,
-                Err(e) => ProtocolResponse {
-                    error: Some(e.to_string()),
-                    url: prepared.url.clone(),
-                    ..Default::default()
-                },
-            }
-        });
-        self.emit_http_metrics(&prepared, &response);
+        }
+    }
+
+    /// Record the metrics of a finished request and hand it to the script.
+    fn finish(
+        &mut self,
+        req: &HostHttpRequest,
+        prepared: &PreparedRequest,
+        response: ProtocolResponse,
+        connection: Option<Arc<str>>,
+    ) -> HostHttpResponse {
+        self.emit_http_metrics(req, prepared, &response);
+        let discard = req
+            .discard_body
+            .unwrap_or(self.program.standalone && self.program.http.discard_response_bodies);
         HostHttpResponse {
             status: response.status,
-            status_text: response.status_text.clone(),
-            headers: response.headers.clone(),
-            body: response.body.to_vec(),
+            status_text: response.status_text,
+            headers: response.headers,
+            body: if discard {
+                Vec::new()
+            } else {
+                response.body.to_vec()
+            },
             duration_ms: response.timings.duration_ms,
             timings: response.timings,
-            error: response.error.clone(),
-            url: response.url.clone(),
-            protocol_version: response.protocol_version.clone(),
+            error: response.error,
+            url: response.url,
+            protocol_version: response.protocol_version,
+            connection,
+        }
+    }
+
+    /// Record an event's samples, and forget its connection if it was the last.
+    fn note_event(&mut self, id: u32, event: &mut SessionEvent) {
+        let sessions = &mut self.state().sessions.open;
+        let Some(session) = sessions.get_mut(&id) else {
+            return;
+        };
+        if let Some(status) = event.status {
+            session.status = status;
+            session.sample_tags = None;
+        }
+        if !event.samples.is_empty() {
+            let known = session.sample_tags.clone();
+            let (pairs, status) = (session.tags.clone(), session.status.to_string());
+            let tags = known.unwrap_or_else(|| {
+                let mut extra: Vec<(&str, &str)> = pairs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                extra.push(("status", &status));
+                self.vu.sample_tags(&extra)
+            });
+            for (metric, value) in std::mem::take(&mut event.samples) {
+                let kind = crate::session::kind_of(metric);
+                self.vu
+                    .metrics
+                    .emit_value(&Arc::from(metric), kind, value, &tags);
+            }
+            if let Some(session) = self.state().sessions.open.get_mut(&id) {
+                session.sample_tags = Some(tags);
+            }
+        }
+        if event.last {
+            self.state().sessions.open.remove(&id);
+        }
+    }
+
+    fn runtime(&mut self) -> Arc<VuRuntime> {
+        let runtime = &mut self.state().runtime;
+        Arc::clone(runtime.get_or_insert_with(|| Arc::new(VuRuntime::new())))
+    }
+
+    fn state(&mut self) -> &mut ScriptState {
+        self.vu.extensions.get_or_insert_with(ScriptState::default)
+    }
+
+    /// Run `f` with the script's jar `jar` in place of the VU's.
+    fn with_jar<R>(&mut self, jar: Option<u32>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(id) = jar else { return f(self) };
+        let theirs = self
+            .state()
+            .jars
+            .remove(&id)
+            .unwrap_or_else(|| crate::cookies::CookieJar::new(true));
+        let own = std::mem::replace(&mut self.vu.cookies, theirs);
+        let result = f(self);
+        let theirs = std::mem::replace(&mut self.vu.cookies, own);
+        let jars = &mut self.state().jars;
+        jars.insert(id, theirs);
+        // shortcut: scripts cannot tell when a jar is garbage, so only the
+        // newest 100 are kept; raise it if a VU ever needs more at once.
+        if jars.len() > 100 {
+            if let Some(oldest) = jars.keys().min().copied() {
+                jars.remove(&oldest);
+            }
+        }
+        result
+    }
+}
+
+async fn execute_http(
+    program: &ScenarioProgram,
+    handler: &dyn crate::protocol::ProtocolHandler,
+    vu: &mut VuContext,
+    prepared: &PreparedRequest,
+) -> ProtocolResponse {
+    program.wait_turn().await;
+    match handler.execute(vu, prepared).await {
+        Ok(response) => response,
+        Err(e) => ProtocolResponse {
+            error: Some(e.to_string()),
+            url: prepared.url.clone(),
+            ..Default::default()
+        },
+    }
+}
+
+fn no_http_handler() -> HostHttpResponse {
+    HostHttpResponse {
+        error: Some("no http protocol handler registered".to_string()),
+        ..Default::default()
+    }
+}
+
+impl ScriptHost for HostBridge<'_> {
+    fn http_request(&mut self, mut req: HostHttpRequest) -> HostHttpResponse {
+        let prepared = self.prepare(&mut req);
+        let Some(handler) = self.protocols.get("http") else {
+            return no_http_handler();
+        };
+        let runtime = self.runtime();
+        let program = Arc::clone(&self.program);
+        let response = self.with_jar(req.jar, |host| {
+            if req.without_cookies.is_empty() {
+                let request = execute_http(&program, &*handler, host.vu, &prepared);
+                return runtime.block_on(&host.handle, request);
+            }
+            let jar = host.vu.cookies.clone();
+            if let Ok(url) = url::Url::parse(&prepared.url) {
+                for name in &req.without_cookies {
+                    host.vu.cookies.remove(&url, Some(name));
+                }
+            }
+            let sent = host.vu.cookies.clone();
+            let request = execute_http(&program, &*handler, host.vu, &prepared);
+            let response = runtime.block_on(&host.handle, request);
+            let received = std::mem::replace(&mut host.vu.cookies, jar);
+            host.vu.cookies.merge_changes(&sent, &received);
+            response
+        });
+        let connection = self.vu.extensions.get::<LastConnection>();
+        let connection = connection.and_then(|c| c.0.clone());
+        self.finish(&req, &prepared, response, connection)
+    }
+
+    fn http_batch(&mut self, mut reqs: Vec<HostHttpRequest>) -> Vec<HostHttpResponse> {
+        let Some(handler) = self.protocols.get("http") else {
+            return reqs.iter().map(|_| no_http_handler()).collect();
+        };
+        // Parallel requests share the VU's jar, so one with its own goes alone.
+        let own_jar = |r: &HostHttpRequest| r.jar.is_some() || !r.without_cookies.is_empty();
+        if reqs.len() < 2 || reqs.iter().any(own_jar) {
+            return reqs.into_iter().map(|r| self.http_request(r)).collect();
+        }
+        let prepared: Vec<_> = reqs.iter_mut().map(|req| self.prepare(req)).collect();
+        let limit = |limit: Option<u32>, usual| limit.map_or(usual, |n| n.max(1) as usize);
+        let most = limit(self.program.http.batch, BATCH);
+        let per_host = limit(self.program.http.batch_per_host, BATCH_PER_HOST);
+        let mut hosts = std::collections::HashMap::new();
+        let limits: Vec<_> = prepared
+            .iter()
+            .map(|p| {
+                let host = url::Url::parse(&p.url)
+                    .ok()
+                    .and_then(|url| Some(url.host_str()?.to_string()));
+                let limit = || Arc::new(tokio::sync::Semaphore::new(per_host));
+                Arc::clone(hosts.entry(host).or_insert_with(limit))
+            })
+            .collect();
+
+        let runtime = self.runtime();
+        let mut workers = std::mem::take(&mut self.state().batch);
+        while workers.len() < most.min(prepared.len()) {
+            workers.push(VuContext::new(
+                self.vu.vu_id,
+                self.vu.scenario.clone(),
+                self.vu.base_tags.clone(),
+                self.vu.metrics.clone(),
+                self.vu.run.clone(),
+                self.vu.cookies.auto,
+            ));
+        }
+        let before = self.vu.cookies.clone();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (next, prepared_ref, limits, handler) = (&next, &prepared, &limits, &handler);
+        let program = &self.program;
+        let running = workers.iter_mut().map(|worker| {
+            worker.cookies = before.clone();
+            async move {
+                let mut done = Vec::new();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(prepared) = prepared_ref.get(i) else {
+                        return done;
+                    };
+                    let _permit = limits[i].acquire().await;
+                    let response = execute_http(program, &**handler, worker, prepared).await;
+                    let connection = worker.extensions.get::<LastConnection>();
+                    done.push((i, response, connection.and_then(|c| c.0.clone())));
+                }
+            }
+        });
+        let mut done: Vec<_> = runtime
+            .block_on(&self.handle, futures::future::join_all(running))
+            .into_iter()
+            .flatten()
+            .collect();
+        done.sort_by_key(|(i, ..)| *i);
+        for worker in &workers {
+            self.vu.cookies.merge_changes(&before, &worker.cookies);
+        }
+        self.state().batch = workers;
+        done.into_iter()
+            .map(|(i, response, connection)| {
+                self.finish(&reqs[i], &prepared[i], response, connection)
+            })
+            .collect()
+    }
+
+    fn jar_header(&mut self, jar: Option<u32>, url: &str) -> Option<String> {
+        let url = url::Url::parse(url).ok()?;
+        self.with_jar(jar, |host| host.vu.cookies.header_for(&url))
+    }
+
+    fn jar_store(&mut self, jar: Option<u32>, url: &str, set_cookie: &str) {
+        if let Ok(url) = url::Url::parse(url) {
+            self.with_jar(jar, |host| {
+                host.vu.cookies.store_from_header(&url, set_cookie)
+            });
+        }
+    }
+
+    fn jar_remove(&mut self, jar: Option<u32>, url: &str, name: Option<&str>) {
+        if let Ok(url) = url::Url::parse(url) {
+            self.with_jar(jar, |host| host.vu.cookies.remove(&url, name));
+        }
+    }
+
+    fn execution(&self) -> serde_json::Value {
+        let iteration = self.vu.iteration.saturating_sub(1);
+        let elapsed = self.vu.run.started.read().elapsed();
+        let counts = &self.vu.run.counts;
+        let count = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::Relaxed);
+        serde_json::json!({
+            "vu": self.vu.vu_id,
+            "iteration": iteration,
+            "scenario": self.vu.scenario.as_ref(),
+            "executor": self.program.executor,
+            "scenario_iteration": self.vu.scenario_iteration,
+            "scenario_start_ms": self.program.start_time.as_secs_f64() * 1000.0,
+            "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
+            "progress": self.program.goal.progress(
+                elapsed.saturating_sub(self.program.start_time),
+                count(&self.program.iterations).saturating_sub(1),
+            ),
+            "completed": count(&counts.completed),
+            "interrupted": count(&counts.interrupted),
+            "vus_active": counts.active.lock().iter().map(|vus| count(vus)).sum::<u64>(),
+            "vus_initialized": count(&counts.initialized),
+            "tags": *self.vu.base_tags,
+        })
+    }
+
+    fn set_vu_tag(&mut self, name: &str, value: Option<&str>) {
+        let tags = Arc::make_mut(&mut self.vu.base_tags);
+        match value {
+            Some(value) => tags.insert(name.to_string(), value.to_string()),
+            None => tags.remove(name),
+        };
+    }
+
+    fn abort(&mut self, reason: &str) {
+        self.vu.abort = Some(reason.to_string());
+    }
+
+    fn secret(&self, name: &str) -> Option<String> {
+        self.vu.run.secrets.get(name).cloned()
+    }
+
+    fn session_open(
+        &mut self,
+        protocol: &str,
+        mut options: serde_json::Value,
+        mut tags: Vec<(String, String)>,
+        hold: bool,
+    ) -> Result<u32, String> {
+        let handler = self
+            .protocols
+            .get(protocol)
+            .ok_or_else(|| format!("no handler for protocol `{protocol}`"))?;
+        if options["timeout_ms"].is_null() {
+            let default = self.program.http.timeout.as_duration();
+            options["timeout_ms"] = (default.as_secs_f64() * 1000.0).into();
+        }
+        if protocol == "ws" {
+            self.add_ws_cookies(&mut options);
+        }
+        tags.push(("proto".to_string(), protocol.to_string()));
+
+        let runtime = self.runtime();
+        let sessions = &mut self.state().sessions;
+        let (events, _) = sessions
+            .queue
+            .get_or_insert_with(|| tokio::sync::mpsc::channel(crate::session::QUEUE));
+        let events = events.clone();
+        sessions.last_id += 1;
+        let id = sessions.last_id;
+        let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let io = SessionIo {
+            commands: receiver,
+            events: SessionEvents { id, tx: events },
+            shared: self.handle.clone(),
+        };
+        let handle = runtime.handle(&self.handle).clone();
+        let _context = handle.enter();
+        let connection = handler
+            .session(self.vu, options, io)
+            .map_err(|e| e.to_string())?;
+        let session = OpenSession {
+            commands: Some(commands),
+            task: handle.spawn(connection).abort_handle(),
+            tags,
+            sample_tags: None,
+            status: 0,
+            hold,
+        };
+        self.state().sessions.open.insert(id, session);
+        Ok(id)
+    }
+
+    fn session_send(&mut self, id: u32, command: SessionCommand) {
+        let session = self.state().sessions.open.get(&id);
+        if let Some(commands) = session.and_then(|s| s.commands.as_ref()) {
+            let _ = commands.send(command);
+        }
+    }
+
+    fn session_next(&mut self, wait: Duration) -> Result<Option<(u32, SessionEvent)>, String> {
+        let runtime = self.runtime();
+        let Some((events, mut receiver)) = self.state().sessions.queue.take() else {
+            return Ok(None);
+        };
+        let deadline = tokio::time::Instant::now() + wait;
+        let stop = self.vu.stop.clone();
+        let next = loop {
+            let next = runtime.block_on(&self.handle, async {
+                tokio::select! {
+                    biased;
+                    () = stop.cancelled() => Err("the test has ended".to_string()),
+                    event = receiver.recv() => Ok(event),
+                    () = tokio::time::sleep_until(deadline) => Ok(None),
+                }
+            });
+            let Ok(Some((id, mut event))) = next else {
+                break next;
+            };
+            self.note_event(id, &mut event);
+            if !event.kind.is_empty() {
+                break Ok(Some((id, event)));
+            }
+        };
+        self.state().sessions.queue = Some((events, receiver));
+        next
+    }
+
+    fn sessions_held(&self) -> bool {
+        let state = self.vu.extensions.get::<ScriptState>();
+        state.is_some_and(|state| state.sessions.open.values().any(|s| s.hold))
+    }
+
+    fn sessions_close(&mut self) {
+        let state = self.vu.extensions.get_mut::<ScriptState>();
+        let Some((_, mut receiver)) = state.and_then(|s| s.sessions.queue.take()) else {
+            return;
+        };
+        for session in self.state().sessions.open.values_mut() {
+            session.commands = None;
+        }
+        let runtime = self.runtime();
+        let deadline = tokio::time::Instant::now() + CLOSE_TIME;
+        while !self.state().sessions.open.is_empty() {
+            let next = runtime.block_on(&self.handle, async {
+                tokio::time::timeout_at(deadline, receiver.recv()).await
+            });
+            let Ok(Some((id, mut event))) = next else {
+                break;
+            };
+            self.note_event(id, &mut event);
+        }
+        for (_, session) in self.state().sessions.open.drain() {
+            session.task.abort();
         }
     }
 
     fn sleep(&mut self, seconds: f64) {
+        let connected = self.vu.extensions.get::<ScriptState>();
+        if connected.is_some_and(|state| !state.sessions.open.is_empty()) {
+            // Connections answer pings and receive in the meantime.
+            let runtime = self.runtime();
+            let stop = self.vu.stop.clone();
+            return runtime.block_on(&self.handle, async {
+                tokio::select! {
+                    () = stop.cancelled() => {}
+                    () = tokio::time::sleep(Duration::from_secs_f64(seconds.clamp(0.0, 3600.0))) => {}
+                }
+            });
+        }
         if seconds > 0.0 {
+            // Takes some 10 us, which is not worth it for a short nap.
+            if seconds >= 0.1 {
+                crate::stack::release();
+            }
             std::thread::sleep(Duration::from_secs_f64(seconds.min(3600.0)));
         }
     }
 
-    fn check(&mut self, name: &str, pass: bool) {
-        let tags = self.vu.sample_tags(&[("check", name)]);
+    fn check(&mut self, name: &str, pass: bool, tags: &[(String, String)]) {
+        let mut extra: Vec<(&str, &str)> =
+            tags.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        extra.push(("check", name));
+        let tags = self.vu.sample_tags(&extra);
         self.vu.metrics.rate(&self.builtins.checks, pass, &tags);
     }
 
@@ -2245,32 +2877,28 @@ impl ScriptHost for HostBridge<'_> {
     }
 
     fn env_var(&self, name: &str) -> Option<String> {
-        self.vu.run.env.get(name).cloned()
+        self.vu.env_var(name).cloned()
+    }
+
+    fn save_image(&self, path: &str, data: &[u8]) -> Result<(), String> {
+        let cwd = std::path::Path::new(".");
+        // Of a new directory below this one, only visible names are created.
+        let parts: Vec<_> = std::path::Path::new(path).components().collect();
+        let plain = |part: &std::path::Component| match part {
+            std::path::Component::Normal(name) => name.as_encoded_bytes()[0] != b'.',
+            _ => false,
+        };
+        if parts.len() > 1 && parts.iter().all(plain) {
+            let dir: std::path::PathBuf = parts[..parts.len() - 1].iter().collect();
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot save {path}: {e}"))?;
+        }
+        let kinds = [".png", ".jpg", ".jpeg"];
+        crate::script::write_file(path, data, [cwd, &self.vu.run.base_dir], &kinds)
+            .map_err(|e| format!("cannot save {path}: {e}"))
     }
 
     fn open_file(&self, path: &str) -> Result<Vec<u8>, String> {
-        let p = std::path::Path::new(path);
-        let resolved = if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            self.vu.run.base_dir.join(p)
-        };
-        // Restrict reads to the test definition directory (security posture).
-        let canonical = resolved
-            .canonicalize()
-            .map_err(|e| format!("open({path}): {e}"))?;
-        let base = self
-            .vu
-            .run
-            .base_dir
-            .canonicalize()
-            .map_err(|e| format!("open({path}): {e}"))?;
-        if !canonical.starts_with(&base) {
-            return Err(format!(
-                "open({path}): refusing to read outside the test directory"
-            ));
-        }
-        std::fs::read(&canonical).map_err(|e| format!("open({path}): {e}"))
+        crate::script::read_test_file(&self.vu.run.base_dir, path)
     }
 
     fn get_var(&self, name: &str) -> Option<serde_json::Value> {

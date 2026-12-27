@@ -53,6 +53,8 @@ fn vu() -> VuContext {
         registry: Arc::new(MetricRegistry::with_builtins()),
         base_dir: ".".into(),
         setup_data: parking_lot::RwLock::new(serde_json::Value::Null),
+        started: std::time::Instant::now().into(),
+        counts: Default::default(),
     });
     let (bus, _rx) = MetricsBus::new();
     VuContext::new(1, Arc::from("t"), Arc::new(Tags::new()), bus, run, true)
@@ -80,6 +82,34 @@ fn http_handler() -> HttpHandler {
 // ---------------------------------------------------------------------------
 // HTTP
 // ---------------------------------------------------------------------------
+
+/// Scripts run their requests on a runtime that stands still in between.
+#[test]
+fn a_connection_closed_between_requests_is_replaced() {
+    use std::io::Read as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("address"));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept");
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        }
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let handler = http_handler();
+    let mut vu = vu();
+    for _ in 0..3 {
+        let response = runtime
+            .block_on(handler.execute(&mut vu, &req(&url, "http")))
+            .expect("request");
+        assert_eq!((response.status, response.error), (200, None));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_get_json_with_timings_and_connection_reuse() {
@@ -220,6 +250,27 @@ async fn http_redirects_followed_and_not_followed() {
     request.follow_redirects = false;
     let unfollowed = handler.execute(&mut vu, &request).await.expect("response");
     assert_eq!(unfollowed.status, 302);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_redirects_keep_credentials_on_the_same_site_only() {
+    let server = HttpTestServer::spawn().await.expect("server");
+    let other = HttpTestServer::spawn().await.expect("other server");
+    let handler = http_handler();
+    let mut vu = vu();
+    for (site, kept) in [(&server, true), (&other, false)] {
+        let url = format!("/redirect-to?url={}", site.url("/headers"));
+        let mut request = req(&server.url(&url), "http");
+        for name in ["Authorization", "cookie", "Proxy-Authorization", "X-Other"] {
+            request.headers.push((name.into(), "a=b".into()));
+        }
+        let response = handler.execute(&mut vu, &request).await.expect("response");
+        let seen: serde_json::Value = serde_json::from_str(&response.body_text()).expect("json");
+        for name in ["authorization", "cookie", "proxy-authorization"] {
+            assert_eq!(seen.get(name).is_some(), kept, "{name}: {seen}");
+        }
+        assert_eq!(seen["x-other"], "a=b");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

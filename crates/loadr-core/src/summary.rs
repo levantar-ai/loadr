@@ -162,6 +162,9 @@ pub struct Summary {
     /// summaries produced before timeline capture existed.
     #[serde(default)]
     pub timeline: Vec<TimelinePoint>,
+    /// The statistics of each trend that `summary_trend_stats` asks for.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trend_stats: BTreeMap<String, Vec<(String, f64)>>,
 }
 
 impl Summary {
@@ -176,6 +179,7 @@ impl Summary {
         thresholds: Vec<ThresholdStatus>,
         aborted: Option<String>,
         timeline: Vec<TimelinePoint>,
+        trend_stats: &[String],
     ) -> Summary {
         let snapshot = agg.snapshot();
         // Merge each metric across all tag sets.
@@ -195,6 +199,24 @@ impl Summary {
                         kind,
                         agg: values,
                     })
+            })
+            .collect();
+
+        let trends = metrics.iter().filter(|m| m.kind == MetricKind::Trend);
+        let trend_stats = trends
+            .filter(|_| !trend_stats.is_empty())
+            .map(|m| {
+                let value = |stat: &String| {
+                    let value = match loadr_config::parse_agg(stat).ok()? {
+                        loadr_config::Agg::Percentile(p) => {
+                            agg.aggregate_selector_percentile(&m.metric, &[], p)
+                        }
+                        stat => m.agg.value_for(&stat, m.kind),
+                    };
+                    Some((stat.clone(), value?))
+                };
+                let values = trend_stats.iter().filter_map(value).collect();
+                (m.metric.clone(), values)
             })
             .collect();
 
@@ -236,11 +258,98 @@ impl Summary {
             aborted,
             snapshot,
             timeline,
+            trend_stats,
         }
     }
 
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// The `data` argument of a standalone script's `handleSummary()`.
+    pub fn to_script_json(&self, setup_data: serde_json::Value) -> serde_json::Value {
+        use serde_json::json;
+        let mut metrics = serde_json::Map::new();
+        for m in &self.metrics {
+            let a = &m.agg;
+            let passes = a.sum as u64;
+            let (kind, values) = match m.kind {
+                MetricKind::Trend => (
+                    "trend",
+                    json!({
+                        "avg": a.avg, "min": a.min, "med": a.med, "max": a.max,
+                        "p(90)": a.p90, "p(95)": a.p95, "p(99)": a.p99,
+                        "p(99.9)": a.p999, "count": a.count,
+                    }),
+                ),
+                MetricKind::Counter => ("counter", json!({ "count": a.sum, "rate": a.per_second })),
+                MetricKind::Rate => (
+                    "rate",
+                    json!({
+                        "rate": a.rate.unwrap_or(0.0),
+                        "passes": passes,
+                        "fails": a.count.saturating_sub(passes),
+                    }),
+                ),
+                MetricKind::Gauge => (
+                    "gauge",
+                    json!({ "value": a.last, "min": a.min, "max": a.max }),
+                ),
+            };
+            let contains = match m.metric.as_str() {
+                "data_sent" | "data_received" => "data",
+                name if name.starts_with("http_req_") && kind == "trend" => "time",
+                "iteration_duration" => "time",
+                _ => "default",
+            };
+            let mut metric = json!({ "type": kind, "contains": contains, "values": values });
+            if let Some(chosen) = self.trend_stats.get(&m.metric) {
+                metric["values"] = chosen
+                    .iter()
+                    .map(|(stat, value)| (stat.clone(), json!(value)))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into();
+            }
+            let thresholds: serde_json::Map<_, _> = self
+                .thresholds
+                .iter()
+                .filter(|t| t.metric == m.metric)
+                .map(|t| (t.expression.clone(), json!({ "ok": t.passed })))
+                .collect();
+            if !thresholds.is_empty() {
+                metric["thresholds"] = thresholds.into();
+            }
+            metrics.insert(m.metric.clone(), metric);
+        }
+        let checks: Vec<_> = self
+            .checks
+            .iter()
+            .map(|c| {
+                json!({
+                    "name": c.name, "path": format!("::{}", c.name), "id": c.name,
+                    "passes": c.passes, "fails": c.fails,
+                })
+            })
+            .collect();
+        let shown = match self.trend_stats.values().next() {
+            Some(chosen) => chosen.iter().map(|(stat, _)| stat.as_str()).collect(),
+            None => vec!["avg", "min", "med", "max", "p(90)", "p(95)"],
+        };
+        json!({
+            "metrics": metrics,
+            "root_group": { "name": "", "path": "", "id": "", "groups": [], "checks": checks },
+            "options": {
+                "summaryTrendStats": shown,
+                "summaryTimeUnit": "",
+                "noColor": false,
+            },
+            "state": {
+                "isStdOutTTY": false,
+                "isStdErrTTY": false,
+                "testRunDurationMs": self.duration_secs * 1000.0,
+            },
+            "setup_data": setup_data,
+        })
     }
 
     /// Console summary rendering (plain text; the CLI adds color).
@@ -289,16 +398,31 @@ impl Summary {
             if m.metric == "checks" {
                 continue;
             }
+            let number = |v: Option<f64>| v.map_or("-".to_string(), fmt_num);
+            let builtin = crate::metrics::BUILTIN_METRIC_DEFS;
+            let is_score = builtin
+                .iter()
+                .any(|(name, _, time)| *name == m.metric && !time);
+            let fmt = if is_score { number } else { fmt_ms };
+            let chosen = self.trend_stats.get(&m.metric);
             let line = match m.kind {
+                MetricKind::Trend if chosen.is_some() => {
+                    let stats = chosen.into_iter().flatten().map(|(stat, value)| {
+                        let count = stat == "count";
+                        let value = Some(*value);
+                        format!("{stat}={}", if count { number(value) } else { fmt(value) })
+                    });
+                    stats.collect::<Vec<_>>().join(" ")
+                }
                 MetricKind::Trend => format!(
                     "avg={} min={} med={} max={} p(90)={} p(95)={} p(99)={}",
-                    fmt_ms(m.agg.avg),
-                    fmt_ms(m.agg.min),
-                    fmt_ms(m.agg.med),
-                    fmt_ms(m.agg.max),
-                    fmt_ms(m.agg.p90),
-                    fmt_ms(m.agg.p95),
-                    fmt_ms(m.agg.p99),
+                    fmt(m.agg.avg),
+                    fmt(m.agg.min),
+                    fmt(m.agg.med),
+                    fmt(m.agg.max),
+                    fmt(m.agg.p90),
+                    fmt(m.agg.p95),
+                    fmt(m.agg.p99),
                 ),
                 MetricKind::Counter => format!(
                     "{} ({}/s)",
@@ -488,6 +612,10 @@ mod tests {
     use std::sync::Arc;
 
     fn build_summary() -> Summary {
+        build_with(&[])
+    }
+
+    fn build_with(trend_stats: &[String]) -> Summary {
         let mut agg = Aggregator::new();
         let mut tags = Tags::new();
         tags.insert("check".into(), "status is 200".into());
@@ -523,7 +651,26 @@ mod tests {
             }],
             None,
             Vec::new(),
+            trend_stats,
         )
+    }
+
+    #[test]
+    fn shows_the_chosen_statistics() {
+        let s = build_with(&["max".into(), "p(50)".into(), "count".into()]);
+        let stats = &s.trend_stats["http_req_duration"];
+        assert_eq!(stats[0], ("max".to_string(), 19.0));
+        assert!((13.0..16.0).contains(&stats[1].1), "{stats:?}");
+        assert_eq!(stats[2].1, 10.0);
+        assert!(!s.trend_stats.contains_key("checks"));
+        let text = s.render_console();
+        let line = text.lines().find(|l| l.contains("http_req_duration..."));
+        let line = line.expect("line");
+        assert!(line.contains("max=19.00ms p(50)=1"), "{line}");
+        assert!(line.ends_with("count=10"), "{line}");
+        let values =
+            &s.to_script_json(serde_json::Value::Null)["metrics"]["http_req_duration"]["values"];
+        assert_eq!(values.as_object().map(|v| v.len()), Some(3));
     }
 
     #[test]
@@ -598,6 +745,7 @@ mod tests {
             }],
             Some("threshold rate<0.01 crossed".into()),
             Vec::new(),
+            &[],
         );
         let xml = s.render_junit();
         // 1 threshold + 1 check + 1 run, all three failing.

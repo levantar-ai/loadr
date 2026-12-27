@@ -63,4 +63,8 @@ starts) and from `pacing` (which spaces iterations): `throttle` is a ceiling on
 under a known rate limit, or to hold a flat load while a closed model would
 otherwise overshoot.
 
+`defaults.http.requests_per_second` is the same ceiling for all scenarios together; the
+agents of a distributed run share it equally. A scenario's own `throttle` is per agent.
+Both also hold back the requests that scripts send.
+
 See `examples/17-feeders-and-throttle.yaml`.

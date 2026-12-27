@@ -42,6 +42,8 @@ fn run_ctx() -> Arc<RunContext> {
         registry: Arc::new(MetricRegistry::with_builtins()),
         base_dir: ".".into(),
         setup_data: parking_lot::RwLock::new(serde_json::Value::Null),
+        started: std::time::Instant::now().into(),
+        counts: Default::default(),
     })
 }
 
@@ -185,4 +187,25 @@ async fn unresolvable_url_yields_error_response_not_err() {
         "navigation to a dead port should set error"
     );
     assert_eq!(resp.protocol_version, "browser");
+}
+
+/// A test may come from someone else, so it must not read files of this machine.
+#[tokio::test]
+async fn local_files_are_refused() {
+    let handler = BrowserHandler::new();
+    for url in [
+        "file:///etc/passwd",
+        " FILE:///etc/passwd",
+        "fi\nle:///etc/passwd",
+        "view-source:file:///etc/passwd",
+        "chrome://version",
+        "/etc/passwd",
+    ] {
+        let request = request("local", url.to_string());
+        let refused = handler.execute(&mut vu_ctx(), &request).await.unwrap_err();
+        assert!(
+            refused.to_string().contains("cannot be opened"),
+            "{url:?}: {refused}"
+        );
+    }
 }

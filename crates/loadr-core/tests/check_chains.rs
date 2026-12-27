@@ -197,6 +197,30 @@ scenarios:
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_abort_by_the_last_vu_is_not_lost() {
+    // The run is over at the same moment as the abort is asked for.
+    for attempt in 0..300 {
+        let (result, _) = run_with(
+            CATALOG,
+            r#"
+scenarios:
+  s:
+    executor: shared-iterations
+    vus: 1
+    iterations: 1
+    flow:
+      - request:
+          url: http://x/catalog
+          assert:
+            - { type: status, equals: 500, on_failure: abort_test }
+"#,
+        )
+        .await;
+        assert!(result.aborted.is_some(), "attempt {attempt}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn chain_check_failure_aborts_iteration() {
     // The chain's check fails (status is PENDING, not 'shipped') and asks to
     // abort the iteration, so the second request must never fire.

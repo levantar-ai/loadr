@@ -37,9 +37,9 @@ a page, run scripts, or fetch subresources.
 
 ## Runtime requirement
 
-A Chrome/Chromium binary must be installed on the runner (the handler launches
-`/usr/bin/google-chrome` with `--headless=new --no-sandbox --disable-gpu
---disable-dev-shm-usage`). Chrome is launched **lazily** — only on the first
+Chrome or Chromium must be installed on the runner; `CHROME` in the environment names
+another program. It runs headless, without its sandbox only where that does not work, such
+as in most containers. Files that pages offer for download are not saved. Chrome is launched **lazily** — only on the first
 browser request — so tests that never reach a browser step pay nothing.
 
 One Chrome process is shared per run. Each VU gets its **own tab**, reused across
@@ -53,7 +53,7 @@ a crash; only a timeout aborts the step.
 | Field | Meaning |
 |---|---|
 | `protocol: browser` | Required. The browser protocol has no URL-scheme alias, so it must be named explicitly and listed under `plugins:`. |
-| `url` | Absolute URL to navigate to (`http://` or `https://`), passed verbatim to the page. Supports `${...}`. |
+| `url` | Absolute URL to navigate to (`http://` or `https://`), passed verbatim to the page. `file://` and `chrome://` addresses are refused. Supports `${...}`. |
 | `timeout` | Navigation timeout; falls back to `defaults.http.timeout`, then 30s. |
 | `checks` / `assert` | Run against the navigation: `status` (the real HTTP status of the main document), `body_contains` / `body_matches` (the rendered HTML), `duration`, etc. |
 
@@ -93,3 +93,13 @@ conditions and JavaScript steps via `response.extras`:
 The Navigation Timing phases (DNS, connect, TLS, TTFB, receiving, total
 duration) are mapped onto loadr's standard request timings, so they appear in
 the trend breakdown alongside other protocols.
+
+## Security
+
+On Linux and macOS, loadr controls Chrome through a private pipe. On Windows, Chrome opens a
+port on localhost that has no login: tests cannot connect to it, but other users of the
+machine can, and could read your files that way.
+
+## From a script
+
+To click, type and check what a page shows, use a [script](../js/api.md#browser-v8).

@@ -160,7 +160,8 @@ impl fmt::Display for ThresholdExpr {
     }
 }
 
-fn parse_agg(s: &str) -> Result<Agg, ThresholdParseError> {
+/// A statistic such as `avg` or `p(95)`.
+pub fn parse_agg(s: &str) -> Result<Agg, ThresholdParseError> {
     match s {
         "avg" => Ok(Agg::Avg),
         "min" => Ok(Agg::Min),

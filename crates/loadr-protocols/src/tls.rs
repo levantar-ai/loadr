@@ -73,17 +73,16 @@ impl ServerCertVerifier for NoVerify {
 fn read_pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ProtocolError> {
     let data = std::fs::read(path)
         .map_err(|e| ProtocolError::Tls(format!("cannot read PEM file {}: {e}", path.display())))?;
-    let mut certs = Vec::new();
-    for cert in rustls_pemfile::certs(&mut data.as_slice()) {
-        let cert = cert.map_err(|e| {
-            ProtocolError::Tls(format!("invalid certificate in {}: {e}", path.display()))
-        })?;
-        certs.push(cert);
-    }
+    pem_certs(&data, &path.display().to_string())
+}
+
+fn pem_certs(data: &[u8], source: &str) -> Result<Vec<CertificateDer<'static>>, ProtocolError> {
+    let certs = rustls_pemfile::certs(&mut &data[..])
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ProtocolError::Tls(format!("invalid certificate in {source}: {e}")))?;
     if certs.is_empty() {
         return Err(ProtocolError::Tls(format!(
-            "no certificates found in {}",
-            path.display()
+            "no certificates found in {source}"
         )));
     }
     Ok(certs)
@@ -92,9 +91,23 @@ fn read_pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, ProtocolE
 fn read_pem_key(path: &Path) -> Result<PrivateKeyDer<'static>, ProtocolError> {
     let data = std::fs::read(path)
         .map_err(|e| ProtocolError::Tls(format!("cannot read key file {}: {e}", path.display())))?;
-    rustls_pemfile::private_key(&mut data.as_slice())
-        .map_err(|e| ProtocolError::Tls(format!("invalid key file {}: {e}", path.display())))?
-        .ok_or_else(|| ProtocolError::Tls(format!("no private key found in {}", path.display())))
+    pem_key(&data, &path.display().to_string())
+}
+
+fn pem_key(data: &[u8], source: &str) -> Result<PrivateKeyDer<'static>, ProtocolError> {
+    rustls_pemfile::private_key(&mut &data[..])
+        .map_err(|e| ProtocolError::Tls(format!("invalid key in {source}: {e}")))?
+        .ok_or_else(|| ProtocolError::Tls(format!("no private key found in {source}")))
+}
+
+/// TLS settings that a script gives for one connection, in PEM format.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct ScriptTls {
+    pub ca: Vec<String>,
+    pub cert: Option<String>,
+    pub key: Option<String>,
+    pub insecure: bool,
 }
 
 /// Build a rustls [`rustls::ClientConfig`] from loadr TLS settings.
@@ -107,6 +120,22 @@ pub(crate) fn client_config(
     base_dir: &Path,
     alpn: Vec<Vec<u8>>,
 ) -> Result<rustls::ClientConfig, ProtocolError> {
+    let (cert, key) = tls.identity.clone().unzip();
+    let script = ScriptTls {
+        cert,
+        key,
+        ..Default::default()
+    };
+    client_config_for(tls, &script, base_dir, alpn)
+}
+
+/// [`client_config`] with what a script adds to it.
+pub(crate) fn client_config_for(
+    tls: &TlsConfig,
+    script: &ScriptTls,
+    base_dir: &Path,
+    alpn: Vec<Vec<u8>>,
+) -> Result<rustls::ClientConfig, ProtocolError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(ca) = &tls.ca_file {
@@ -115,6 +144,14 @@ pub(crate) fn client_config(
             roots.add(cert).map_err(|e| {
                 ProtocolError::Tls(format!("cannot add CA from {}: {e}", path.display()))
             })?;
+        }
+    }
+
+    for ca in &script.ca {
+        for cert in pem_certs(ca.as_bytes(), "`cacerts`")? {
+            roots
+                .add(cert)
+                .map_err(|e| ProtocolError::Tls(format!("cannot add CA from `cacerts`: {e}")))?;
         }
     }
 
@@ -154,23 +191,35 @@ pub(crate) fn client_config(
     } else {
         rustls::ClientConfig::builder().with_root_certificates(roots)
     };
-    let mut config = match (&tls.cert_file, &tls.key_file) {
-        (Some(cert), Some(key)) => {
-            let certs = read_pem_certs(&resolve_path(base_dir, cert))?;
-            let key = read_pem_key(&resolve_path(base_dir, key))?;
-            builder
-                .with_client_auth_cert(certs, key)
-                .map_err(|e| ProtocolError::Tls(format!("invalid client certificate: {e}")))?
+    let identity = match (&script.cert, &script.key, &tls.cert_file, &tls.key_file) {
+        (Some(cert), Some(key), ..) => Some((
+            pem_certs(cert.as_bytes(), "`cert`")?,
+            pem_key(key.as_bytes(), "`key`")?,
+        )),
+        (None, None, Some(cert), Some(key)) => Some((
+            read_pem_certs(&resolve_path(base_dir, cert))?,
+            read_pem_key(&resolve_path(base_dir, key))?,
+        )),
+        (None, None, None, None) => None,
+        (Some(_), None, ..) | (None, Some(_), ..) => {
+            return Err(ProtocolError::Tls(
+                "`cert` and `key` must be given together".to_string(),
+            ))
         }
-        (None, None) => builder.with_no_client_auth(),
         _ => {
             return Err(ProtocolError::Tls(
                 "tls `cert_file` and `key_file` must be configured together".to_string(),
             ))
         }
     };
+    let mut config = match identity {
+        Some((certs, key)) => builder
+            .with_client_auth_cert(certs, key)
+            .map_err(|e| ProtocolError::Tls(format!("invalid client certificate: {e}")))?,
+        None => builder.with_no_client_auth(),
+    };
 
-    if tls.insecure_skip_verify {
+    if tls.insecure_skip_verify || script.insecure {
         tracing::warn!("TLS certificate verification is disabled (insecure_skip_verify)");
         config
             .dangerous()

@@ -6,14 +6,8 @@ Two paths, freely mixed:
    scenarios, stages, thresholds, plain `http.*` calls, `check`s, `sleep`s and
    `group`s into YAML, and preserves anything it can't translate as embedded
    JS with warnings.
-2. **Keep your script**: loadr's JS API is deliberately k6-shaped — many
-   scripts run nearly unchanged under a thin YAML wrapper:
-
-```yaml
-js: { file: ./your-k6-script.js }
-scenarios:
-  default: { executor: constant-vus, vus: 10, duration: 5m, exec: default }
-```
+2. **Keep your script**: `loadr run script.js` runs HTTP scripts as they are, with
+   the script's own `options`. `k6/*` imports resolve to loadr's modules.
 
 ## Concept map
 
@@ -31,7 +25,8 @@ scenarios:
 | `__ENV.FOO` | works as-is; or `${env.FOO}` in YAML |
 | `open('data.csv')` + papaparse | `data:` block (CSV native) |
 | `setup()` / `teardown()` | identical lifecycle |
-| `k6 run script.js` | `loadr run test.yaml` |
+| `k6 run script.js` | `loadr run script.js`, or `loadr run test.yaml` |
+| `k6 run -e NAME=value` | `loadr run -e NAME=value` |
 | exit code 99 on threshold failure | identical |
 | `--out junit` / xk6-output-junit | `--junit` (built in) + [GitHub Action](../ci/github-actions.md) |
 | k6 Cloud / dashboards | built-in web UI + Prometheus/Grafana outputs |
@@ -55,9 +50,22 @@ the `js:` block and listed as a warning, so the converted test **always runs**.
 
 - **Trend values**: loadr's `res.duration_ms` ≈ k6's `res.timings.duration`.
   The converter rewrites the common forms; review custom timing math.
-- **Async**: k6 scripts using top-level `await`/`http.asyncRequest` need
-  restructuring into synchronous calls (loadr resolves returned promises,
-  but the blocking API is the model).
-- **Cookies**: automatic jars per VU, same as k6; the `http.cookieJar()` API
-  is replaced by `session.cookieGet/Set/Clear`.
-- **`handleSummary()`**: replaced by `--summary-export` + `loadr report`.
+- **Modules**: `k6`, `k6/http`, `k6/ws`, `k6/websockets`, `k6/net/grpc`,
+  `k6/browser`, `k6/metrics`, `k6/crypto`, `k6/encoding`, `k6/data`, `k6/execution`,
+  `k6/html`, `k6/timers`, `k6/secrets` and `crypto.subtle` work. Not available:
+  `k6/experimental/redis`, `fs`, `csv` and `streams`.
+- **Browser**: there is no `devices` list; pass `viewport` and `userAgent` yourself.
+  Close the page to record its web vitals.
+- **`http`**: `compression: 'zstd'` is an error, and responses have no `ocsp`.
+- **gRPC and `tlsAuth`** keys must not be encrypted, and only the first certificate in
+  `tlsAuth` is used. WebSocket messages are not compressed.
+- **WebCrypto** cannot generate RSA keys.
+- **Secrets** come from the YAML `secrets:` block or environment variables;
+  `--secret-source` does not exist.
+- **Options**: loadr warns about those it ignores: `blockHostnames`, `blacklistIPs`,
+  `dns`, `localIPs`, `tlsCipherSuites`, `systemTags` and `httpDebug`.
+- **`open()` and imports** cannot leave the test's directory (or its npm
+  project, for imports). `--allow-read <DIR>` lets `open()` read another one.
+- **`check()`** records a failure when a condition throws, instead of stopping the
+  iteration.
+- **HTML** is parsed as written; missing tags are not repaired as in a browser.

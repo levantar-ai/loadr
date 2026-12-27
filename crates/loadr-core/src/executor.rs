@@ -19,7 +19,6 @@ use crate::vu::{RunContext, VuContext};
 pub struct ScenarioRunSpec {
     pub name: Arc<str>,
     pub spec: ExecutorSpec,
-    pub start_time: Duration,
     pub graceful_stop: Duration,
     pub graceful_ramp_down: Duration,
 }
@@ -43,8 +42,36 @@ pub struct ExecEnv {
     pub active_vus: Arc<AtomicU64>,
     /// Report an `abort_test` condition.
     pub abort_tx: mpsc::UnboundedSender<String>,
+    /// Dropped by [`ExecEnv::begin`]; the clock starts when none is left.
+    pub loading: Option<mpsc::Sender<()>>,
+    /// When the clock started.
+    pub start: watch::Receiver<Option<Instant>>,
     /// Target VUs for `externally-controlled` scenarios.
     pub external_target: Option<watch::Receiver<u64>>,
+}
+
+/// Start a VU; the receiver ends with it. A VU whose iterations are one script
+/// call blocks for most of its life, so it gets a thread: as a task it would
+/// hand its worker over to another thread for every call.
+fn spawn_vu(
+    env: &ExecEnv,
+    vu: impl std::future::Future<Output = ()> + Send + 'static,
+) -> oneshot::Receiver<()> {
+    let (done, ended) = oneshot::channel();
+    let vu = async move {
+        vu.await;
+        drop(done);
+    };
+    let program = &env.runner.program;
+    if env.script.is_none() || program.exec.is_none() || !program.steps.is_empty() {
+        tokio::spawn(vu);
+        return ended;
+    }
+    let runtime = tokio::runtime::Handle::current();
+    if let Err(e) = crate::stack::spawn(move || runtime.block_on(vu)) {
+        tracing::error!(error = %e, "failed to start a VU: the system is out of threads");
+    }
+    ended
 }
 
 struct VuWorker {
@@ -67,9 +94,27 @@ impl Drop for VuWorker {
 }
 
 impl ExecEnv {
-    fn new_worker(&self) -> VuWorker {
+    /// Report that this scenario or VU has loaded, and wait for the scenario's
+    /// turn. Returns when it began, `None` if the test stopped before that.
+    async fn begin(&mut self) -> Option<Instant> {
+        self.loading = None;
+        let wait = async {
+            let start = *self.start.wait_for(Option::is_some).await.ok()?;
+            let began = start? + self.runner.program.start_time;
+            tokio::time::sleep_until(began.into()).await;
+            Some(began)
+        };
+        tokio::select! {
+            biased;
+            _ = self.soft_stop.cancelled() => None,
+            _ = self.hard_stop.cancelled() => None,
+            began = wait => began,
+        }
+    }
+
+    fn new_worker(&self, stop: &CancellationToken) -> VuWorker {
         let vu_id = self.vu_ids.fetch_add(1, Ordering::Relaxed) + 1;
-        let ctx = VuContext::new(
+        let mut ctx = VuContext::new(
             vu_id,
             self.runner.program.name.clone(),
             self.runner.program.tags.clone(),
@@ -77,7 +122,11 @@ impl ExecEnv {
             self.run_ctx.clone(),
             self.runner.program.cookies_auto,
         );
+        ctx.stop = stop.clone();
+        ctx.env = self.runner.program.env.clone();
         let script = match &self.script {
+            // Ctrl-C while many VUs are still loading.
+            Some(_) if self.soft_stop.is_cancelled() => None,
             Some(engine) => match tokio::task::block_in_place(|| engine.instantiate()) {
                 Ok(s) => Some(s),
                 Err(e) => {
@@ -87,6 +136,8 @@ impl ExecEnv {
             },
             None => None,
         };
+        let initialized = &self.run_ctx.counts.initialized;
+        initialized.fetch_add(1, Ordering::Relaxed);
         VuWorker {
             ctx,
             script,
@@ -139,15 +190,7 @@ impl ExecEnv {
 }
 
 /// Drive one scenario to completion (including graceful stop).
-pub async fn run_scenario(spec: ScenarioRunSpec, env: ExecEnv) {
-    if !spec.start_time.is_zero() {
-        tokio::select! {
-            _ = tokio::time::sleep(spec.start_time) => {}
-            _ = env.hard_stop.cancelled() => return,
-        }
-    }
-    tracing::info!(scenario = %spec.name, executor = ?executor_name(&spec.spec), "scenario starting");
-
+pub async fn run_scenario(spec: ScenarioRunSpec, mut env: ExecEnv) {
     // Scenario-local cancellation: triggered by run-level stops, scenario
     // aborts, and the graceful-stop deadline.
     let scenario_cancel = CancellationToken::new();
@@ -160,12 +203,14 @@ pub async fn run_scenario(spec: ScenarioRunSpec, env: ExecEnv) {
         });
     }
 
+    // VUs load their script now; each executor starts them with `begin_scenario`.
+    let env = &mut env;
     match spec.spec.clone() {
         ExecutorSpec::ConstantVus { vus, duration } => {
-            run_constant_vus(&spec, &env, &scenario_cancel, vus, duration).await;
+            run_constant_vus(&spec, env, &scenario_cancel, vus, duration).await;
         }
         ExecutorSpec::RampingVus { start_vus, stages } => {
-            run_ramping_vus(&spec, &env, &scenario_cancel, start_vus, stages).await;
+            run_ramping_vus(&spec, env, &scenario_cancel, start_vus, stages).await;
         }
         ExecutorSpec::PerVuIterations {
             vus,
@@ -174,7 +219,7 @@ pub async fn run_scenario(spec: ScenarioRunSpec, env: ExecEnv) {
         } => {
             run_iterations(
                 &spec,
-                &env,
+                env,
                 &scenario_cancel,
                 vus,
                 IterationBudget::PerVu(iterations),
@@ -189,7 +234,7 @@ pub async fn run_scenario(spec: ScenarioRunSpec, env: ExecEnv) {
         } => {
             run_iterations(
                 &spec,
-                &env,
+                env,
                 &scenario_cancel,
                 vus,
                 IterationBudget::Shared(Arc::new(AtomicU64::new(iterations))),
@@ -205,7 +250,7 @@ pub async fn run_scenario(spec: ScenarioRunSpec, env: ExecEnv) {
         } => {
             run_arrival_rate(
                 &spec,
-                &env,
+                env,
                 &scenario_cancel,
                 RateSchedule::Constant { rate, duration },
                 pre_allocated_vus,
@@ -221,7 +266,7 @@ pub async fn run_scenario(spec: ScenarioRunSpec, env: ExecEnv) {
         } => {
             run_arrival_rate(
                 &spec,
-                &env,
+                env,
                 &scenario_cancel,
                 RateSchedule::Ramping { start_rate, stages },
                 pre_allocated_vus,
@@ -230,10 +275,29 @@ pub async fn run_scenario(spec: ScenarioRunSpec, env: ExecEnv) {
             .await;
         }
         ExecutorSpec::ExternallyControlled { max_vus, duration } => {
-            run_externally_controlled(&spec, &env, &scenario_cancel, max_vus, duration).await;
+            run_externally_controlled(&spec, env, &scenario_cancel, max_vus, duration).await;
         }
     }
     tracing::info!(scenario = %spec.name, "scenario finished");
+}
+
+/// Wait for the scenario's turn, then stop it `duration` later. Returns that time.
+async fn begin_scenario(
+    spec: &ScenarioRunSpec,
+    env: &mut ExecEnv,
+    scenario_cancel: &CancellationToken,
+    duration: Option<Duration>,
+) -> Option<Instant> {
+    let began = env.begin().await?;
+    tracing::info!(scenario = %spec.name, executor = ?executor_name(&spec.spec), "scenario starting");
+    let soft_deadline = duration.map(|duration| began + duration);
+    arm_graceful_stop(
+        scenario_cancel,
+        &env.soft_stop,
+        soft_deadline,
+        spec.graceful_stop,
+    );
+    Some(began)
 }
 
 fn executor_name(spec: &ExecutorSpec) -> &'static str {
@@ -283,24 +347,21 @@ fn arm_graceful_stop(
 
 async fn run_constant_vus(
     spec: &ScenarioRunSpec,
-    env: &ExecEnv,
+    env: &mut ExecEnv,
     scenario_cancel: &CancellationToken,
     vus: u64,
     duration: Duration,
 ) {
-    let soft_deadline = Instant::now() + duration;
-    arm_graceful_stop(
-        scenario_cancel,
-        &env.soft_stop,
-        Some(soft_deadline),
-        spec.graceful_stop,
-    );
     let mut handles = Vec::with_capacity(vus as usize);
     for _ in 0..vus {
-        let env = env.clone();
+        let mut env = env.clone();
         let cancel = scenario_cancel.clone();
-        handles.push(tokio::spawn(async move {
-            let mut worker = env.new_worker();
+        handles.push(spawn_vu(&env.clone(), async move {
+            let mut worker = env.new_worker(&cancel);
+            let Some(began) = env.begin().await else {
+                return;
+            };
+            let soft_deadline = began + duration;
             env.active_vus.fetch_add(1, Ordering::Relaxed);
             while Instant::now() < soft_deadline
                 && !cancel.is_cancelled()
@@ -316,6 +377,7 @@ async fn run_constant_vus(
             env.active_vus.fetch_sub(1, Ordering::Relaxed);
         }));
     }
+    begin_scenario(spec, env, scenario_cancel, Some(duration)).await;
     for h in handles {
         let _ = h.await;
     }
@@ -324,19 +386,12 @@ async fn run_constant_vus(
 
 async fn run_ramping_vus(
     spec: &ScenarioRunSpec,
-    env: &ExecEnv,
+    env: &mut ExecEnv,
     scenario_cancel: &CancellationToken,
     start_vus: u64,
     stages: Vec<(Duration, u64)>,
 ) {
     let total: Duration = stages.iter().map(|(d, _)| *d).sum();
-    let soft_deadline = Instant::now() + total;
-    arm_graceful_stop(
-        scenario_cancel,
-        &env.soft_stop,
-        Some(soft_deadline),
-        spec.graceful_stop,
-    );
     let peak = stages
         .iter()
         .map(|(_, t)| *t)
@@ -344,13 +399,20 @@ async fn run_ramping_vus(
         .max()
         .unwrap_or(0);
     let (allowed_tx, allowed_rx) = watch::channel(start_vus);
+    let pool = spawn_pool(
+        env,
+        scenario_cancel,
+        peak,
+        peak,
+        allowed_rx,
+        Some(total),
+        spec.graceful_ramp_down,
+    );
 
     // Ramp controller: piecewise-linear interpolation, 100 ms resolution.
-    {
+    if let Some(started) = begin_scenario(spec, env, scenario_cancel, Some(total)).await {
         let cancel = scenario_cancel.clone();
-        let stages = stages.clone();
         tokio::spawn(async move {
-            let started = Instant::now();
             let mut ticker = tokio::time::interval(Duration::from_millis(100));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -368,15 +430,9 @@ async fn run_ramping_vus(
         });
     }
 
-    run_allocated_pool(
-        env,
-        scenario_cancel,
-        peak,
-        allowed_rx,
-        Some(soft_deadline),
-        spec.graceful_ramp_down,
-    )
-    .await;
+    for vu in pool {
+        let _ = vu.await;
+    }
     scenario_cancel.cancel();
 }
 
@@ -396,23 +452,29 @@ fn vus_at(start_vus: u64, stages: &[(Duration, u64)], t: Duration) -> u64 {
     stages.last().map(|(_, t)| *t).unwrap_or(start_vus)
 }
 
-/// A pool of `peak` parked VU tasks where VU *i* runs while `allowed > i`.
-/// Used by ramping-vus and externally-controlled.
-async fn run_allocated_pool(
+/// A pool of `peak` parked VU tasks where VU *i* runs while `allowed > i`. The
+/// first `preload` load their script before the test starts, others when they
+/// first run. Used by ramping-vus and externally-controlled.
+fn spawn_pool(
     env: &ExecEnv,
     scenario_cancel: &CancellationToken,
     peak: u64,
+    preload: u64,
     allowed_rx: watch::Receiver<u64>,
-    soft_deadline: Option<Instant>,
+    duration: Option<Duration>,
     ramp_down_grace: Duration,
-) {
+) -> Vec<oneshot::Receiver<()>> {
     let mut handles = Vec::with_capacity(peak as usize);
     for i in 0..peak {
-        let env = env.clone();
+        let mut env = env.clone();
         let cancel = scenario_cancel.clone();
         let mut allowed = allowed_rx.clone();
-        handles.push(tokio::spawn(async move {
-            let mut worker: Option<VuWorker> = None;
+        handles.push(spawn_vu(&env.clone(), async move {
+            let mut worker = (i < preload).then(|| env.new_worker(&cancel));
+            let Some(began) = env.begin().await else {
+                return;
+            };
+            let soft_deadline = duration.map(|duration| began + duration);
             let mut active = false;
             loop {
                 if cancel.is_cancelled() || env.soft_stop.is_cancelled() {
@@ -441,7 +503,7 @@ async fn run_allocated_pool(
                     env.active_vus.fetch_add(1, Ordering::Relaxed);
                     active = true;
                 }
-                let w = worker.get_or_insert_with(|| env.new_worker());
+                let w = worker.get_or_insert_with(|| env.new_worker(&cancel));
                 // Race the iteration against deallocation + ramp-down grace.
                 let dealloc = {
                     let mut rx = allowed.clone();
@@ -473,9 +535,7 @@ async fn run_allocated_pool(
             }
         }));
     }
-    for h in handles {
-        let _ = h.await;
-    }
+    handles
 }
 
 enum IterationBudget {
@@ -485,19 +545,12 @@ enum IterationBudget {
 
 async fn run_iterations(
     spec: &ScenarioRunSpec,
-    env: &ExecEnv,
+    env: &mut ExecEnv,
     scenario_cancel: &CancellationToken,
     vus: u64,
     budget: IterationBudget,
     max_duration: Duration,
 ) {
-    let soft_deadline = Instant::now() + max_duration;
-    arm_graceful_stop(
-        scenario_cancel,
-        &env.soft_stop,
-        Some(soft_deadline),
-        spec.graceful_stop,
-    );
     let shared = match &budget {
         IterationBudget::Shared(c) => Some(c.clone()),
         IterationBudget::PerVu(_) => None,
@@ -508,11 +561,15 @@ async fn run_iterations(
     };
     let mut handles = Vec::with_capacity(vus as usize);
     for _ in 0..vus {
-        let env = env.clone();
+        let mut env = env.clone();
         let cancel = scenario_cancel.clone();
         let shared = shared.clone();
-        handles.push(tokio::spawn(async move {
-            let mut worker = env.new_worker();
+        handles.push(spawn_vu(&env.clone(), async move {
+            let mut worker = env.new_worker(&cancel);
+            let Some(began) = env.begin().await else {
+                return;
+            };
+            let soft_deadline = began + max_duration;
             env.active_vus.fetch_add(1, Ordering::Relaxed);
             let mut done = 0u64;
             loop {
@@ -562,6 +619,7 @@ async fn run_iterations(
             env.active_vus.fetch_sub(1, Ordering::Relaxed);
         }));
     }
+    begin_scenario(spec, env, scenario_cancel, Some(max_duration)).await;
     for h in handles {
         let _ = h.await;
     }
@@ -613,31 +671,27 @@ impl RateSchedule {
 /// when starved.
 async fn run_arrival_rate(
     spec: &ScenarioRunSpec,
-    env: &ExecEnv,
+    env: &mut ExecEnv,
     scenario_cancel: &CancellationToken,
     schedule: RateSchedule,
     pre_allocated: u64,
     max_vus: u64,
 ) {
     let total = schedule.total_duration();
-    let soft_deadline = Instant::now() + total;
-    arm_graceful_stop(
-        scenario_cancel,
-        &env.soft_stop,
-        Some(soft_deadline),
-        spec.graceful_stop,
-    );
 
     // Idle workers park a oneshot here; the dispatcher fires it to start an iteration.
     let (idle_tx, mut idle_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
     let mut worker_handles = Vec::new();
     let spawn_worker =
         |run_first: bool,
-         env: ExecEnv,
+         mut env: ExecEnv,
          cancel: CancellationToken,
          idle_tx: mpsc::UnboundedSender<oneshot::Sender<()>>| {
-            tokio::spawn(async move {
-                let mut worker = env.new_worker();
+            spawn_vu(&env.clone(), async move {
+                let mut worker = env.new_worker(&cancel);
+                if env.begin().await.is_none() {
+                    return;
+                }
                 env.active_vus.fetch_add(1, Ordering::Relaxed);
                 let mut first = run_first;
                 loop {
@@ -673,22 +727,22 @@ async fn run_arrival_rate(
     }
     let mut allocated = pre_allocated;
 
-    let dropped_metric = &env.builtins.dropped_iterations;
+    let dropped_metric = env.builtins.dropped_iterations.clone();
     let scenario_tags = env.runner.program.tags.clone();
-    let started = Instant::now();
+    let started = begin_scenario(spec, env, scenario_cancel, Some(total)).await;
     let mut emitted: f64 = 0.0; // fractional iterations owed
     let mut ticker = tokio::time::interval(Duration::from_millis(5));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Burst);
     let mut last = Instant::now();
 
-    loop {
+    while let Some(started) = started {
         tokio::select! {
             _ = scenario_cancel.cancelled() => break,
             _ = env.soft_stop.cancelled() => break,
             _ = ticker.tick() => {}
         }
         let now = Instant::now();
-        if now >= soft_deadline {
+        if now >= started + total {
             break;
         }
         if *env.pause.borrow() {
@@ -714,7 +768,7 @@ async fn run_arrival_rate(
                             idle_tx.clone(),
                         ));
                     } else {
-                        env.metrics.counter(dropped_metric, 1.0, &scenario_tags);
+                        env.metrics.counter(&dropped_metric, 1.0, &scenario_tags);
                     }
                 }
             }
@@ -730,18 +784,11 @@ async fn run_arrival_rate(
 
 async fn run_externally_controlled(
     spec: &ScenarioRunSpec,
-    env: &ExecEnv,
+    env: &mut ExecEnv,
     scenario_cancel: &CancellationToken,
     max_vus: u64,
     duration: Option<Duration>,
 ) {
-    let soft_deadline = duration.map(|d| Instant::now() + d);
-    arm_graceful_stop(
-        scenario_cancel,
-        &env.soft_stop,
-        soft_deadline,
-        spec.graceful_stop,
-    );
     let allowed_rx = match &env.external_target {
         Some(rx) => rx.clone(),
         None => {
@@ -750,15 +797,20 @@ async fn run_externally_controlled(
             rx
         }
     };
-    run_allocated_pool(
+    let preload = max_vus.min(*allowed_rx.borrow());
+    let pool = spawn_pool(
         env,
         scenario_cancel,
         max_vus,
+        preload,
         allowed_rx,
-        soft_deadline,
+        duration,
         spec.graceful_ramp_down,
-    )
-    .await;
+    );
+    begin_scenario(spec, env, scenario_cancel, duration).await;
+    for vu in pool {
+        let _ = vu.await;
+    }
     scenario_cancel.cancel();
 }
 

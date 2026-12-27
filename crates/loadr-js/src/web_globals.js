@@ -23,18 +23,32 @@
   }
   define("queueMicrotask", (fn) => void Promise.resolve().then(fn));
 
-  // Run the next timer if it is due, else pause briefly; false when there is
-  // none. Returning after each pause lets V8 notice the script timeout, which
-  // it does on entering a function but not in a loop of native calls.
-  globalThis.__loadr_next_timer = () => {
+  // Set by `stdlib.js` once the script opens a connection.
+  let connections;
+  globalThis.__loadr_set_connections = (value) => void (connections = value);
+  let timersFirst = false;
+
+  // Handle the next timer or connection event, else wait briefly; false when
+  // there is nothing to wait for. Returning after each wait lets V8 notice the
+  // script timeout, which it does on entering a function but not in a loop of
+  // native calls.
+  globalThis.__loadr_run_next = () => {
     let id;
     for (const [key, timer] of timers) {
       if (id === undefined || timer.due < timers.get(id).due) id = key;
     }
-    if (id === undefined) return false;
     const timer = timers.get(id);
-    const wait = timer.due - Date.now();
-    if (wait > 0) {
+    const wait = timer ? timer.due - Date.now() : Infinity;
+    if (connections?.open()) {
+      // Take turns, so that a flood of one does not starve the other.
+      timersFirst = !timersFirst;
+      if (wait > 0 || !timersFirst) {
+        const handled = connections.next(Math.min(Math.max(wait, 0), 1000));
+        if (handled || wait > 0) return true;
+      }
+    } else if (!timer) {
+      return false;
+    } else if (wait > 0) {
       __loadr_pause(wait);
       return true;
     }
@@ -43,7 +57,10 @@
     timer.fn(...timer.args);
     return true;
   };
-  globalThis.__loadr_drop_timers = () => timers.clear();
+  globalThis.__loadr_drop_timers = () => {
+    timers.clear();
+    connections?.reset();
+  };
 
   // ----- text encoding ----------------------------------------------------------
   define(
@@ -83,8 +100,28 @@
   // ----- Buffer -----------------------------------------------------------------
   // Evaluated on first use: most scripts never need it.
   let buffer;
+  // The package has no "base64url", but reads it as "base64".
+  const withBase64url = (module) => {
+    const { Buffer } = module;
+    const url = (encoding) => String(encoding).toLowerCase() === "base64url";
+    const plain = (encoding) => (url(encoding) ? "base64" : encoding);
+    const { from, byteLength, isEncoding } = Buffer;
+    const { toString, write } = Buffer.prototype;
+    Buffer.from = (data, encoding, length) => from(data, plain(encoding), length);
+    Buffer.byteLength = (data, encoding) => byteLength(data, plain(encoding));
+    Buffer.isEncoding = (encoding) => url(encoding) || isEncoding(encoding);
+    Buffer.prototype.write = function (text, ...rest) {
+      return write.call(this, text, ...rest.map(plain));
+    };
+    Buffer.prototype.toString = function (encoding, start, end) {
+      const text = toString.call(this, plain(encoding), start, end);
+      if (!url(encoding)) return text;
+      return text.replace(/=+$/, "").replaceAll("+", "-").replaceAll("/", "_");
+    };
+    return module;
+  };
   globalThis.__loadr_node_buffer = () =>
-    (buffer ??= (0, eval)(`(() => {${__loadr_buffer_source()}\nreturn B})()`));
+    (buffer ??= withBase64url((0, eval)(`(() => {${__loadr_buffer_source()}\nreturn B})()`)));
   Object.defineProperty(globalThis, "Buffer", {
     configurable: true,
     get() {

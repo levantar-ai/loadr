@@ -7,9 +7,45 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use tokio::net::TcpStream;
 
 use crate::error::ProtocolError;
 use crate::vu::VuContext;
+
+static PRIVATE_PORTS: parking_lot::Mutex<Vec<u16>> = parking_lot::Mutex::new(Vec::new());
+
+/// A local port that controls a program of loadr's own, such as Chrome. Tests cannot
+/// [`connect`] to it while this lives.
+pub struct PrivatePort(u16);
+
+impl PrivatePort {
+    pub fn new(port: u16) -> Self {
+        PRIVATE_PORTS.lock().push(port);
+        PrivatePort(port)
+    }
+}
+
+impl Drop for PrivatePort {
+    fn drop(&mut self) {
+        let mut ports = PRIVATE_PORTS.lock();
+        if let Some(at) = ports.iter().position(|port| *port == self.0) {
+            ports.swap_remove(at);
+        }
+    }
+}
+
+/// Connect to what a test names.
+pub async fn connect(addr: impl tokio::net::ToSocketAddrs) -> std::io::Result<TcpStream> {
+    let tcp = TcpStream::connect(addr).await?;
+    let peer = tcp.peer_addr()?;
+    if peer.ip().to_canonical().is_loopback() && PRIVATE_PORTS.lock().contains(&peer.port()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "this port controls loadr's own browser",
+        ));
+    }
+    Ok(tcp)
+}
 
 /// Phase timings for one request, all in milliseconds.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -98,6 +134,11 @@ pub struct SocketRequest {
     pub read_timeout: Option<Duration>,
 }
 
+/// The connection that a VU's last HTTP request used, for scripts: the server's IP
+/// address and port, and for HTTPS the TLS version and cipher suite, a line each.
+#[derive(Debug, Default)]
+pub struct LastConnection(pub Option<std::sync::Arc<str>>);
+
 /// The response from a protocol handler.
 #[derive(Debug, Clone, Default)]
 pub struct ProtocolResponse {
@@ -158,6 +199,20 @@ pub trait ProtocolHandler: Send + Sync {
         ctx: &mut VuContext,
         request: &PreparedRequest,
     ) -> Result<ProtocolResponse, ProtocolError>;
+
+    /// Open a connection that a script drives, see [`crate::session`]. What the
+    /// `options` are is between the handler and `loadr-js`.
+    fn session(
+        &self,
+        _ctx: &mut VuContext,
+        _options: serde_json::Value,
+        _io: crate::session::SessionIo,
+    ) -> Result<futures::future::BoxFuture<'static, ()>, ProtocolError> {
+        Err(ProtocolError::InvalidRequest(format!(
+            "`{}` is not available to scripts",
+            self.name()
+        )))
+    }
 }
 
 /// Process-global map of URL scheme -> protocol-name, populated by the host
@@ -320,6 +375,24 @@ mod tests {
         register_plugin_schemes("rogue", &["https".to_string()]);
         assert_eq!(ProtocolRegistry::infer(None, "https://h/"), "http");
         clear_plugin_schemes();
+    }
+
+    #[tokio::test]
+    async fn tests_cannot_connect_to_private_ports() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let private = PrivatePort::new(port);
+        for host in ["127.0.0.1", "localhost", "::ffff:127.0.0.1"] {
+            let refusal = connect((host, port)).await.unwrap_err().kind();
+            // Windows cannot connect to an IPv4 address in this form at all.
+            let impossible = cfg!(windows) && host.starts_with("::");
+            assert!(
+                impossible || refusal == std::io::ErrorKind::PermissionDenied,
+                "{host}: {refusal}"
+            );
+        }
+        drop(private);
+        assert!(connect(("127.0.0.1", port)).await.is_ok());
     }
 
     #[test]

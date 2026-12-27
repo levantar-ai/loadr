@@ -2,6 +2,8 @@ const ENGINE: loadr_config::JsRuntime = loadr_config::JsRuntime::V8;
 
 include!("suite/cases.rs");
 
+use hmac::{KeyInit as _, Mac as _, SimpleHmac};
+
 fn engine_with(script: &str, timeout_ms: u64, memory_mb: u64) -> JsEngine {
     let config = loadr_config::JsConfig {
         file: None,
@@ -9,6 +11,7 @@ fn engine_with(script: &str, timeout_ms: u64, memory_mb: u64) -> JsEngine {
         timeout: Some(loadr_config::Dur::from_millis(timeout_ms)),
         memory_limit_mb: Some(memory_mb),
         engine: Some(ENGINE),
+        standalone: false,
     };
     JsEngine::new(&config, Path::new(".")).expect("engine")
 }
@@ -66,25 +69,101 @@ fn vus_move_between_threads() {
 
 #[test]
 fn vu_survives_timeout_and_out_of_memory() {
-    let engine = engine_with(
-        "export function spin() { while (true) {} }
+    let script = "export function spin() { while (true) {} }
          export function hog() { const a = []; while (true) a.push(new Array(1000).fill(1.5)); }
          export function churn() { while (true) new Array(1000).fill(1.5); }
-         export async function spinLater() { await null; while (true) {} }",
-        1000,
-        16,
-    );
-    let mut vu = engine.instantiate().expect("instantiate");
+         export async function spinLater() { await null; while (true) {} }";
+    let mut vu = engine_with(script, 1000, 16)
+        .instantiate()
+        .expect("instantiate");
+    // A busy machine may need seconds to fill the heap.
+    let mut patient = engine_with(script, 30_000, 16)
+        .instantiate()
+        .expect("instantiate");
     let mut host = MockHost::new();
     for _ in 0..2 {
         for name in ["spin", "churn", "spinLater"] {
             let err = vu.call_function(&mut host, name, &[]).expect_err("spins");
             assert!(matches!(err, ScriptError::Timeout(_)), "{name}: {err:?}");
         }
-        let err = vu.call_function(&mut host, "hog", &[]).expect_err("hogs");
+        let err = patient.call_function(&mut host, "hog", &[]);
+        let err = err.expect_err("hogs");
         assert!(matches!(err, ScriptError::OutOfMemory), "got: {err:?}");
-        assert_eq!(vu.eval(&mut host, "1 + 1").expect("usable"), json!(2));
+        for vu in [&mut vu, &mut patient] {
+            assert_eq!(vu.eval(&mut host, "1 + 1").expect("usable"), json!(2));
+        }
     }
+}
+
+/// Runs `call(i)` for enough VUs at once that each isolate has `per_isolate`.
+fn crowd(
+    engine: &JsEngine,
+    per_isolate: usize,
+    call: impl Fn(usize, Box<dyn loadr_core::script::VuScript>, MockHost) + Sync,
+) {
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let vus: Vec<_> = (0..2 * cores * per_isolate)
+        .map(|_| engine.instantiate().expect("instantiate"))
+        .collect();
+    std::thread::scope(|scope| {
+        for (i, vu) in vus.into_iter().enumerate() {
+            let mut host = MockHost::new();
+            host.slow = true;
+            let call = &call;
+            scope.spawn(move || call(i, vu, host));
+        }
+    });
+}
+
+#[test]
+fn vus_that_share_an_isolate_wait_without_holding_each_other_up() {
+    let engine = engine(
+        "let mine;
+         export async function work(id) {
+           mine = globalThis.id = id;
+           const seen = [];
+           const later = Promise.resolve().then(() => seen.push(globalThis.id));
+           sleep(0.4);
+           seen.push(mine, globalThis.id);
+           await later;
+           return seen;
+         }",
+    );
+    let started = std::time::Instant::now();
+    crowd(&engine, 8, |i, mut vu, mut host| {
+        let seen = vu.call_function(&mut host, "work", &[json!(i)]);
+        assert_eq!(seen.expect("work"), json!([i, i, i]));
+    });
+    // One after the other they would take 3.2 s.
+    assert!(started.elapsed().as_secs_f64() < 2.4);
+}
+
+#[test]
+fn a_timeout_only_hits_the_vu_that_is_late() {
+    let config = loadr_config::JsConfig {
+        script: Some(
+            "export function late() { sleep(1.5); while (true) {} }
+             export function quick() { sleep(0.01); return 1; }"
+                .to_string(),
+        ),
+        timeout: Some(loadr_config::Dur::from_millis(1000)),
+        engine: Some(ENGINE),
+        ..Default::default()
+    };
+    let engine = JsEngine::new(&config, Path::new(".")).expect("engine");
+    let first = 2 * std::thread::available_parallelism().map_or(4, |n| n.get());
+    crowd(&engine, 2, |i, mut vu, mut host| {
+        if i < first {
+            let late = vu.call_function(&mut host, "late", &[]);
+            assert!(matches!(late, Err(ScriptError::Timeout(_))), "{late:?}");
+        } else {
+            let started = std::time::Instant::now();
+            while started.elapsed().as_secs_f64() < 2.0 {
+                let quick = vu.call_function(&mut host, "quick", &[]);
+                assert_eq!(quick.expect("quick"), json!(1));
+            }
+        }
+    });
 }
 
 #[test]
@@ -107,6 +186,7 @@ fn syntax_errors_name_the_line() {
     let config = loadr_config::JsConfig {
         script: Some("let ok = 1;\nlet = ;".to_string()),
         engine: Some(ENGINE),
+        standalone: false,
         ..Default::default()
     };
     let err = JsEngine::new(&config, Path::new(".")).expect_err("syntax error");
@@ -163,6 +243,7 @@ fn run_in(dir: &Path, script: &str) -> Result<serde_json::Value, ScriptError> {
     let config = loadr_config::JsConfig {
         script: Some(script.to_string()),
         engine: Some(ENGINE),
+        standalone: false,
         ..Default::default()
     };
     let engine = JsEngine::new(&config, dir)?;
@@ -297,6 +378,11 @@ fn buffer_and_text_encoding() {
         ("Buffer.from('héllo').toString('base64')", json!("aMOpbGxv")),
         ("Buffer.from('aMOpbGxv', 'base64').toString()", json!("héllo")),
         (
+            "[Buffer.from([251, 255]).toString('base64url'), ...Buffer.from('-_8', 'base64url'),
+              Buffer.byteLength('-_8', 'base64url'), Buffer.isEncoding('base64url')]",
+            json!(["-_8", 251, 255, 2, true]),
+        ),
+        (
             "Buffer.concat([Buffer.from('ff', 'hex'), Buffer.alloc(1)]).length",
             json!(2),
         ),
@@ -358,6 +444,7 @@ fn node_buffer_can_be_imported_and_required() {
     )
     .expect("write");
     let config = loadr_config::JsConfig {
+        standalone: false,
         file: None,
         script: Some(
             "import { Buffer as A } from 'buffer'; import B from './c.cjs';
@@ -401,6 +488,7 @@ fn typescript_runs_and_imports_typescript() {
         timeout: None,
         memory_limit_mb: None,
         engine: Some(ENGINE),
+        standalone: false,
     };
     let engine = JsEngine::new(&config, dir.path()).expect("engine");
     let mut vu = engine.instantiate().expect("instantiate");
@@ -427,6 +515,7 @@ fn node_modules_can_be_imported_and_required() {
     )
     .expect("write");
     let config = loadr_config::JsConfig {
+        standalone: false,
         file: None,
         script: Some(
             "import crypto, { createHash, createHmac, timingSafeEqual } from 'node:crypto';
@@ -468,6 +557,7 @@ fn devtools_engine(script: &str, devtools: loadr_js::DevTools) -> JsEngine {
         timeout: None,
         memory_limit_mb: None,
         engine: Some(ENGINE),
+        standalone: false,
     };
     JsEngine::new(&config, std::path::Path::new("."))
         .expect("engine")
@@ -588,6 +678,7 @@ fn v8_is_the_default_engine() {
         // Only V8 has timers.
         script: Some("export default () => typeof setTimeout === 'function';".to_string()),
         engine,
+        standalone: false,
         ..Default::default()
     };
     let on_v8 = |engine| {
@@ -598,4 +689,470 @@ fn v8_is_the_default_engine() {
     };
     assert_eq!(on_v8(None), json!(true));
     assert_eq!(on_v8(Some(loadr_config::JsRuntime::Quickjs)), json!(false));
+}
+
+// ---------------------------------------------------------------------------
+// script modules
+// ---------------------------------------------------------------------------
+
+fn header(request: &HostHttpRequest, name: &str) -> Option<String> {
+    let mut headers = request.headers.iter();
+    headers
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.clone())
+}
+
+#[test]
+fn http_module_shapes_requests() {
+    let mut host = MockHost::new();
+    let result = run_default(
+        r#"
+import http, { expectedStatuses, file, url } from 'loadr/http';
+export default function () {
+  http.post('http://t/json', { a: 1 });
+  http.post('http://t/form', { note: 'hi', f: file('data', 'a "b".txt', 'text/plain') });
+  http.get(url`http://t/users/${42}`, { tags: { kind: 'user' } });
+  http.get('http://ada:s%40c@t/private');
+  http.get('http://t/', {
+    redirects: 0, responseType: 'none', cookies: { sid: 'x' },
+    responseCallback: expectedStatuses(404, { min: 200, max: 299 }),
+  });
+  http.setResponseCallback(null);
+  http.get('http://t/');
+  const all = http.batch({ one: 'http://t/1', two: ['POST', 'http://t/2', 'body'] });
+  return [Object.keys(all), all.two.request.method, http.batch(['http://t/3']).length];
+}
+"#,
+        &mut host,
+    );
+    assert_eq!(result, json!([["one", "two"], "POST", 1]));
+    let r = &host.requests;
+    let body = |i: usize| String::from_utf8(r[i].body.clone().unwrap_or_default()).expect("utf-8");
+    assert_eq!(body(0), r#"{"a":1}"#);
+    assert_eq!(header(&r[0], "content-type").unwrap(), "application/json");
+
+    let content_type = header(&r[1], "content-type").unwrap();
+    let boundary = content_type.split("boundary=").nth(1).expect("boundary");
+    assert_eq!(
+        body(1),
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"note\"\r\n\r\nhi\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"f\"; \
+             filename=\"a %22b%22.txt\"\r\nContent-Type: text/plain\r\n\r\ndata\r\n\
+             --{boundary}--\r\n"
+        )
+    );
+
+    assert_eq!(r[2].url, "http://t/users/42");
+    assert_eq!(r[2].name.as_deref(), Some("http://t/users/${}"));
+    assert_eq!(r[2].tags, [("kind".to_string(), "user".to_string())]);
+
+    // Credentials go in the header, and stay out of the metric's name.
+    assert_eq!(r[3].url, "http://t/private");
+    assert_eq!(r[3].name.as_deref(), Some("http://t/private"));
+    assert_eq!(
+        header(&r[3], "authorization").unwrap(),
+        "Basic YWRhOnNAYw=="
+    );
+
+    assert_eq!(r[4].max_redirects, Some(0));
+    assert_eq!(r[4].discard_body, Some(true));
+    assert_eq!(header(&r[4], "cookie").unwrap(), "sid=x");
+    assert_eq!(r[4].expected_statuses, Some(vec![(404, 404), (200, 299)]));
+    assert_eq!(r[5].expected_statuses, Some(vec![]));
+}
+
+#[test]
+fn http_module_reads_responses() {
+    let mut host = MockHost::new();
+    host.response_body = r#"{"users":[{"name":"ada","age":36},{"name":"bob","age":20}]}"#.into();
+    host.response_headers = [
+        ("content-type", "application/json"),
+        ("set-cookie", "a=1; Path=/x; HttpOnly"),
+        ("set-cookie", "b=2, 3; Max-Age=60"),
+    ]
+    .map(|(name, value)| (name.to_string(), value.to_string()))
+    .to_vec();
+    let result = run_default(
+        r#"
+import http from 'loadr/http';
+export default async function () {
+  const [r, bytes] = await Promise.all([
+    http.asyncRequest('GET', 'http://t/a'),
+    http.asyncRequest('GET', 'http://t/b', null, { responseType: 'binary' }),
+  ]);
+  const paths = ['users.1.name', 'users.#', 'users.#.age', 'users.#(age>30).name',
+    'users.#(name=="bob")#.age', 'nothing.here'];
+  return {
+    paths: paths.map((path) => r.json(path) ?? null),
+    header: [r.headers['Content-Type'], r.headers['content-type']],
+    cookies: [r.cookies.a[0].http_only, r.cookies.a[0].path, r.cookies.b[0].value],
+    timing: r.timings.duration === r.timings.duration_ms,
+    size: bytes.body.byteLength === r.body.length,
+    json: Object.keys(JSON.parse(JSON.stringify(r))).sort().join(),
+    changed: ((r.headers = { a: 1 }), r.headers),
+  };
+}
+"#,
+        &mut host,
+    );
+    assert_eq!(
+        result,
+        json!({
+            "paths": ["bob", 2, [36, 20], "ada", [20], null],
+            "header": ["application/json", "application/json"],
+            "cookies": [true, "/x", "2, 3"],
+            "timing": true,
+            "size": true,
+            "json": "body,cookies,duration_ms,error,error_code,headers,protocol,remote_ip,\
+                     remote_port,request,status,status_text,timings,tls_cipher_suite,\
+                     tls_version,url",
+            "changed": { "a": 1 },
+        })
+    );
+}
+
+#[test]
+fn html_module_finds_and_submits() {
+    let mut host = MockHost::new();
+    host.response_body = r#"<h1>Hi &amp; bye</h1><a class="next" href="/page/2">more</a>
+        <form action="/login" method="post"><input name="user" value="ada">
+        <input type="hidden" name="csrf" value="t0k"><button type="submit" name="go" value="1">
+        </button></form>"#
+        .into();
+    let result = run_default(
+        r#"
+import http from 'loadr/http';
+import { parseHTML } from 'loadr/html';
+export default function () {
+  const page = http.get('http://t/start');
+  page.submitForm({ fields: { user: 'bob' } });
+  page.clickLink({ selector: '.next' });
+  const list = parseHTML('<ul><li id="a">1</li><li>2</li></ul>').find('li');
+  const seen = [];
+  list.each((i, item) => seen.push([i, item.textContent(), item.getAttribute('id') ?? null]));
+  return [page.html('h1').text(), page.html('a').attr('href'), list.size(), seen,
+    list.filter((i, item) => item.id() === 'a').text(), list.attr('nope', 'none')];
+}
+"#,
+        &mut host,
+    );
+    assert_eq!(
+        result,
+        json!([
+            "Hi & bye",
+            "/page/2",
+            2,
+            [[0, "1", "a"], [1, "2", null]],
+            "1",
+            "none"
+        ])
+    );
+    let login = &host.requests[1];
+    assert_eq!((&*login.method, &*login.url), ("POST", "http://t/login"));
+    assert_eq!(login.body.as_deref(), Some(&b"user=bob&csrf=t0k&go=1"[..]));
+    assert_eq!(host.requests[2].url, "http://t/page/2");
+}
+
+#[test]
+fn shared_array_loads_once_and_is_read_only() {
+    let engine = engine(
+        r#"
+import { SharedArray } from 'loadr/data';
+let loads = 0;
+const users = new SharedArray('users', () => { loads++; return [{ n: 1 }, { n: 2 }, { n: 3 }]; });
+export default function () {
+  let error;
+  try { users[0] = 1; } catch (e) { error = e.name; }
+  users[1].n = 99;
+  return { loads, error, length: users.length, isArray: Array.isArray(users),
+    sum: users.reduce((sum, u) => sum + u.n, 0), spread: [...users].length,
+    json: JSON.stringify(users.slice(0, 2)), missing: users[3] ?? null, has: 2 in users };
+}
+"#,
+    );
+    let mut vu = engine.instantiate().expect("instantiate");
+    let result = vu.call_function(&mut MockHost::new(), "default", &[]);
+    assert_eq!(
+        result.expect("runs"),
+        json!({
+            "loads": 0, "error": "TypeError", "length": 3, "isArray": true, "sum": 6,
+            "spread": 3, "json": r#"[{"n":1},{"n":2}]"#, "missing": null, "has": true,
+        })
+    );
+}
+
+#[test]
+fn module_top_level_sees_files_environment_and_options() {
+    let dir = tempfile::tempdir().expect("dir");
+    std::fs::write(dir.path().join("rate.txt"), "0.05").expect("write");
+    let config = loadr_config::JsConfig {
+        script: Some(
+            r#"
+import { Rate } from 'loadr/metrics';
+new Rate('failures');
+export const options = { vus: Number(__ENV.PATH ? 3 : 0), limit: open('rate.txt') };
+let escaped = false;
+try { open('../outside.txt'); } catch { escaped = true; }
+export default () => [escaped, __VU, __ITER];
+"#
+            .to_string(),
+        ),
+        engine: Some(ENGINE),
+        ..Default::default()
+    };
+    let engine = JsEngine::new(&config, dir.path()).expect("engine");
+    assert_eq!(engine.options(), &json!({ "vus": 3, "limit": "0.05" }));
+    assert_eq!(engine.metrics(), [("failures".into(), "rate".into())]);
+    let mut vu = engine.instantiate().expect("instantiate");
+    let result = vu.call_function(&mut MockHost::new(), "default", &[]);
+    assert_eq!(result.expect("runs"), json!([true, 7, 3]));
+}
+
+#[test]
+fn other_script_modules_work() {
+    let mut host = MockHost::new();
+    host.env.insert("API_KEY".into(), "k3y".into());
+    let result = run_default(
+        r#"
+import { fail, randomSeed } from 'loadr';
+import { createHash, hmac } from 'loadr/crypto';
+import { b64decode } from 'loadr/encoding';
+import { setTimeout } from 'loadr/timers';
+import secrets from 'loadr/secrets';
+export default async function () {
+  randomSeed(7);
+  const first = Math.random();
+  randomSeed(7);
+  let failed;
+  try { fail('no'); } catch (e) { failed = e.message; }
+  await new Promise((done) => setTimeout(done, 1));
+  return [first === Math.random(), failed, await secrets.get('API_KEY'), b64decode('aGk='),
+    createHash('sha256').update('a').update('bc').digest('hex').slice(0, 8),
+    hmac('sha256', 'k', 'd', 'binary').byteLength];
+}
+"#,
+        &mut host,
+    );
+    assert_eq!(result, json!([true, "no", "k3y", "hi", "ba7816bf", 32]));
+}
+
+/// Scripts written for another tool import the same modules by its names and
+/// expect form bodies, `Header-Case` names and ArrayBuffers.
+#[test]
+fn alias_modules_keep_their_own_conventions() {
+    let mut host = MockHost::new();
+    let result = run_default(
+        r#"
+import http from 'k6/http';
+import encoding from 'k6/encoding';
+export default function () {
+  const r = http.post('http://t/', { a: 'x y', b: [1, 2] });
+  return [Object.keys(r.headers), r.error, encoding.b64decode('aGk=').byteLength,
+    encoding.b64decode('aGk=', 'std', 's')];
+}
+"#,
+        &mut host,
+    );
+    assert_eq!(result, json!([["Content-Type"], "", 2, "hi"]));
+    let request = &host.requests[0];
+    assert_eq!(request.body.as_deref(), Some(&b"a=x+y&b=1&b=2"[..]));
+    let config = loadr_config::JsConfig {
+        script: Some("import x from 'k6/nothing'; export default () => {}".to_string()),
+        engine: Some(ENGINE),
+        ..Default::default()
+    };
+    let error = JsEngine::new(&config, Path::new(".")).expect_err("unsupported");
+    assert!(error.to_string().contains("not available"), "{error}");
+}
+
+/// Published vectors, and every key format there and back.
+#[test]
+fn web_crypto_follows_the_standards() {
+    let mut host = MockHost::new();
+    let rsa = include_str!("suite/rfc7515_rs256.json");
+    host.files.insert("rsa.json".into(), rsa.into());
+    let script = r#"
+import node from 'node:crypto';
+const { subtle } = crypto;
+const text = (s) => new TextEncoder().encode(s);
+const hex = (data) => Buffer.from(data).toString('hex');
+const unhex = (s) => new Uint8Array(Buffer.from(s, 'hex'));
+const refused = (run) => run().then(() => 'accepted', (e) => e.name);
+export default async function () {
+  const out = {};
+  const { key, input, signature } = JSON.parse(open('rsa.json'));
+  const use = (format, data, name, usages, more) =>
+    subtle.importKey(format, data, { name, ...more }, true, usages);
+
+  const secret = await use('raw', text('Jefe'), 'HMAC', ['sign'], { hash: 'SHA-256' });
+  out.hmac = hex(await subtle.sign('HMAC', secret, text('what do ya want for nothing?')));
+  const pbkdf2 = await use('raw', text('passwd'), 'PBKDF2', ['deriveBits']);
+  const salted = { name: 'PBKDF2', hash: 'SHA-256', salt: text('salt'), iterations: 1 };
+  out.pbkdf2 = hex(await subtle.deriveBits(salted, pbkdf2, 256));
+  const hkdf = await use('raw', new Uint8Array(22).fill(11), 'HKDF', ['deriveBits']);
+  const [salt, info] = [unhex('000102030405060708090a0b0c'), unhex('f0f1f2f3f4f5f6f7f8f9')];
+  out.hkdf = hex(await subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, hkdf, 336));
+
+  const rs = { hash: 'SHA-256' };
+  const own = await use('jwk', key, 'RSASSA-PKCS1-v1_5', ['sign'], rs);
+  const signed = await subtle.sign('RSASSA-PKCS1-v1_5', own, text(input));
+  out.rsa = Buffer.from(signed).toString('base64url') === signature;
+  const { kty, n, e } = key;
+  const anyone = await use('jwk', { kty, n, e }, 'RSASSA-PKCS1-v1_5', ['verify'], rs);
+  out.verified = [await subtle.verify('RSASSA-PKCS1-v1_5', anyone, signed, text(input)),
+    await subtle.verify('RSASSA-PKCS1-v1_5', anyone, signed, text('other'))];
+  const spki = await subtle.exportKey('spki', anyone);
+  const sealed = await subtle.encrypt('RSA-OAEP', await use('spki', spki, 'RSA-OAEP', ['encrypt'], rs), text('hi'));
+  const pkcs8 = await subtle.exportKey('pkcs8', own);
+  const opener = await use('pkcs8', pkcs8, 'RSA-OAEP', ['decrypt'], rs);
+  out.oaep = Buffer.from(await subtle.decrypt('RSA-OAEP', opener, sealed)).toString();
+  const pem = `-----BEGIN PUBLIC KEY-----\n${Buffer.from(spki).toString('base64')}\n-----END PUBLIC KEY-----`;
+  out.node = node.createVerify('RSA-SHA256').update(input).verify(pem, signature, 'base64url');
+
+  for (const namedCurve of ['P-256', 'P-384', 'P-521']) {
+    const algorithm = { name: 'ECDSA', namedCurve, hash: 'SHA-256' };
+    const pair = await subtle.generateKey(algorithm, true, ['sign', 'verify']);
+    const copies = await Promise.all(['jwk', 'pkcs8'].map(async (format) =>
+      subtle.importKey(format, await subtle.exportKey(format, pair.privateKey), algorithm, true, ['sign'])));
+    const checks = await Promise.all(['jwk', 'spki', 'raw'].map(async (format) =>
+      subtle.importKey(format, await subtle.exportKey(format, pair.publicKey), algorithm, true, ['verify'])));
+    const results = [];
+    for (const signer of copies) for (const checker of checks) {
+      const signature = await subtle.sign(algorithm, signer, text('data'));
+      results.push(await subtle.verify(algorithm, checker, signature, text('data')),
+        !(await subtle.verify(algorithm, checker, signature, text('Data'))));
+    }
+    out[namedCurve] = results.length === 12 && results.every(Boolean);
+  }
+
+  const aes = await subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['wrapKey', 'unwrapKey']);
+  const gcm = { name: 'AES-GCM', iv: new Uint8Array(12) };
+  const wrapped = await subtle.wrapKey('raw', secret, aes, gcm);
+  const back = await subtle.unwrapKey('raw', wrapped, aes, gcm, { name: 'HMAC', ...rs }, true, ['sign']);
+  out.wrapped = Buffer.from(await subtle.exportKey('raw', back)).toString();
+  const locked = await subtle.generateKey({ name: 'AES-CBC', length: 128 }, false, ['encrypt']);
+  out.refused = [
+    await refused(() => subtle.exportKey('raw', locked)),
+    await refused(() => subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, locked, text('x'))),
+    await refused(() => subtle.encrypt(gcm, locked, text('x'))),
+    await refused(() => use('spki', text('junk'), 'ECDSA', ['verify'], { namedCurve: 'P-256' })),
+    await refused(() => subtle.unwrapKey('raw', text('0123456789abcdefg'), aes, gcm, 'HMAC', true, [])),
+  ];
+  const cipher = node.createCipheriv('aes-128-cbc', '0123456789abcdef', 'fedcba9876543210');
+  const cbc = cipher.update('a secret', 'utf8', 'hex') + cipher.final('hex');
+  const decipher = node.createDecipheriv('aes-128-cbc', '0123456789abcdef', 'fedcba9876543210');
+  out.cipher = decipher.update(cbc, 'hex', 'utf8') + decipher.final('utf8');
+  return out;
+}
+"#;
+    let result = run_default(script, &mut host);
+    let expected = json!({
+        "hmac": "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+        "pbkdf2": "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc",
+        "hkdf": "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf\
+                 34007208d5b887185865",
+        "rsa": true, "verified": [true, false], "oaep": "hi", "node": true,
+        "P-256": true, "P-384": true, "P-521": true, "wrapped": "Jefe",
+        "refused": ["InvalidAccessError", "InvalidAccessError", "InvalidAccessError",
+            "DataError", "OperationError"],
+        "cipher": "a secret",
+    });
+    assert_eq!(result, expected);
+}
+
+/// The user, password and server challenge of [MS-NLMP] section 4.2, whose key
+/// (`NTOWFv2`) is published there.
+#[test]
+fn ntlm_answers_the_challenge() {
+    use base64::prelude::{Engine as _, BASE64_STANDARD};
+    let mut challenge = b"NTLMSSP\0\x02\0\0\0".to_vec();
+    challenge.extend([0; 12]);
+    challenge.extend([1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+    challenge.extend([0; 8]);
+    // A target of 4 bytes at 48: the end of the list.
+    challenge.extend([4, 0, 4, 0, 48, 0, 0, 0, 0, 0, 0, 0]);
+    let mut host = MockHost::new();
+    host.response_status = 401;
+    let offer = format!("NTLM {}", BASE64_STANDARD.encode(&challenge));
+    host.response_headers = vec![("WWW-Authenticate".into(), offer)];
+    let script = "import http from 'loadr/http';
+        export default () => http.post('http://Domain%5CUser:Password@t/', 'body', { auth: 'ntlm' }).status;";
+    assert_eq!(run_default(script, &mut host), json!(401));
+
+    // A question without the body, then the answer with it, and no third try.
+    let [hello, answer] = host.requests.as_slice() else {
+        panic!("{} requests", host.requests.len());
+    };
+    assert_eq!(
+        (hello.body.as_deref(), hello.url.as_str()),
+        (None, "http://t/")
+    );
+    assert_eq!(hello.expected_statuses, Some(vec![(200, 399), (401, 401)]));
+    assert_eq!(answer.body.as_deref(), Some(&b"body"[..]));
+    assert_eq!(answer.expected_statuses, None);
+    let token = header(answer, "authorization").expect("login");
+    let token = BASE64_STANDARD
+        .decode(token.strip_prefix("NTLM ").expect("ntlm"))
+        .expect("base64");
+    let field = |i: usize| {
+        let number = |at: usize| usize::from(token[at]) + 256 * usize::from(token[at + 1]);
+        let (length, start) = (number(12 + i * 8), number(16 + i * 8));
+        &token[start..start + length]
+    };
+    let key = [
+        0x0c, 0x86, 0x8a, 0x40, 0x3b, 0xfd, 0x7a, 0x93, 0xa3, 0x00, 0x1e, 0xf2, 0x2e, 0xf0, 0x2e,
+        0x3f,
+    ];
+    let proof = |blob: &[u8]| {
+        let mut mac = SimpleHmac::<md5::Md5>::new_from_slice(&key).expect("key");
+        mac.update(&challenge[24..32]);
+        mac.update(blob);
+        mac.finalize().into_bytes().to_vec()
+    };
+    assert_eq!(field(0)[..16], proof(&field(0)[16..]), "LMv2");
+    assert_eq!(field(1)[..16], proof(&field(1)[16..]), "NTLMv2");
+    let wide = |text: &str| {
+        text.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (field(2), field(3)),
+        (&wide("Domain")[..], &wide("User")[..])
+    );
+}
+
+#[test]
+fn requests_compress_and_responses_name_their_connection() {
+    let mut host = MockHost::new();
+    let result = run_default(
+        r#"
+import http from 'loadr/http';
+export default function () {
+  const r = http.post('http://t/', 'x'.repeat(5000), { compression: 'gzip, br' });
+  let unknown;
+  try { http.post('http://t/', 'x', { compression: 'lzma' }); } catch (e) { unknown = e.message; }
+  return [r.remote_ip, r.remote_port, r.tls_version === http.TLS_1_3, r.tls_cipher_suite,
+    JSON.parse(JSON.stringify(r)).remote_port, /lzma/.test(unknown)];
+}
+"#,
+        &mut host,
+    );
+    let expected = json!(["10.0.0.7", 443, true, "TLS_AES_128_GCM_SHA256", 443, true]);
+    assert_eq!(result, expected);
+    let [request] = host.requests.as_slice() else {
+        panic!("{} requests", host.requests.len());
+    };
+    assert_eq!(
+        header(request, "content-encoding").as_deref(),
+        Some("gzip, br")
+    );
+    let mut gzip = Vec::new();
+    let mut body = request.body.as_deref().expect("body");
+    brotli::BrotliDecompress(&mut body, &mut gzip).expect("br");
+    let mut text = String::new();
+    let mut gzip = flate2::read::GzDecoder::new(&gzip[..]);
+    std::io::Read::read_to_string(&mut gzip, &mut text).expect("gzip");
+    assert_eq!(text, "x".repeat(5000));
 }

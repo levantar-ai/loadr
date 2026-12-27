@@ -72,6 +72,7 @@ impl Drop for WsEchoServer {
 }
 
 async fn handle_connection(stream: TcpStream, peer: SocketAddr) {
+    let _ = stream.set_nodelay(true);
     let mut ws = match tokio_tungstenite::accept_async(stream).await {
         Ok(ws) => ws,
         Err(e) => {
@@ -93,6 +94,9 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr) {
                     let _ = ws.send(Message::Close(None)).await;
                     break;
                 }
+                if text.as_str() == "hang-up" {
+                    break;
+                }
                 if ws.send(Message::Text(text)).await.is_err() {
                     break;
                 }
@@ -102,7 +106,11 @@ async fn handle_connection(stream: TcpStream, peer: SocketAddr) {
                     break;
                 }
             }
-            Message::Close(_) => break,
+            Message::Close(_) => {
+                // Sends the answer.
+                let _ = ws.flush().await;
+                break;
+            }
             // Ping/Pong are handled by tungstenite automatically.
             _ => {}
         }

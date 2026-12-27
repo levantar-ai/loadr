@@ -46,7 +46,12 @@ pub type ScriptFactory = Arc<
 pub struct RunnerDeps {
     pub protocols: ProtocolFactory,
     pub script: Option<ScriptFactory>,
+    /// Adds what the plan's text leaves out, given the directory of the test's files.
+    pub complete: Option<PlanHook>,
 }
+
+pub type PlanHook =
+    Arc<dyn Fn(&mut loadr_config::TestPlan, &Path) -> Result<(), String> + Send + Sync>;
 
 /// TLS settings for the agent → controller channel.
 #[derive(Debug, Clone, Default)]
@@ -380,7 +385,10 @@ fn handle_assignment(
     }
     let loaded = loadr_config::load_str_with_base(yaml, &run_dir, &load_opts)
         .map_err(|e| format!("invalid plan: {e}"))?;
-    let plan = loaded.plan;
+    let mut plan = loaded.plan;
+    if let Some(complete) = &config.deps.complete {
+        complete(&mut plan, &run_dir)?;
+    }
 
     let protocols = (config.deps.protocols)(&plan.defaults.http, &run_dir)?;
     let script = match (&plan.js, &config.deps.script) {

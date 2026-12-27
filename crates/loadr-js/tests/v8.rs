@@ -908,7 +908,10 @@ export default () => [escaped, __VU, __ITER];
     };
     let engine = JsEngine::new(&config, dir.path()).expect("engine");
     assert_eq!(engine.options(), &json!({ "vus": 3, "limit": "0.05" }));
-    assert_eq!(engine.metrics(), [("failures".into(), "rate".into())]);
+    assert_eq!(
+        engine.metrics(),
+        [("failures".into(), ("rate".into(), false))]
+    );
     let mut vu = engine.instantiate().expect("instantiate");
     let result = vu.call_function(&mut MockHost::new(), "default", &[]);
     assert_eq!(result.expect("runs"), json!([true, 7, 3]));

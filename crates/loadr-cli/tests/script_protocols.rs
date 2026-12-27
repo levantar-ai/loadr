@@ -87,14 +87,170 @@ fn library_script() {
 /// Run `script` with `args`: its exit code, and all that it printed.
 fn run(script: &str, dir: &Path, args: &[&str]) -> (Option<i32>, String) {
     std::fs::write(dir.join("test.js"), script).expect("write script");
-    let output = Command::new(env!("CARGO_BIN_EXE_loadr"))
-        .current_dir(dir)
-        .args(["run", "test.js"])
-        .args(args)
-        .output()
-        .expect("run loadr");
+    loadr(dir, &[&["run", "test.js"], args].concat())
+}
+
+fn loadr(dir: &Path, args: &[&str]) -> (Option<i32>, String) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_loadr"));
+    let output = command.current_dir(dir).args(args).output();
+    let output = output.expect("run loadr");
     let text = [output.stdout, output.stderr].concat();
     (output.status.code(), String::from_utf8_lossy(&text).into())
+}
+
+/// An archive has all that its test needs, and runs where nothing else is.
+#[test]
+fn archives_run_elsewhere() {
+    let project = tempfile::tempdir().expect("tmp");
+    let tests = project.path().join("tests");
+    for (path, content) in [
+        ("lib/a.js", "export default 'a';"),
+        ("node_modules/pkg/package.json", r#"{"main": "b.js"}"#),
+        ("node_modules/pkg/b.js", "module.exports = 'b';"),
+        ("tests/data/c.txt", "c"),
+        (
+            "tests/one.proto",
+            r#"syntax = "proto3"; import "two.proto"; service S { rpc D(M) returns (M); }"#,
+        ),
+        ("tests/two.proto", r#"syntax = "proto3"; message M {}"#),
+        ("tests/unused.txt", ""),
+        (
+            "tests/plan.yaml",
+            "scenarios: { s: { vus: 1, iterations: 1, executor: per-vu-iterations, \
+          flow: [ { request: { url: 'http://127.0.0.1:1/', body: { file: data/c.txt } } } ] } }",
+        ),
+        (
+            "tests/t.js",
+            "import a from '../lib/a.js'; import b from 'pkg'; import grpc from 'loadr/grpc';
+            const c = open('./data/c.txt'); const [d] = new grpc.Client().load([], 'one.proto');
+            export const options = { vus: 1, iterations: 1 };
+            export default () => console.log(
+              `got ${a}${b}${c}${d.name} ${__ENV.E} ${__ENV.USED} ${typeof __ENV.PATH}`);
+            export const teardown = () => console.log('torn down');",
+        ),
+    ] {
+        let path = project.path().join(path);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(path, content).expect("write");
+    }
+    let elsewhere = tempfile::tempdir().expect("tmp");
+    let archive = elsewhere.path().join("t.tar");
+    let archive = archive.to_str().expect("UTF-8");
+    let flags = [
+        "--iterations=3",
+        "--no-teardown",
+        "--no-system-env",
+        "--allow-read=..",
+    ];
+    let set = ["-e", "E=e", "-e", "USED=no"];
+    let args = [&["archive", "-O", archive, "t.js"], &flags[..], &set].concat();
+    let (code, text) = loadr(&tests, &args);
+    assert_eq!(code, Some(0), "{text}");
+    let yaml = elsewhere.path().join("plan.tar");
+    let yaml = yaml.to_str().expect("UTF-8");
+    let (code, text) = loadr(&tests, &["archive", "-O", yaml, "plan.yaml"]);
+    assert_eq!(code, Some(0), "{text}");
+
+    let (code, text) = loadr(&tests, &["deps", "--json", "t.js"]);
+    assert!(code == Some(1) && text.contains("--allow-read"), "{text}");
+    std::fs::create_dir(project.path().join(".git")).expect("mkdir");
+    let (code, text) = loadr(&tests, &["deps", "--json", "t.js"]);
+    assert_eq!(code, Some(0), "{text}");
+    let deps: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(deps["files"].as_array().map(Vec::len), Some(7), "{text}");
+    assert_eq!(deps["modules"], serde_json::json!(["loadr/grpc"]));
+
+    project.close().expect("remove");
+    let (code, text) = loadr(elsewhere.path(), &["run", "-e", "USED=yes", "t.tar"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        text.matches("got abcD e yes undefined").count(),
+        3,
+        "{text}"
+    );
+    assert!(!text.contains("torn down"), "{text}");
+    let (code, text) = loadr(elsewhere.path(), &["deps", "plan.tar"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(text, "Files\n  data/c.txt\n  plan.yaml\n");
+
+    let inspect = ["inspect", "--execution-requirements", "t.tar"];
+    let (code, text) = loadr(elsewhere.path(), &inspect);
+    assert_eq!(code, Some(0), "{text}");
+    let options: serde_json::Value = serde_json::from_str(&text).expect("json");
+    assert_eq!(options["iterations"], 3);
+    assert_eq!(options["totalDuration"], "10m30s");
+}
+
+#[test]
+fn new_tests_are_valid() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let files = ["minimal", "protocol", "browser"].map(|name| (format!("{name}.js"), Some(name)));
+    for (file, template) in files.into_iter().chain([("t.yaml".to_string(), None)]) {
+        let template = template.map(|name| format!("--template={name}"));
+        let new = ["new", &file].into_iter().chain(template.as_deref());
+        let (code, text) = loadr(dir.path(), &new.collect::<Vec<_>>());
+        assert_eq!(code, Some(0), "{text}");
+        let (code, text) = loadr(dir.path(), &["validate", &file]);
+        assert!(
+            code == Some(0) && !text.contains("warning"),
+            "{file}: {text}"
+        );
+    }
+}
+
+/// A service is asked once for each secret, again if it fails, and logs hide the answer.
+#[test]
+fn secrets_from_a_service() {
+    use std::io::{Read as _, Write as _};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = server.local_addr().expect("address");
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for stream in server.incoming() {
+            let mut stream = stream.expect("accept");
+            let mut request = [0; 2048];
+            let length = stream.read(&mut request).expect("read");
+            let request = String::from_utf8_lossy(&request[..length]).into_owned();
+            let first = log.lock().expect("lock").is_empty();
+            let authorized = request
+                .to_lowercase()
+                .contains("authorization: bearer t0ken");
+            let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+            log.lock().expect("lock").push(path);
+            let (status, body) = match first || !authorized {
+                true => ("503 Later", ""),
+                false => ("200 OK", r#"{"data": {"value": "hunter2"}}"#),
+            };
+            let length = body.len();
+            let answer = format!(
+                "HTTP/1.1 {status}\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+            );
+            stream.write_all(answer.as_bytes()).expect("write");
+        }
+    });
+    let dir = tempfile::tempdir().expect("tmp");
+    let service = serde_json::json!({
+        "url": format!("http://{address}/v1/{{name}}"), "path": "data.value",
+        "headers": { "Authorization": "Bearer ${env.TOKEN}" },
+    });
+    std::fs::write(dir.path().join("vault.json"), service.to_string()).expect("write");
+    let script = "import secrets from 'loadr/secrets';
+        export default async function () {
+          const vault = await secrets.source('vault');
+          const [a, b] = [await vault.get('db pass'), await secrets.get('direct')];
+          console.log(`got ${a} ${a.length} ${b.length}`);
+        }";
+    let flags = ["--vus=3", "--iterations=3", "--secret=direct=12345"];
+    let flags = [
+        &flags[..],
+        &["-e", "TOKEN=t0ken", "--secrets=vault:vault.json"],
+    ]
+    .concat();
+    let (code, text) = run(script, dir.path(), &flags);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(text.matches("got *** 7 5").count(), 3, "{text}");
+    assert_eq!(*asked.lock().expect("lock"), ["/v1/db%20pass"; 2]);
 }
 
 /// As a company's own authority is, installed on its machines.

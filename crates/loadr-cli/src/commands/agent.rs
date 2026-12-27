@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::color::Colorize as _;
 use clap::Args;
-use owo_colors::OwoColorize;
 
 #[derive(Args)]
 pub struct AgentArgs {
@@ -94,6 +94,7 @@ pub fn execute(args: AgentArgs) -> anyhow::Result<i32> {
             deps: loadr_agent::RunnerDeps {
                 protocols,
                 script: Some(script),
+                complete: Some(Arc::new(add_script_identities)),
             },
         };
 
@@ -113,4 +114,42 @@ pub fn execute(args: AgentArgs) -> anyhow::Result<i32> {
         loadr_agent::Agent::run(config, shutdown).await?;
         Ok(0)
     })
+}
+
+/// Client certificates in a script's `tlsAuth` are not in the plan's text.
+fn add_script_identities(
+    plan: &mut loadr_config::TestPlan,
+    dir: &std::path::Path,
+) -> Result<(), String> {
+    let Some(js) = plan.js.as_ref().filter(|js| js.standalone) else {
+        return Ok(());
+    };
+    let script = loadr_js::JsEngine::new(js, dir).map_err(|e| e.to_string())?;
+    if let Some(own) = script.options().get("tlsAuth") {
+        let options = serde_json::Map::from_iter([("tlsAuth".to_string(), own.clone())]);
+        let (own, _) = loadr_convert::plan_from_options(Some(&options));
+        plan.defaults.http.tls.identities = own.defaults.http.tls.identities;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn agents_take_client_certificates_from_the_script() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("key.pem"), "a key").expect("write");
+        let script = "export const options = { tlsAuth: [
+                        { domains: ['a.test'], cert: 'a certificate', key: open('key.pem') }] };
+                      export default () => {};";
+        std::fs::write(dir.path().join("t.js"), script).expect("write");
+        let plan = "js: { file: t.js, standalone: true }\nscenarios: { s: { executor: shared-iterations, exec: default } }";
+        let mut plan: loadr_config::TestPlan = serde_yaml::from_str(plan).expect("plan");
+        super::add_script_identities(&mut plan, dir.path()).expect("identities");
+        let [identity] = plan.defaults.http.tls.identities.as_slice() else {
+            panic!("{} identities", plan.defaults.http.tls.identities.len());
+        };
+        assert_eq!(identity.key, "a key");
+        assert_eq!(identity.domains, ["a.test"]);
+    }
 }

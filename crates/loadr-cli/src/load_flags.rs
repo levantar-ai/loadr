@@ -198,6 +198,28 @@ impl LoadFlags {
         Ok(options)
     }
 
+    /// How to run it, as script options.
+    pub fn run(&self) -> Map<String, Value> {
+        let segment = self.execution_segment.as_deref();
+        let cuts = self.execution_segment_sequence.as_deref();
+        let all = [
+            ("noSetup", self.no_setup.then_some(true.into())),
+            ("noTeardown", self.no_teardown.then_some(true.into())),
+            ("noThresholds", self.no_thresholds.then_some(true.into())),
+            ("executionSegment", segment.map(Value::from)),
+            ("executionSegmentSequence", cuts.map(Value::from)),
+        ];
+        let given = all
+            .into_iter()
+            .filter_map(|(name, value)| Some((name.to_string(), value?)));
+        given.collect()
+    }
+
+    pub fn is_empty(&self) -> anyhow::Result<bool> {
+        let none = self.load()?.is_empty() && self.settings()?.is_empty() && self.run().is_empty();
+        Ok(none && self.scenario.is_empty())
+    }
+
     /// All other settings, as script options.
     pub fn settings(&self) -> anyhow::Result<Map<String, Value>> {
         let mut options = Map::new();

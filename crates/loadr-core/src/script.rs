@@ -1,6 +1,12 @@
 //! Script engine abstraction. `loadr-js` implements these traits with V8 and QuickJS;
 //! the engine only sees trait objects, keeping the runtime swappable.
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use parking_lot::Mutex;
+
 use crate::error::ScriptError;
 use crate::session::{SessionCommand, SessionEvent};
 
@@ -135,6 +141,11 @@ pub trait ScriptHost {
     /// `__ENV.NAME`.
     fn env_var(&self, name: &str) -> Option<String>;
 
+    /// The names in `__ENV`.
+    fn env_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// `open(path)` — read a data file relative to the test definition.
     fn open_file(&self, path: &str) -> Result<Vec<u8>, String>;
 
@@ -176,8 +187,8 @@ pub trait ScriptHost {
         serde_json::json!({})
     }
     /// A value from the plan's `secrets:`.
-    fn secret(&self, _name: &str) -> Option<String> {
-        None
+    fn secret(&self, _name: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
 
     /// Open a connection, see [`crate::session`]. `tags` go on its samples, and
@@ -294,25 +305,82 @@ pub fn test_file(base_dir: &std::path::Path, path: &str) -> Result<std::path::Pa
         .ok()
         .filter(|url| url.scheme() == "file");
     let path = url.and_then(|url| url.to_file_path().ok());
-    let file = real(&base_dir.join(path.as_deref().unwrap_or(given)))?;
-    let extra = READABLE.get().into_iter().flatten();
-    if !file.starts_with(real(base_dir)?) && !extra.into_iter().any(|dir| file.starts_with(dir)) {
+    let path = path.as_deref().unwrap_or(given);
+    let file = real(&base_dir.join(path))?;
+    let base = real(base_dir)?;
+    if !file.starts_with(&base) && !may_read(&file) {
         return Err(
             "refusing to read outside the test directory (allow more with --allow-read <DIR>)"
                 .to_string(),
         );
     }
+    if file.is_file() {
+        needs_file(&base.join(path));
+    }
     Ok(file)
 }
 
-static READABLE: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+static READABLE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Let scripts also read files below `dirs`. Only the first call in a process counts.
-pub fn allow_reads(dirs: &[std::path::PathBuf]) -> Result<(), String> {
-    let real = |dir: &std::path::PathBuf| {
-        dir.canonicalize()
-            .map_err(|e| format!("--allow-read {}: {e}", dir.display()))
-    };
-    let _ = READABLE.set(dirs.iter().map(real).collect::<Result<_, _>>()?);
+/// Whether [`allow_reads`] covers `file`, a real path.
+pub fn may_read(file: &std::path::Path) -> bool {
+    READABLE.lock().iter().any(|dir| file.starts_with(dir))
+}
+
+/// Let scripts also read and import files below `dirs`.
+pub fn allow_reads(dirs: &[PathBuf]) -> Result<(), String> {
+    for dir in dirs {
+        let real = dir.canonicalize();
+        let real = real.map_err(|e| format!("--allow-read {}: {e}", dir.display()))?;
+        READABLE.lock().push(real);
+    }
     Ok(())
+}
+
+static NEEDED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Remember that the test cannot run without the file at `path`, an absolute path.
+pub fn needs_file(path: &std::path::Path) {
+    use std::path::Component;
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => drop(plain.pop()),
+            part => plain.push(part),
+        }
+    }
+    NEEDED.lock().insert(plain);
+}
+
+/// All that this process has read for its tests: scripts, what they import, and what
+/// they open.
+pub fn needed_files() -> BTreeSet<PathBuf> {
+    NEEDED.lock().clone()
+}
+
+static VISIBLE: OnceLock<HashSet<String>> = OnceLock::new();
+
+/// Leave everything but `names` out of `__ENV`. Only the first call in a process counts.
+pub fn show_only_env(names: impl IntoIterator<Item = String>) {
+    let _ = VISIBLE.set(names.into_iter().collect());
+}
+
+/// Whether scripts may see the environment variable `name`.
+pub fn shows_env(name: &str) -> bool {
+    VISIBLE.get().is_none_or(|names| names.contains(name))
+}
+
+static GIVEN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// Variables for the test alone, which this process and its children do not see.
+pub fn give_env(variables: impl IntoIterator<Item = (String, String)>) {
+    GIVEN.lock().extend(variables);
+}
+
+/// The environment that a test sees, apart from what [`shows_env`] says.
+pub fn env() -> HashMap<String, String> {
+    let mut all: HashMap<_, _> = std::env::vars().collect();
+    all.extend(GIVEN.lock().clone());
+    all
 }

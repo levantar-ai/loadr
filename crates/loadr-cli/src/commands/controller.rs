@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::color::Colorize as _;
 use clap::Args;
-use owo_colors::OwoColorize;
 
 #[derive(Args)]
 pub struct ControllerArgs {
@@ -189,6 +189,12 @@ pub(crate) fn collect_files(
     for scenario in plan.scenarios.values() {
         collect_step_files(&scenario.flow, &mut wanted);
     }
+    let tls = &plan.defaults.http.tls;
+    let own = [&tls.ca_file, &tls.cert_file, &tls.key_file];
+    let by_domain = tls.client_certs.iter();
+    let by_domain = by_domain.flat_map(|cert| [&cert.cert_file, &cert.key_file]);
+    let certs = own.into_iter().flatten().chain(by_domain);
+    wanted.extend(certs.map(|path| path.display().to_string()));
     for rel in wanted {
         // Agents only accept plain relative paths, so drop any leading `./`.
         let rel = rel.trim_start_matches("./");
@@ -403,23 +409,8 @@ impl loadr_plugin_webui::UiBackend for ControllerBackend {
 // Small HTTP client helpers shared with `loadr run --controller`.
 // ---------------------------------------------------------------------------
 
-pub type HttpClient = hyper_util::client::legacy::Client<
-    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-    http_body_util::Full<bytes::Bytes>,
->;
-
-pub fn http_client() -> HttpClient {
-    let connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .build();
-    hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
-        .build(connector)
-}
-
 pub async fn http_json(
-    client: &HttpClient,
+    client: &loadr_outputs::HttpClient,
     method: http::Method,
     url: &str,
     body: Option<&serde_json::Value>,

@@ -1,12 +1,14 @@
 //! End-of-run summary: structured data plus console/JSON renderers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::IsTerminal as _;
 
+use loadr_config::MetricSelector;
 use serde::{Deserialize, Serialize};
 
-use crate::aggregate::{AggValues, Aggregator, Snapshot};
+use crate::aggregate::{AggValues, Aggregator, SeriesSnapshot, Snapshot};
 use crate::metrics::MetricKind;
-use crate::thresholds::ThresholdStatus;
+use crate::thresholds::{CompiledThreshold, ThresholdStatus};
 
 /// Per-check pass/fail counts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +173,41 @@ pub struct Summary {
     /// The figures of each group and scenario.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<SummarySection>,
+    /// Trends that are plain numbers, not times.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub numbers: BTreeSet<String>,
+    /// The metrics that thresholds select by tag, for [`Self::to_script_json`].
+    #[serde(skip)]
+    pub selected: Vec<MetricSummary>,
+    #[serde(skip)]
+    pub no_color: bool,
+}
+
+/// The trends that the plan does not declare as times.
+pub fn number_trends(plan: &loadr_config::TestPlan) -> BTreeSet<String> {
+    let trends = plan
+        .metrics
+        .iter()
+        .filter(|(_, metric)| MetricKind::from(metric.kind) == MetricKind::Trend && !metric.time);
+    trends.map(|(name, _)| name.clone()).collect()
+}
+
+/// The statistics `wanted` of a trend.
+fn chosen_stats(
+    agg: &Aggregator,
+    name: &str,
+    tags: &[(String, String)],
+    values: &AggValues,
+    wanted: &[String],
+) -> Vec<(String, f64)> {
+    let value = |stat: &String| {
+        let value = match loadr_config::parse_agg(stat).ok()? {
+            loadr_config::Agg::Percentile(p) => agg.aggregate_selector_percentile(name, tags, p),
+            stat => values.value_for(&stat, MetricKind::Trend),
+        };
+        Some((stat.clone(), value?))
+    };
+    wanted.iter().filter_map(value).collect()
 }
 
 /// The figures of one group or scenario.
@@ -225,16 +262,7 @@ impl Summary {
         let trend_stats = trends
             .filter(|_| !trend_stats.is_empty())
             .map(|m| {
-                let value = |stat: &String| {
-                    let value = match loadr_config::parse_agg(stat).ok()? {
-                        loadr_config::Agg::Percentile(p) => {
-                            agg.aggregate_selector_percentile(&m.metric, &[], p)
-                        }
-                        stat => m.agg.value_for(&stat, m.kind),
-                    };
-                    Some((stat.clone(), value?))
-                };
-                let values = trend_stats.iter().filter_map(value).collect();
+                let values = chosen_stats(agg, &m.metric, &[], &m.agg, trend_stats);
                 (m.metric.clone(), values)
             })
             .collect();
@@ -261,6 +289,49 @@ impl Summary {
             trend_stats,
             time_unit: None,
             sections: Vec::new(),
+            numbers: BTreeSet::new(),
+            selected: Vec::new(),
+            no_color: false,
+        }
+    }
+
+    /// Add the metrics that `thresholds` select by tag, with those that never had a
+    /// value, and the requests that went as expected.
+    pub fn select(
+        &mut self,
+        thresholds: &[CompiledThreshold],
+        agg: &Aggregator,
+        trend_stats: &[String],
+    ) {
+        let expected = MetricSelector {
+            metric: "http_req_duration".to_string(),
+            tags: vec![("expected_response".to_string(), "true".to_string())],
+        };
+        let selectors = thresholds.iter().map(|t| (&t.selector, t.empty));
+        for (selector, empty) in selectors.chain([(&expected, None)]) {
+            let name = selector.to_string();
+            let mut known = self.metrics.iter().chain(&self.selected);
+            if known.any(|m| m.metric == name) {
+                continue;
+            }
+            let found = agg.aggregate_selector(&selector.metric, &selector.tags);
+            let empty = empty.map(|kind| (kind, AggValues::default()));
+            let Some((kind, values)) = found.or(empty) else {
+                continue;
+            };
+            if kind == MetricKind::Trend && !trend_stats.is_empty() {
+                let (metric, tags) = (&selector.metric, &selector.tags);
+                let stats = match values.count {
+                    0 => trend_stats.iter().map(|stat| (stat.clone(), 0.0)).collect(),
+                    _ => chosen_stats(agg, metric, tags, &values, trend_stats),
+                };
+                self.trend_stats.insert(name.clone(), stats);
+            }
+            self.selected.push(MetricSummary {
+                metric: name,
+                kind,
+                agg: values,
+            });
         }
     }
 
@@ -305,36 +376,40 @@ impl Summary {
     pub fn to_script_json(&self, setup_data: serde_json::Value) -> serde_json::Value {
         use serde_json::json;
         let mut metrics = serde_json::Map::new();
-        for m in &self.metrics {
+        for m in self.metrics.iter().chain(&self.selected) {
             let a = &m.agg;
             let passes = a.sum as u64;
+            let z = |value: Option<f64>| value.unwrap_or(0.0);
             let (kind, values) = match m.kind {
                 MetricKind::Trend => (
                     "trend",
                     json!({
-                        "avg": a.avg, "min": a.min, "med": a.med, "max": a.max,
-                        "p(90)": a.p90, "p(95)": a.p95, "p(99)": a.p99,
-                        "p(99.9)": a.p999, "count": a.count,
+                        "avg": z(a.avg), "min": z(a.min), "med": z(a.med), "max": z(a.max),
+                        "p(90)": z(a.p90), "p(95)": z(a.p95), "p(99)": z(a.p99),
+                        "p(99.9)": z(a.p999), "count": a.count,
                     }),
                 ),
-                MetricKind::Counter => ("counter", json!({ "count": a.sum, "rate": a.per_second })),
+                MetricKind::Counter => (
+                    "counter",
+                    json!({ "count": a.sum, "rate": z(a.per_second) }),
+                ),
                 MetricKind::Rate => (
                     "rate",
                     json!({
-                        "rate": a.rate.unwrap_or(0.0),
+                        "rate": z(a.rate),
                         "passes": passes,
                         "fails": a.count.saturating_sub(passes),
                     }),
                 ),
                 MetricKind::Gauge => (
                     "gauge",
-                    json!({ "value": a.last, "min": a.min, "max": a.max }),
+                    json!({ "value": z(a.last), "min": z(a.min), "max": z(a.max) }),
                 ),
             };
-            let contains = match m.metric.as_str() {
-                "data_sent" | "data_received" => "data",
-                name if name.starts_with("http_req_") && kind == "trend" => "time",
-                "iteration_duration" => "time",
+            let name = m.metric.split('{').next().unwrap_or_default();
+            let contains = match (kind, name) {
+                ("trend", name) if !self.is_number(name) => "time",
+                (_, "data_sent" | "data_received") => "data",
                 _ => "default",
             };
             let mut metric = json!({ "type": kind, "contains": contains, "values": values });
@@ -356,35 +431,59 @@ impl Summary {
             }
             metrics.insert(m.metric.clone(), metric);
         }
-        let checks: Vec<_> = self
-            .checks
-            .iter()
-            .map(|c| {
-                json!({
-                    "name": c.name, "path": format!("::{}", c.name), "id": c.name,
-                    "passes": c.passes, "fails": c.fails,
-                })
-            })
-            .collect();
         let shown = match self.trend_stats.values().next() {
             Some(chosen) => chosen.iter().map(|(stat, _)| stat.as_str()).collect(),
             None => vec!["avg", "min", "med", "max", "p(90)", "p(95)"],
         };
         json!({
             "metrics": metrics,
-            "root_group": { "name": "", "path": "", "id": "", "groups": [], "checks": checks },
+            "root_group": self.group("", ""),
             "options": {
                 "summaryTrendStats": shown,
                 "summaryTimeUnit": self.time_unit.map_or("", |unit| unit.name()),
-                "noColor": false,
+                "noColor": self.no_color,
             },
             "state": {
-                "isStdOutTTY": false,
-                "isStdErrTTY": false,
+                "isStdOutTTY": std::io::stdout().is_terminal(),
+                "isStdErrTTY": std::io::stderr().is_terminal(),
                 "testRunDurationMs": self.duration_secs * 1000.0,
             },
             "setup_data": setup_data,
         })
+    }
+
+    /// The group at `path` with its checks and the groups in it.
+    fn group(&self, name: &str, path: &str) -> serde_json::Value {
+        use serde_json::json;
+        let series = &self.snapshot.series;
+        let place = |s: &SeriesSnapshot| s.tags.get("group").cloned().unwrap_or_default();
+        let checks = check_summaries(series.iter().filter(|s| place(s) == path));
+        let checks = checks.into_iter().map(|c| {
+            let path = format!("{path}::{}", c.name);
+            json!({
+                "name": c.name, "path": path, "id": path,
+                "passes": c.passes, "fails": c.fails,
+            })
+        });
+        let within = format!("{path}::");
+        let names = series.iter().filter_map(|s| {
+            let place = place(s);
+            let below = place.strip_prefix(&within)?.split("::").next()?;
+            Some(below.to_string())
+        });
+        let names: BTreeSet<String> = names.collect();
+        let groups = names.iter();
+        let groups = groups.map(|name| self.group(name, &format!("{within}{name}")));
+        json!({
+            "name": name, "path": path, "id": path,
+            "groups": groups.collect::<Vec<_>>(), "checks": checks.collect::<Vec<_>>(),
+        })
+    }
+
+    /// Whether the trend `name` is a plain number, not a time.
+    fn is_number(&self, name: &str) -> bool {
+        let mut builtin = crate::metrics::BUILTIN_METRIC_DEFS.iter();
+        self.numbers.contains(name) || builtin.any(|(known, _, time)| *known == name && !time)
     }
 
     /// Console summary rendering (plain text; the CLI adds color).
@@ -475,10 +574,7 @@ impl Summary {
                 continue;
             }
             let number = |v: Option<f64>| v.map_or("-".to_string(), fmt_num);
-            let builtin = crate::metrics::BUILTIN_METRIC_DEFS;
-            let is_score = builtin
-                .iter()
-                .any(|(name, _, time)| *name == m.metric && !time);
+            let is_score = self.is_number(&m.metric);
             let fmt = |v| {
                 if is_score {
                     number(v)
@@ -957,5 +1053,81 @@ mod tests {
         assert_eq!(back.timeline.len(), 1);
         assert_eq!(back.timeline[0].rps, 10.0);
         assert_eq!(back.timeline[0].latency_p99, None);
+    }
+
+    /// What scripts read: groups in groups, metrics by tag and those without a value.
+    #[test]
+    fn script_data_has_groups_and_selected_metrics() {
+        let mut agg = Aggregator::new();
+        let mut record = |metric: &str, kind, value, tags: &[(&str, &str)]| {
+            let tags = tags.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            agg.record(&Sample {
+                metric: Arc::from(metric),
+                kind,
+                value,
+                tags: Arc::new(tags.collect::<Tags>()),
+                timestamp_ms: now_millis(),
+            });
+        };
+        let (rate, trend) = (MetricKind::Rate, MetricKind::Trend);
+        record("checks", rate, 1.0, &[("check", "a")]);
+        record("checks", rate, 0.0, &[("check", "a"), ("group", "::x::y")]);
+        record("group_duration", trend, 2.0, &[("group", "::empty")]);
+        record("size", trend, 5.0, &[("kind", "big")]);
+        record("size", trend, 1.0, &[]);
+        let plan: loadr_config::TestPlan = serde_yaml::from_str(
+            "js: { standalone: true }
+metrics: { size: { kind: trend }, late: { kind: trend, time: true } }
+thresholds:
+  'size{kind:big}': ['max<9']
+  'late': ['avg<1', 'avg>1']
+  'http_reqs{x:y}': ['rate>1']
+  'http_req_failed': ['rate>1']
+",
+        )
+        .expect("plan");
+        let mut thresholds = crate::thresholds::compile_thresholds(&plan.thresholds).expect("ok");
+        crate::thresholds::count_nothing_as_zero(&mut thresholds, &plan);
+        let statuses = crate::thresholds::evaluate_final(&thresholds, &agg);
+        let passed: Vec<bool> = statuses.iter().map(|status| status.passed).collect();
+        assert_eq!(passed, [true, true, false, false, true]);
+
+        let wanted = ["max".to_string(), "p(50)".to_string()];
+        let none = (Vec::new(), None, Vec::new());
+        let mut summary = Summary::build(
+            None,
+            String::new(),
+            0,
+            none.0,
+            &mut agg,
+            statuses,
+            none.1,
+            none.2,
+            &wanted,
+        );
+        summary.numbers = number_trends(&plan);
+        summary.select(&thresholds, &agg, &wanted);
+        assert!(summary.render_console().contains("max=5 p(50)="));
+        let data = summary.to_script_json(serde_json::Value::Null);
+        let big = &data["metrics"]["size{kind:big}"];
+        assert_eq!(
+            (&big["contains"], &big["values"]["max"]),
+            (&"default".into(), &5.0.into())
+        );
+        assert_eq!(big["thresholds"]["max<9"]["ok"], true);
+        let late = &data["metrics"]["late"];
+        assert_eq!(
+            (&late["contains"], &late["values"]["max"]),
+            (&"time".into(), &0.0.into())
+        );
+        assert_eq!(data["metrics"]["http_reqs{x:y}"]["values"]["rate"], 0.0);
+        let root = &data["root_group"];
+        assert_eq!(root["checks"][0]["passes"], 1);
+        assert_eq!(root["groups"][0]["name"], "empty");
+        let inner = &root["groups"][1]["groups"][0];
+        assert_eq!(
+            (&inner["path"], &inner["checks"][0]["fails"]),
+            (&"::x::y".into(), &1.into())
+        );
     }
 }

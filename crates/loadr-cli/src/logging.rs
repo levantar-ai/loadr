@@ -146,7 +146,7 @@ fn push(
         .enable_all()
         .build();
     let Ok(runtime) = runtime else { return };
-    let client = crate::commands::controller::http_client();
+    let client = loadr_outputs::http_client();
     let mut told = false;
     while let Ok(first) = lines.recv() {
         let until = std::time::Instant::now() + Duration::from_secs(1);

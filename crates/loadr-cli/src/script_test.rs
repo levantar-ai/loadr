@@ -71,7 +71,7 @@ pub fn load(
             path.display()
         );
     }
-    for (name, kind) in script.metrics() {
+    for (name, (kind, time)) in script.metrics() {
         let kind = match kind.as_str() {
             "counter" => MetricKindSpec::Counter,
             "gauge" => MetricKindSpec::Gauge,
@@ -81,7 +81,7 @@ pub fn load(
         let metric = CustomMetric {
             kind,
             description: None,
-            time: false,
+            time,
         };
         plan.metrics.insert(name, metric);
     }

@@ -79,6 +79,36 @@ pub fn imported_files(
     Ok(files)
 }
 
+/// `files` as [`imported_files`] gives them.
+pub fn shipped(
+    base_dir: &Path,
+    files: impl IntoIterator<Item = PathBuf>,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let base = base_dir.canonicalize();
+    let base = base.map_err(|e| format!("cannot open {}: {e}", base_dir.display()))?;
+    let mut all = BTreeMap::new();
+    for path in files {
+        // Above the test they are only looked at.
+        let manifest = path.ends_with("package.json") && shipped_path(&base, &path).is_none();
+        if !manifest {
+            add(&mut all, &base, &path, read(&path)?)?;
+        }
+    }
+    Ok(all)
+}
+
+/// The modules of loadr itself that `script` imports.
+pub fn builtin_imports(script: &str) -> Vec<String> {
+    let names = IMPORT
+        .captures_iter(script)
+        .map(|found| found[2].to_string());
+    let builtin = |name: &String| {
+        modules::builtin_source(name).is_some()
+            || modules::builtin_source(name.split('/').next().unwrap_or_default()).is_some()
+    };
+    names.filter(builtin).collect()
+}
+
 fn read(path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }

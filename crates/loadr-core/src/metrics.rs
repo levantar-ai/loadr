@@ -72,6 +72,7 @@ pub const BUILTIN_METRIC_DEFS: &[(&str, MetricKind, bool)] = &[
     ("iterations", MetricKind::Counter, false),
     ("iteration_duration", MetricKind::Trend, true),
     ("dropped_iterations", MetricKind::Counter, false),
+    ("group_duration", MetricKind::Trend, true),
     ("vus", MetricKind::Gauge, false),
     ("vus_max", MetricKind::Gauge, false),
     ("checks", MetricKind::Rate, false),

@@ -20,7 +20,9 @@ use crate::output::Output;
 use crate::protocol::ProtocolRegistry;
 use crate::script::ScriptEngine;
 use crate::summary::{Summary, TimelinePoint, MARKED_FAILED};
-use crate::thresholds::{compile_thresholds, evaluate_all, CompiledThreshold, ThresholdStatus};
+use crate::thresholds::{
+    compile_thresholds, evaluate_all, evaluate_final, CompiledThreshold, ThresholdStatus,
+};
 use crate::vu::{RunContext, SystemTags, VuContext};
 
 /// Run status for live consumers.
@@ -51,6 +53,12 @@ pub struct EngineOptions {
     /// Extra tags on every sample (e.g. `instance` in distributed mode).
     pub extra_tags: Tags,
     pub snapshot_interval: Duration,
+    /// Where to report every iteration that ends.
+    pub spans: Option<mpsc::Sender<crate::output::IterationSpan>>,
+    /// Told to `handleSummary()`.
+    pub no_color: bool,
+    /// Services to ask for secrets that the plan does not have, by their source's name.
+    pub secret_services: Vec<(String, crate::vu::SecretLookup)>,
 }
 
 impl Default for EngineOptions {
@@ -67,6 +75,9 @@ impl Default for EngineOptions {
             summary_sections: false,
             extra_tags: Tags::new(),
             snapshot_interval: Duration::from_secs(1),
+            spans: None,
+            no_color: false,
+            secret_services: Vec::new(),
         }
     }
 }
@@ -188,6 +199,9 @@ pub struct Engine {
     handle: RunHandle,
     snapshots_tx: watch::Sender<Arc<Snapshot>>,
     thresholds_tx: watch::Sender<Arc<Vec<ThresholdStatus>>>,
+    /// Trends that are no times.
+    numbers: std::collections::BTreeSet<String>,
+    no_color: bool,
     status_tx: watch::Sender<RunStatus>,
     external_targets: HashMap<String, watch::Receiver<u64>>,
 }
@@ -204,7 +218,7 @@ impl Engine {
             plan.defaults.tags.insert(k.clone(), v.clone());
         }
 
-        let env: HashMap<String, String> = std::env::vars().collect();
+        let env = crate::script::env();
 
         // Static interpolation of variables (env-only references).
         let mut variables = serde_json::Map::new();
@@ -271,9 +285,14 @@ impl Engine {
         });
 
         let _ = run_ctx.counts.options.set(script_options(&plan));
+        let _ = run_ctx.counts.services.sources.set(opts.secret_services);
+        if let Some(spans) = opts.spans {
+            let _ = run_ctx.counts.spans.set(spans);
+        }
 
         // Thresholds.
-        let thresholds = compile_thresholds(&plan.thresholds).map_err(EngineError::Config)?;
+        let mut thresholds = compile_thresholds(&plan.thresholds).map_err(EngineError::Config)?;
+        crate::thresholds::count_nothing_as_zero(&mut thresholds, &plan);
 
         let needed = thresholds.iter().flat_map(|t| t.selector.tags.iter());
         let needed: Vec<&str> = needed.map(|(name, _)| name.as_str()).collect();
@@ -373,6 +392,8 @@ impl Engine {
             handle,
             snapshots_tx,
             thresholds_tx,
+            numbers: crate::summary::number_trends(&plan),
+            no_color: opts.no_color,
             status_tx,
             external_targets,
         })
@@ -627,7 +648,7 @@ impl Engine {
         gauge_task.1.cancel();
         let _ = gauge_task.0.await;
         drop(bus);
-        let (mut aggregator, mut outputs, threshold_statuses, timeline) = agg_task
+        let (mut aggregator, mut outputs, (thresholds, threshold_statuses), timeline) = agg_task
             .await
             .map_err(|e| EngineError::Other(format!("aggregator task panicked: {e}")))?;
 
@@ -643,6 +664,7 @@ impl Engine {
             &self.summary_trend_stats,
         );
         summary.time_unit = self.summary_time_unit;
+        summary.numbers = self.numbers;
         if self.summary_sections {
             summary.add_sections(&mut aggregator);
         }
@@ -670,6 +692,8 @@ impl Engine {
                         );
                         let data = if self.standalone {
                             let setup_data = self.run_ctx.setup_data.read().clone();
+                            summary.no_color = self.no_color;
+                            summary.select(&thresholds, &aggregator, &self.summary_trend_stats);
                             summary.to_script_json(setup_data)
                         } else {
                             summary.to_json()
@@ -698,10 +722,10 @@ impl Engine {
                                 custom_summary =
                                     Some(serde_json::to_string_pretty(&other).unwrap_or_default())
                             }
-                            Err(e) => tracing::warn!(error = %e, "handleSummary() failed"),
+                            Err(e) => tracing::error!(error = %e, "handleSummary() failed"),
                         }
                     }
-                    Err(e) => tracing::warn!(error = %e, "could not run handleSummary()"),
+                    Err(e) => tracing::error!(error = %e, "could not run handleSummary()"),
                 }
             }
         }
@@ -805,7 +829,7 @@ async fn aggregator_loop(
 ) -> (
     Aggregator,
     Vec<Box<dyn Output>>,
-    Vec<ThresholdStatus>,
+    (Vec<CompiledThreshold>, Vec<ThresholdStatus>),
     Vec<TimelinePoint>,
 ) {
     let mut agg = Aggregator::new();
@@ -866,7 +890,7 @@ async fn aggregator_loop(
         }
     }
     // Final threshold evaluation over the complete data.
-    let (statuses, _) = evaluate_all(&thresholds, &agg, agg.elapsed());
+    let statuses = evaluate_final(&thresholds, &agg);
     let _ = thresholds_tx.send(Arc::new(statuses.clone()));
     let last_statuses = statuses;
     let final_snapshot = Arc::new(agg.snapshot());
@@ -882,10 +906,11 @@ async fn aggregator_loop(
         timeline.push(TimelinePoint::from_snapshot(&final_snapshot));
     }
     let _ = snapshots_tx.send(final_snapshot);
-    (agg, outputs, last_statuses, timeline)
+    (agg, outputs, (thresholds, last_statuses), timeline)
 }
 
-fn resolve_static_value(
+/// `value` with every `${env.NAME}` in it replaced.
+pub fn resolve_static_value(
     value: &serde_json::Value,
     env: &HashMap<String, String>,
 ) -> Result<serde_json::Value, String> {

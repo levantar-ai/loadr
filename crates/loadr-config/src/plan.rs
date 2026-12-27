@@ -667,6 +667,38 @@ impl ExecutorSpec {
     }
 }
 
+impl TestPlan {
+    /// How long the test runs at most, `None` if there is no limit, and how many VUs it
+    /// needs at once.
+    pub fn requirements(&self) -> Result<(Option<std::time::Duration>, u64), String> {
+        let graceful = Dur::from_secs(30);
+        let mut times = Vec::new();
+        for (name, scenario) in &self.scenarios {
+            let spec = scenario.executor_spec();
+            let spec = spec.map_err(|e| format!("scenario `{name}`: {e}"))?;
+            let start = scenario.start_time.unwrap_or(Dur::ZERO).as_duration();
+            let mut end = spec.scheduled_duration().map(|time| start + time);
+            if !matches!(spec, ExecutorSpec::ExternallyControlled { .. }) {
+                let stop = scenario.graceful_stop.unwrap_or(graceful).as_duration();
+                end = end.map(|end| end + stop);
+            }
+            times.push((start, end, spec.peak_vus()));
+        }
+        let longest = times.iter().map(|(_, end, _)| *end);
+        let longest = longest.collect::<Option<Vec<_>>>();
+        let longest = longest.map(|ends| ends.into_iter().max().unwrap_or_default());
+        // The number only grows when a scenario starts.
+        let at = |now| {
+            let running = times
+                .iter()
+                .filter(|(start, end, _)| *start <= now && end.is_none_or(|end| end > now));
+            running.map(|(_, _, vus)| vus).sum()
+        };
+        let most = times.iter().map(|(start, ..)| at(*start)).max();
+        Ok((longest, most.unwrap_or(0)))
+    }
+}
+
 impl Scenario {
     /// Validate executor parameters and produce the strict spec.
     pub fn executor_spec(&self) -> Result<ExecutorSpec, String> {
@@ -2592,5 +2624,25 @@ flow:
         let c: Condition =
             serde_yaml::from_str("{ type: duration, max: 500ms, name: fast }").unwrap();
         assert_eq!(c.display_name(), "fast");
+    }
+
+    #[test]
+    fn requirements_count_scenarios_that_overlap() {
+        let needs = |scenarios: &str| {
+            let plan: TestPlan = serde_yaml::from_str(scenarios).expect("plan");
+            let (time, vus) = plan.requirements().expect("requirements");
+            (time.map(|time| time.as_secs()), vus)
+        };
+        let first = "{ executor: constant-vus, vus: 5, duration: 60s, graceful_stop: 10s }";
+        let second = |start: &str| {
+            format!(
+                "scenarios: {{ a: {first}, b: {{ executor: ramping-vus, start_time: {start}, \
+                 start_vus: 1, stages: [{{ duration: 10s, target: 7 }}] }} }}"
+            )
+        };
+        assert_eq!(needs(&second("69s")), (Some(109), 12));
+        assert_eq!(needs(&second("70s")), (Some(110), 7));
+        let open = "scenarios: { a: { executor: externally-controlled, max_vus: 3 } }";
+        assert_eq!(needs(open), (None, 3));
     }
 }

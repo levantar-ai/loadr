@@ -20,6 +20,7 @@ mod globals;
 mod host_bridge;
 mod modules;
 mod node_resolve;
+mod protos;
 mod remote;
 mod ship;
 mod signing;
@@ -47,7 +48,8 @@ use rquickjs::{
 use host_bridge::HostCell;
 
 pub use devtools::{DevTools, Inspector, Profile};
-pub use ship::imported_files;
+pub use remote::{fetched, provide};
+pub use ship::{builtin_imports, imported_files, shipped};
 
 /// JS prelude evaluated in every context before the user module.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -159,9 +161,9 @@ impl JsEngine {
         &self.options
     }
 
-    /// Name and kind (`counter`, `gauge`, `rate` or `trend`) of every metric
-    /// the script creates at its top level.
-    pub fn metrics(&self) -> Vec<(String, String)> {
+    /// Every metric that the script creates at its top level, with its kind (`counter`,
+    /// `gauge`, `rate` or `trend`) and whether its values are times.
+    pub fn metrics(&self) -> Vec<(String, (String, bool))> {
         self.resolver.metrics.lock().clone().into_iter().collect()
     }
 
@@ -295,6 +297,9 @@ fn load_source(config: &JsConfig, base_dir: &Path) -> Result<(String, String), S
                 path.display()
             ))
         })?;
+        if let Ok(path) = path.canonicalize() {
+            loadr_core::script::needs_file(&path);
+        }
         let name = file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())

@@ -27,6 +27,8 @@ rand = { workspace = true }
 uuid = { workspace = true }
 parking_lot = { workspace = true }
 regex = { workspace = true }
+protox = { workspace = true }
+prost-reflect = { workspace = true }
 url = { workspace = true }
 swc_ts_fast_strip = { workspace = true }
 tungstenite = { workspace = true }

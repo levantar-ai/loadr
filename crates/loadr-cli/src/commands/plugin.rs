@@ -14,9 +14,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::color::Colorize as _;
 use clap::Subcommand;
 use loadr_plugin_api::{host_target, index_url, Fetcher as _, PluginIndex};
-use owo_colors::OwoColorize;
 
 use super::download::{resolve_github, HttpFetcher};
 

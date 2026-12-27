@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures::Stream;
-use loadr_core::thresholds::{compile_thresholds, evaluate_all, CompiledThreshold};
+use loadr_core::thresholds::{compile_thresholds, evaluate_all, evaluate_final, CompiledThreshold};
 use loadr_core::{Aggregator, MetricsDelta, Snapshot, Summary, ThresholdStatus, TimelinePoint};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
@@ -177,6 +177,8 @@ struct ControllerRun {
     scenarios: Vec<String>,
     thresholds: Vec<CompiledThreshold>,
     summary_trend_stats: Vec<String>,
+    /// Trends that are no times.
+    numbers: std::collections::BTreeSet<String>,
     on_agent_loss: OnAgentLoss,
     /// Agent ids in partition order.
     assigned: Vec<String>,
@@ -357,7 +359,7 @@ impl Inner {
         }
         *run.finished_ms.lock() = Some(now_unix_ms());
         let mut agg = run.agg.lock();
-        let (statuses, _) = evaluate_all(&run.thresholds, &agg, agg.elapsed());
+        let statuses = evaluate_final(&run.thresholds, &agg);
         let snapshot = Arc::new(agg.snapshot());
         drop(agg);
         *run.threshold_statuses.lock() = statuses;
@@ -696,7 +698,9 @@ impl ControllerHandle {
         for (path, _) in &opts.files {
             crate::agent::validate_data_file_path(path)?;
         }
-        let thresholds = compile_thresholds(&loaded.plan.thresholds).map_err(AgentError::Config)?;
+        let thresholds = compile_thresholds(&loaded.plan.thresholds);
+        let mut thresholds = thresholds.map_err(AgentError::Config)?;
+        loadr_core::thresholds::count_nothing_as_zero(&mut thresholds, &loaded.plan);
         let scenarios: Vec<String> = loaded.plan.scenarios.keys().cloned().collect();
         let name = opts.name.clone().or_else(|| loaded.plan.name.clone());
 
@@ -727,6 +731,7 @@ impl ControllerHandle {
             scenarios,
             thresholds,
             summary_trend_stats: loaded.plan.summary_trend_stats.clone(),
+            numbers: loadr_core::summary::number_trends(&loaded.plan),
             on_agent_loss: opts.on_agent_loss,
             assigned: selected.iter().map(|(id, _)| id.clone()).collect(),
             state: Mutex::new(RunState::Pending),
@@ -932,7 +937,7 @@ impl ControllerHandle {
         let aborted = run.abort_reason.lock().clone();
         let timeline = run.timeline.lock().clone();
         let mut agg = run.agg.lock();
-        Some(Summary::build(
+        let mut summary = Summary::build(
             run.name.clone(),
             run.run_id.clone(),
             run.started_ms,
@@ -942,7 +947,9 @@ impl ControllerHandle {
             aborted,
             timeline,
             &run.summary_trend_stats,
-        ))
+        );
+        summary.numbers = run.numbers.clone();
+        Some(summary)
     }
 
     /// Stop the listener and all background tasks.

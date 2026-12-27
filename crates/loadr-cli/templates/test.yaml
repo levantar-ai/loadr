@@ -1,0 +1,19 @@
+name: my test
+defaults:
+  http:
+    base_url: http://localhost:8080
+scenarios:
+  main:
+    executor: constant-vus
+    vus: 5
+    duration: 30s
+    flow:
+      - request:
+          name: front page
+          url: /
+          assert:
+            - { type: status, equals: 200 }
+      - think_time: { type: constant, duration: 1s }
+thresholds:
+  http_req_failed: ["rate<0.01"]
+  http_req_duration: ["p(95)<500"]

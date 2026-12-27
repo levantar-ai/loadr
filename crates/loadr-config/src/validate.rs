@@ -30,6 +30,7 @@ pub const BUILTIN_METRICS: &[&str] = &[
     "iterations",
     "iteration_duration",
     "dropped_iterations",
+    "group_duration",
     "vus",
     "vus_max",
     "checks",

@@ -147,7 +147,6 @@ rust-embed = "8"
 
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4"
-owo-colors = { version = "4", features = ["supports-colors"] }
 indicatif = "0.18"
 
 hdrhistogram = { version = "7", features = ["serialization"] }

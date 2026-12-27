@@ -71,6 +71,7 @@ fn mock_deps() -> RunnerDeps {
             Ok(registry)
         }),
         script: None,
+        complete: None,
     }
 }
 

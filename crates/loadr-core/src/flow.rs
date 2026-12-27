@@ -36,6 +36,28 @@ pub enum IterationOutcome {
     AbortTest(String),
 }
 
+/// Report the iteration that `vu` has just ended to whoever traces the run.
+fn trace(vu: &mut VuContext, duration: Duration, interrupted: bool) {
+    let Some(spans) = vu.run.counts.spans.get() else {
+        return;
+    };
+    let error = vu.failure.take().or_else(|| vu.abort.clone());
+    let span = crate::output::IterationSpan {
+        scenario: vu.scenario.clone(),
+        vu: vu.vu_id,
+        iteration: vu.iteration.saturating_sub(1),
+        scenario_iteration: vu.scenario_iteration,
+        end_ms: crate::metrics::now_millis(),
+        duration,
+        error,
+        interrupted,
+    };
+    if spans.try_send(span).is_err() {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| tracing::warn!("iterations end faster than their traces can be sent"));
+    }
+}
+
 /// A compiled scenario: templates parsed, regexes compiled, files loaded.
 pub struct ScenarioProgram {
     pub name: Arc<str>,
@@ -620,6 +642,7 @@ impl FlowRunner {
             vu.cookies.clear();
         }
         let started = Instant::now();
+        vu.failure = None;
         let mut outcome = self.run_steps(&self.program.steps, vu, script).await;
 
         if matches!(outcome, IterationOutcome::Completed) {
@@ -641,6 +664,7 @@ impl FlowRunner {
                         // Cut short by the end of the test, so it does not count.
                         let interrupted = &vu.run.counts.interrupted;
                         interrupted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        trace(vu, started.elapsed(), true);
                         return IterationOutcome::StopVu;
                     }
                     if let (Err(e), None) = (result, &vu.abort) {
@@ -652,6 +676,7 @@ impl FlowRunner {
                             vu.metrics.rate(&self.builtins.http_req_failed, true, &tags);
                         }
                         self.record_exception(vu, "exec", &e.to_string());
+                        vu.failure = Some(e.to_string());
                     }
                 } else {
                     outcome = IterationOutcome::AbortTest(format!(
@@ -671,6 +696,7 @@ impl FlowRunner {
             started.elapsed().as_secs_f64() * 1000.0,
             &tags,
         );
+        trace(vu, started.elapsed(), false);
         if vu.abort.is_none() && matches!(outcome, IterationOutcome::Completed) {
             let rest = self
                 .program
@@ -761,9 +787,9 @@ impl FlowRunner {
                         }
                     }
                     CompiledStep::Group { name, steps } => {
-                        vu.groups.push(name.clone());
+                        let entered = vu.enter_group(name.clone());
                         let outcome = self.run_steps(steps, vu, script).await;
-                        vu.groups.pop();
+                        vu.leave_group(entered);
                         if outcome != IterationOutcome::Completed {
                             return outcome;
                         }
@@ -2731,6 +2757,7 @@ impl ScriptHost for HostBridge<'_> {
     fn fail_test(&mut self, reason: &str) {
         let mut failed = self.vu.run.counts.failed.lock();
         failed.get_or_insert_with(|| reason.to_string());
+        self.vu.failure = Some(reason.to_string());
     }
 
     fn test_options(&self) -> serde_json::Value {
@@ -2738,8 +2765,8 @@ impl ScriptHost for HostBridge<'_> {
         options.cloned().unwrap_or_else(|| serde_json::json!({}))
     }
 
-    fn secret(&self, name: &str) -> Option<String> {
-        self.vu.run.secrets.get(name).cloned()
+    fn secret(&self, name: &str) -> Result<Option<String>, String> {
+        self.vu.run.secret(name)
     }
 
     fn session_open(
@@ -2902,11 +2929,14 @@ impl ScriptHost for HostBridge<'_> {
     }
 
     fn group_push(&mut self, name: &str) {
-        self.vu.groups.push(name.to_string());
+        let entered = self.vu.enter_group(name.to_string());
+        self.vu.group_starts.push(entered);
     }
 
     fn group_pop(&mut self) {
-        self.vu.groups.pop();
+        if let Some(entered) = self.vu.group_starts.pop() {
+            self.vu.leave_group(entered);
+        }
     }
 
     fn log(&mut self, level: ScriptLogLevel, message: &str) {
@@ -2928,7 +2958,14 @@ impl ScriptHost for HostBridge<'_> {
     }
 
     fn env_var(&self, name: &str) -> Option<String> {
-        self.vu.env_var(name).cloned()
+        self.vu.script_env(name).cloned()
+    }
+
+    fn env_names(&self) -> Vec<String> {
+        let all = self.vu.env.keys().chain(self.vu.run.env.keys());
+        all.filter(|name| self.vu.script_env(name).is_some())
+            .cloned()
+            .collect()
     }
 
     fn save_image(&self, path: &str, data: &[u8]) -> Result<(), String> {

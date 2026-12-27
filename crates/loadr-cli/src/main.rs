@@ -1,5 +1,6 @@
 //! The `loadr` binary.
 
+mod color;
 mod commands;
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
 mod glibc;
@@ -9,6 +10,7 @@ mod output_flag;
 mod progress;
 mod report_html;
 mod script_test;
+mod secrets;
 
 use clap::{Parser, Subcommand};
 
@@ -61,6 +63,14 @@ struct Cli {
 enum Command {
     /// Run a test (standalone, or submit to a controller)
     Run(Box<commands::run::RunArgs>),
+    /// Write a first test to start from
+    New(commands::new::NewArgs),
+    /// Pack a test and all the files it needs into one file, to run anywhere
+    Archive(Box<commands::archive::ArchiveArgs>),
+    /// List the files and modules that a test needs
+    Deps(Box<commands::archive::DepsArgs>),
+    /// Print a script's options, or a YAML test with its defaults, as JSON
+    Inspect(Box<commands::archive::InspectArgs>),
     /// Validate test files and print diagnostics
     Validate(commands::validate::ValidateArgs),
     /// Convert tests of other tools, HAR and access-log files to loadr YAML
@@ -106,9 +116,7 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let color = !cli.no_color && std::env::var_os("NO_COLOR").is_none();
-    if !color {
-        owo_colors::set_override(false);
-    }
+    color::set(color);
     let filter = match (cli.quiet, cli.verbose) {
         (q, _) if q > 0 => "error",
         (_, 0) => "warn,loadr=info",
@@ -154,6 +162,10 @@ fn raise_open_file_limit() {
 fn run(cli: Cli) -> anyhow::Result<i32> {
     match cli.command {
         Command::Run(args) => commands::run::execute(*args, cli.quiet > 0),
+        Command::New(args) => commands::new::execute(args),
+        Command::Archive(args) => commands::archive::archive(*args),
+        Command::Deps(args) => commands::archive::deps(*args),
+        Command::Inspect(args) => commands::archive::inspect(*args),
         Command::Validate(args) => commands::validate::execute(args),
         Command::Convert(args) => commands::convert::execute(args),
         Command::Compare(args) => commands::compare::execute(args),

@@ -2,8 +2,10 @@
 
 use std::path::PathBuf;
 
+use crate::color::Colorize as _;
 use clap::Args;
-use owo_colors::OwoColorize;
+
+use super::run::TestArgs;
 
 #[derive(Args)]
 pub struct ValidateArgs {
@@ -32,11 +34,19 @@ pub fn execute(args: ValidateArgs) -> anyhow::Result<i32> {
         opts.check_files = !args.no_check_files;
         opts.deny_errors = false;
 
-        let loaded = if crate::script_test::is_script(file) {
-            crate::script_test::load(file, Default::default(), Default::default(), &opts)
-                .map(|test| test.loaded)
+        let mut source = TestArgs {
+            test: file.clone(),
+            ..Default::default()
+        };
+        let unpacked = super::archive::open_archive(&mut source);
+        let loaded = if let Err(e) = unpacked {
+            Err(e)
+        } else if crate::script_test::is_script(&source.test) {
+            opts.env = opts.env.or_else(|| source.env.pop());
+            super::run::load_script(&source, &opts).map(|test| test.loaded)
         } else {
-            loadr_config::load_file(file, &opts).map_err(anyhow::Error::from)
+            opts.env = opts.env.or_else(|| source.env.pop());
+            loadr_config::load_file(&source.test, &opts).map_err(anyhow::Error::from)
         };
         // Diagnostics are reported one by one, anything else as a whole.
         let loaded = loaded.map_err(|e| e.downcast::<loadr_config::ConfigError>());

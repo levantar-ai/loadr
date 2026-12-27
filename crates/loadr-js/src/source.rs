@@ -158,7 +158,10 @@ impl Sources {
         let text = if remote::is_remote(path) {
             remote::fetch(path)?
         } else {
-            std::fs::read_to_string(path).map_err(|e| format!("cannot read module {path}: {e}"))?
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("cannot read module {path}: {e}"))?;
+            loadr_core::script::needs_file(Path::new(path));
+            text
         };
         let text = typescript::to_javascript(text, Path::new(path))?;
         // CLI entry points of packages start with a shebang.

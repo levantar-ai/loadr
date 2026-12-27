@@ -16,6 +16,8 @@ pub struct CompiledThreshold {
     pub delay_abort_eval: Option<Duration>,
     /// Original expression text for display.
     pub source: String,
+    /// Set if a metric that never had a value counts as 0 in the end.
+    pub empty: Option<MetricKind>,
 }
 
 /// Result of evaluating one threshold.
@@ -45,10 +47,42 @@ pub fn compile_thresholds(
                 abort_on_fail: entry.abort_on_fail(),
                 delay_abort_eval: entry.delay_abort_eval().map(|d| d.as_duration()),
                 source: entry.expression().to_string(),
+                empty: None,
             });
         }
     }
     Ok(out)
+}
+
+/// Scripts expect `http_reqs: ['count>0']` to fail if nothing was sent: what never had a
+/// value is 0 in the end. Only a rate of nothing passes.
+pub fn count_nothing_as_zero(thresholds: &mut [CompiledThreshold], plan: &loadr_config::TestPlan) {
+    if !plan.js.as_ref().is_some_and(|js| js.standalone) {
+        return;
+    }
+    for threshold in thresholds {
+        let name = threshold.selector.metric.as_str();
+        let own = plan.metrics.get(name).map(|own| own.kind.into());
+        let mut builtin = crate::metrics::BUILTIN_METRIC_DEFS.iter();
+        threshold.empty = own.or_else(|| {
+            builtin
+                .find(|(known, ..)| *known == name)
+                .map(|known| known.1)
+        });
+    }
+}
+
+/// Evaluate all thresholds after the last sample.
+pub fn evaluate_final(thresholds: &[CompiledThreshold], agg: &Aggregator) -> Vec<ThresholdStatus> {
+    let (mut statuses, _) = evaluate_all(thresholds, agg, agg.elapsed());
+    for (threshold, status) in thresholds.iter().zip(&mut statuses) {
+        let counts = threshold.empty.is_some_and(|kind| kind != MetricKind::Rate);
+        if status.observed.is_none() && counts {
+            status.observed = Some(0.0);
+            status.passed = threshold.expr.op.eval(0.0, threshold.expr.bound);
+        }
+    }
+    statuses
 }
 
 /// Map an SLO objective onto the aggregation the histogram summary actually

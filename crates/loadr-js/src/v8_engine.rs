@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use loadr_core::error::ScriptError;
 use loadr_core::protocol::Timings;
-use loadr_core::script::{read_test_file, HostHttpRequest, HostHttpResponse, ScriptHost, VuScript};
+use loadr_core::script::{
+    env, read_test_file, shows_env, HostHttpRequest, HostHttpResponse, ScriptHost, VuScript,
+};
 use loadr_core::session::{Payload, SessionCommand};
 use parking_lot::{Mutex, MutexGuard};
 use serde_json::json;
@@ -25,6 +27,7 @@ use crate::devtools::{Attached, DevTools};
 use crate::globals;
 use crate::host_bridge::HostCell;
 use crate::node_resolve::Resolver;
+use crate::protos;
 use crate::remote;
 use crate::signing;
 use crate::source::Source;
@@ -1294,6 +1297,8 @@ const NATIVES: &[&str] = &[
     "__loadr_metric_add",
     "__loadr_log",
     "__loadr_env",
+    "__loadr_env_names",
+    "__loadr_protos",
     "__loadr_open",
     "__loadr_get_var",
     "__loadr_set_var",
@@ -1422,9 +1427,21 @@ fn native<'s>(
             // Without a host the module itself is being evaluated.
             let name = to_string(scope, args.get(0))?;
             let value = cell.with_host(|h| h.env_var(&name));
-            if let Some(value) = value.unwrap_or_else(|_| std::env::var(&name).ok()) {
+            let own = || env().remove(&name).filter(|_| shows_env(&name));
+            if let Some(value) = value.unwrap_or_else(|_| own()) {
                 return string(scope, &value);
             }
+        }
+        "__loadr_env_names" => {
+            let own = || env().into_keys().filter(|name| shows_env(name));
+            let names = cell.with_host(|h| h.env_names());
+            let names = names.unwrap_or_else(|_| own().collect::<Vec<_>>());
+            return json_to_js(scope, &names.into());
+        }
+        "__loadr_protos" => {
+            let wanted = to_string(scope, args.get(0))?;
+            let methods = protos::methods(&modules()?.base_dir, &wanted).map_err(Thrown::Error)?;
+            return json_to_js(scope, &methods);
         }
         "__loadr_open" => {
             let path = to_string(scope, args.get(0))?;
@@ -1584,7 +1601,8 @@ fn native<'s>(
         "__loadr_declare_metric" => {
             let name = to_string(scope, args.get(0))?;
             let kind = to_string(scope, args.get(1))?;
-            modules()?.metrics.lock().insert(name, kind);
+            let time = args.get(2).boolean_value(scope);
+            modules()?.metrics.lock().insert(name, (kind, time));
         }
         "__loadr_http_batch" => {
             let calls = args.get(0).cast::<v8::Array>();
@@ -1713,8 +1731,8 @@ fn native<'s>(
         }
         "__loadr_secret" => {
             let name = to_string(scope, args.get(0))?;
-            let secret = cell.with_host(|h| h.secret(&name).or_else(|| h.env_var(&name)));
-            if let Some(secret) = secret.map_err(no_host)? {
+            let secret = cell.with_host(|h| Ok(h.secret(&name)?.or_else(|| h.env_var(&name))));
+            if let Some(secret) = secret.map_err(no_host)?.map_err(Thrown::Error)? {
                 return string(scope, &secret);
             }
         }

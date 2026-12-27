@@ -4,23 +4,28 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::color::Colorize as _;
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use clap::Args;
 use loadr_core::EngineOptions;
-use owo_colors::OwoColorize;
 use serde_json::{Map, Value};
 
-use crate::load_flags::LoadFlags;
+use crate::commands::archive::Layers;
+use crate::load_flags::{put_over, LoadFlags};
 use crate::script_test::{self, ScriptTest};
 
-#[derive(Args)]
-pub struct RunArgs {
-    /// Test definition file (YAML), or a JavaScript/TypeScript test
+/// The test, and what changes it.
+#[derive(Args, Default)]
+pub struct TestArgs {
+    /// Test definition file (YAML), a JavaScript/TypeScript test, or an archive
     pub test: PathBuf,
     /// Environment override (`env.<name>` block), or `KEY=VALUE` to set a
     /// variable for this run. Repeatable.
     #[arg(short, long)]
     pub env: Vec<String>,
+    /// Show scripts only the variables that -e sets, not the whole environment
+    #[arg(long, env = "LOADR_NO_SYSTEM_ENV")]
+    pub no_system_env: bool,
     /// Let scripts `open()` files below this directory too, not only those next
     /// to the test. Repeatable.
     #[arg(long, value_name = "DIR")]
@@ -30,10 +35,69 @@ pub struct RunArgs {
     /// JSON file with options for scripts, which override them
     #[arg(short, long, env = "LOADR_CONFIG", value_name = "PATH")]
     pub config: Option<PathBuf>,
-    /// File of secrets for `secrets.get()`, one `NAME=VALUE` per line, or
-    /// `SOURCE:FILE` for `secrets.source("SOURCE")`. Repeatable.
-    #[arg(long, value_name = "FILE")]
+    /// What an archive says besides its files.
+    #[arg(skip)]
+    pub archived: Layers,
+    /// Variables that an archive sets.
+    #[arg(skip)]
+    pub given: Vec<String>,
+}
+
+impl TestArgs {
+    /// Let the test see the files and variables that it may.
+    pub fn prepare(&self) -> anyhow::Result<loadr_config::LoadOptions> {
+        let mut opts = loadr_config::LoadOptions::new();
+        opts.env = script_test::apply_env(&self.env)?;
+        if self.no_system_env {
+            let set = self.env.iter().filter_map(|entry| entry.split_once('='));
+            let set = set.map(|(name, _)| name.to_string());
+            loadr_core::script::show_only_env(set.chain(self.given.iter().cloned()));
+        }
+        loadr_core::script::allow_reads(&self.allow_read).map_err(anyhow::Error::msg)?;
+        opts.check_files = true;
+        Ok(opts)
+    }
+
+    /// Options that the script can override.
+    pub fn config(&self) -> anyhow::Result<Map<String, Value>> {
+        let mut below = self.archived.below.clone();
+        if let Some(path) = &self.config {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("--config {}: {e}", path.display()))?;
+            let config = serde_json::from_str(&text)
+                .map_err(|e| anyhow::anyhow!("--config {}: {e}", path.display()))?;
+            put_over(&mut below, config);
+        }
+        Ok(below)
+    }
+
+    /// Options that override the script's.
+    pub fn above(&self) -> anyhow::Result<Map<String, Value>> {
+        let mut above = self.archived.above.clone();
+        for layer in [self.load.load()?, self.load.settings()?, self.load.run()] {
+            put_over(&mut above, layer);
+        }
+        Ok(above)
+    }
+}
+
+#[derive(Args)]
+pub struct RunArgs {
+    #[command(flatten)]
+    pub source: TestArgs,
+    /// Secrets for `secrets.get()`: a file with one `NAME=VALUE` per line, a URL with
+    /// `{name}` in it, or a JSON file that describes a web service. With `SOURCE:`
+    /// before it, for `secrets.source("SOURCE")`. Repeatable.
+    #[arg(long, value_name = "FILE|URL")]
     pub secrets: Vec<String>,
+    /// A secret itself, for trying things out: others can see this command.
+    /// Repeatable.
+    #[arg(long, value_name = "NAME=VALUE")]
+    pub secret: Vec<String>,
+    /// Send a trace of the run, with every iteration, to an OpenTelemetry collector:
+    /// `otlp`, `otlp=URL` or `otlp=URL,proto=http,header.NAME=VALUE`
+    #[arg(long, env = "LOADR_TRACES_OUTPUT", value_name = "SPEC")]
+    pub traces_output: Option<String>,
     /// Wait for a click on Resume in the web UI before starting the load.
     /// Implies --ui.
     #[arg(short, long)]
@@ -125,7 +189,8 @@ pub enum SummaryMode {
     Disabled,
 }
 
-pub fn execute(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
+pub fn execute(mut args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
+    let _unpacked = super::archive::open_archive(&mut args.source)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -284,7 +349,7 @@ pub fn build_engine(
 }
 
 /// Load a YAML test, printing what is wrong with it.
-fn load_yaml(
+pub fn load_yaml(
     path: &Path,
     opts: &loadr_config::LoadOptions,
 ) -> anyhow::Result<loadr_config::Loaded> {
@@ -306,48 +371,11 @@ fn load_yaml(
 
 /// Load the script to run, with the options of `--config` below its own and
 /// those of the other flags above them.
-fn load_script(args: &RunArgs, opts: &loadr_config::LoadOptions) -> anyhow::Result<ScriptTest> {
-    let below = match &args.config {
-        None => Map::new(),
-        Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| anyhow::anyhow!("--config {}: {e}", path.display()))?;
-            serde_json::from_str(&text)
-                .map_err(|e| anyhow::anyhow!("--config {}: {e}", path.display()))?
-        }
-    };
-    let mut above = args.load.load()?;
-    above.extend(args.load.settings()?);
-    script_test::load(&args.test, below, above, opts)
-}
-
-/// Add the secrets in `file` (`FILE` or `SOURCE:FILE`) to the plan's.
-fn read_secrets(file: &str, plan: &mut loadr_config::TestPlan) -> anyhow::Result<()> {
-    // `C:` is a drive.
-    let named = file.split_once(':').filter(|(name, _)| name.len() > 1);
-    let (source, path) = named.map_or((None, file), |(name, path)| (Some(name), path));
-    let text =
-        std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("--secrets {path}: {e}"))?;
-    for (number, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((name, value)) = line.split_once('=') else {
-            // Without the line, which may be a secret.
-            anyhow::bail!("--secrets {path}: line {} is not NAME=VALUE", number + 1);
-        };
-        let name = match source {
-            Some(source) => format!("{source}:{}", name.trim()),
-            None => name.trim().to_string(),
-        };
-        let secret = loadr_config::SecretSource {
-            value: Some(value.trim().to_string()),
-            ..Default::default()
-        };
-        plan.secrets.insert(name, secret);
-    }
-    Ok(())
+pub fn load_script(
+    args: &TestArgs,
+    opts: &loadr_config::LoadOptions,
+) -> anyhow::Result<ScriptTest> {
+    script_test::load(&args.test, args.config()?, args.above()?, opts)
 }
 
 /// Change how much load the only scenario of a YAML test runs.
@@ -392,16 +420,13 @@ fn override_load(plan: &mut loadr_config::TestPlan, flags: &LoadFlags) -> anyhow
 }
 
 async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
-    let mut opts = loadr_config::LoadOptions::new();
-    opts.env = script_test::apply_env(&args.env)?;
-    loadr_core::script::allow_reads(&args.allow_read).map_err(anyhow::Error::msg)?;
-    opts.check_files = true;
-    let (loaded, yaml, options) = if script_test::is_script(&args.test) {
-        let test = load_script(&args, &opts)?;
+    let opts = args.source.prepare()?;
+    let (loaded, yaml, options) = if script_test::is_script(&args.source.test) {
+        let test = load_script(&args.source, &opts)?;
         (test.loaded, test.yaml, test.options)
     } else {
-        let yaml = std::fs::read_to_string(&args.test).unwrap_or_default();
-        (load_yaml(&args.test, &opts)?, yaml, Map::new())
+        let yaml = std::fs::read_to_string(&args.source.test).unwrap_or_default();
+        (load_yaml(&args.source.test, &opts)?, yaml, Map::new())
     };
     for d in &loaded.diagnostics {
         if d.severity == loadr_config::Severity::Warning && !quiet {
@@ -410,15 +435,23 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
     }
     let mut plan = loaded.plan;
 
-    if !script_test::is_script(&args.test) {
-        let problems = loadr_convert::apply_options(&mut plan, &args.load.settings()?);
+    if !script_test::is_script(&args.source.test) {
+        let problems = loadr_convert::apply_options(&mut plan, &args.source.load.settings()?);
         if let Some(warning) = problems.first() {
             anyhow::bail!("{}: {}", warning.element, warning.message);
         }
     }
-    for file in &args.secrets {
-        read_secrets(file, &mut plan)?;
+    let mut secret_services = Vec::new();
+    for from in &args.secrets {
+        secret_services.extend(crate::secrets::read(from, &mut plan)?);
     }
+    for entry in &args.secret {
+        crate::secrets::set(entry, &mut plan)?;
+    }
+    let traces = args.traces_output.as_deref();
+    let traces = traces.map(crate::output_flag::parse_traces_flag);
+    let traces = traces.transpose().map_err(anyhow::Error::msg)?.flatten();
+    let (traces, spans) = traces.unzip();
 
     // What a script can ask for too.
     let asked = |name: &str| options.get(name).is_some_and(|value| *value == true);
@@ -445,14 +478,19 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
             .map_err(|problem| anyhow::anyhow!("consoleOutput: cannot write {path}: {problem}"))?;
         crate::logging::console_to(&path)?;
     }
-    if args.load.no_thresholds || asked("noThresholds") {
+    if args.source.load.no_thresholds || asked("noThresholds") {
         plan.thresholds.clear();
     }
     let segment = options.get("executionSegment").and_then(Value::as_str);
-    let segment = args.load.execution_segment.as_deref().or(segment);
+    let segment = args.source.load.execution_segment.as_deref().or(segment);
     let cuts = options.get("executionSegmentSequence");
     let cuts = cuts.and_then(Value::as_str).filter(|cuts| !cuts.is_empty());
-    let cuts = args.load.execution_segment_sequence.as_deref().or(cuts);
+    let cuts = args
+        .source
+        .load
+        .execution_segment_sequence
+        .as_deref()
+        .or(cuts);
     let partition = segment.map(|text| {
         loadr_core::Partition::parse(text, cuts).ok_or_else(|| {
             let of = cuts.map(|cuts| format!(" of `{cuts}`")).unwrap_or_default();
@@ -461,16 +499,19 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
     });
     let how = EngineOptions {
         partition: partition.transpose()?,
-        no_setup: args.load.no_setup || asked("noSetup"),
-        no_teardown: args.load.no_teardown || asked("noTeardown"),
+        no_setup: args.source.load.no_setup || asked("noSetup"),
+        no_teardown: args.source.load.no_teardown || asked("noTeardown"),
         paused: args.paused || asked("paused"),
         summary_sections: args.summary_mode == SummaryMode::Full,
+        secret_services,
+        spans,
+        no_color: crate::color::is_off(),
         ..Default::default()
     };
     let serve_ui = args.ui || args.linger || how.paused || asked("linger");
 
     // --scenario: keep only the named ones.
-    for name in &args.load.scenario {
+    for name in &args.source.load.scenario {
         let known: Vec<_> = plan.scenarios.keys().map(String::as_str).collect();
         anyhow::ensure!(
             plan.scenarios.contains_key(name),
@@ -478,9 +519,9 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
             known.join(", ")
         );
     }
-    if !args.load.scenario.is_empty() {
+    if !args.source.load.scenario.is_empty() {
         plan.scenarios
-            .retain(|name, _| args.load.scenario.contains(name));
+            .retain(|name, _| args.source.load.scenario.contains(name));
     }
 
     // --tags / --exclude-tags: keep only scenarios matching the tag filter.
@@ -510,12 +551,15 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         }
     }
 
-    if !script_test::is_script(&args.test) {
-        override_load(&mut plan, &args.load)?;
+    if !script_test::is_script(&args.source.test) {
+        override_load(&mut plan, &args.source.load)?;
     }
 
     // Ad-hoc outputs.
     let mut extra_outputs: Vec<Box<dyn loadr_core::Output>> = Vec::new();
+    if let Some(traces) = traces {
+        extra_outputs.push(Box::new(traces));
+    }
     if !args.output.is_empty() {
         let mut configs = Vec::new();
         for spec in &args.output {
@@ -564,7 +608,7 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
     if serve_ui {
         let backend = Arc::new(SingleRunBackend {
             handle: handle.clone(),
-            name: args.test.display().to_string(),
+            name: args.source.test.display().to_string(),
             yaml,
             summary: parking_lot::Mutex::new(None),
             started_ms: loadr_core::metrics::now_millis(),
@@ -731,20 +775,29 @@ fn colorize_summary(text: &str) -> String {
 /// Submit the test to a controller's REST API and stream its progress.
 async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> {
     anyhow::ensure!(
-        !args.env.iter().any(|entry| entry.contains('=')),
+        args.source.given.is_empty() && !args.source.env.iter().any(|entry| entry.contains('=')),
         "-e KEY=VALUE is not sent to agents; set the variable where they run"
     );
     anyhow::ensure!(
-        args.allow_read.is_empty(),
+        !args.source.no_system_env,
+        "--no-system-env does not work with --controller"
+    );
+    anyhow::ensure!(
+        args.source.allow_read.is_empty(),
         "--allow-read does not work with --controller: agents have only the test's own files"
     );
-    let local = args.paused || !args.secrets.is_empty() || args.console_output.is_some();
+    let secrets = !args.secrets.is_empty() || !args.secret.is_empty();
+    let local = args.paused || secrets || args.console_output.is_some();
+    anyhow::ensure!(
+        args.traces_output.is_none(),
+        "--traces-output does not work with --controller"
+    );
     anyhow::ensure!(
         !local && args.http_debug.is_none() && args.summary_mode != SummaryMode::Full,
-        "--paused, --secrets, --console-output, --http-debug and --summary-mode=full \
+        "--paused, --secret, --secrets, --console-output, --http-debug and --summary-mode=full \
          do not work with --controller"
     );
-    let flags = &args.load;
+    let flags = &args.source.load;
     let run = flags.no_setup || flags.no_teardown || flags.execution_segment.is_some();
     anyhow::ensure!(
         !run && !flags.no_thresholds && flags.scenario.is_empty(),
@@ -752,12 +805,14 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
          do not work with --controller"
     );
     let mut load_opts = loadr_config::LoadOptions::new();
-    load_opts.env = script_test::apply_env(&args.env)?;
-    let (plan, yaml) = if script_test::is_script(&args.test) {
-        let ScriptTest { loaded, yaml, .. } = load_script(args, &load_opts)?;
+    load_opts.env = script_test::apply_env(&args.source.env)?;
+    let dir = args.source.test.parent().unwrap_or(Path::new("")).join(".");
+    let (plan, yaml) = if script_test::is_script(&args.source.test) {
+        let ScriptTest { loaded, yaml, .. } = load_script(&args.source, &load_opts)?;
+        // Agents take it from the script.
         anyhow::ensure!(
-            loaded.plan.defaults.http.tls.identities.is_empty(),
-            "`tlsAuth` keys are not sent to agents; use a YAML test with `defaults.http.tls`"
+            !args.source.config()?.contains_key("tlsAuth"),
+            "`tlsAuth` in --config does not work with --controller: put it into the script"
         );
         (loaded.plan, yaml)
     } else {
@@ -765,26 +820,45 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
             flags.load()?.is_empty() && flags.settings()?.is_empty(),
             "the load and HTTP flags change only scripts with --controller"
         );
-        let yaml = std::fs::read_to_string(&args.test)?;
-        (loadr_config::load_str(&yaml, &load_opts)?.plan, yaml)
+        let yaml = std::fs::read_to_string(&args.source.test)?;
+        let plan = loadr_config::load_str(&yaml, &load_opts)?.plan;
+        if let Some(js) = &plan.js {
+            // To see which files it opens. What it needs may only be where agents run.
+            if let Err(e) = loadr_js::JsEngine::new(js, &dir) {
+                tracing::warn!("cannot tell which files the script opens: {e}");
+            }
+        }
+        (plan, yaml)
     };
     let base = if controller.starts_with("http") {
         controller.trim_end_matches('/').to_string()
     } else {
         format!("http://{controller}")
     };
-    let client = crate::commands::controller::http_client();
+    let client = loadr_outputs::http_client();
 
-    let dir = args.test.parent().unwrap_or(Path::new("")).join(".");
-    let files = crate::commands::controller::collect_files(&plan, &[dir])
+    let mut files = loadr_js::shipped(&dir, loadr_core::script::needed_files())
         .map_err(|e| anyhow::anyhow!(e))?;
+    let named = crate::commands::controller::collect_files(&plan, &[dir]);
+    files.extend(named.map_err(|e| anyhow::anyhow!(e))?);
+    let is_local = |url: &url::Url| match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        name => name == Some(url::Host::Domain("localhost")),
+    };
+    if url::Url::parse(&base).is_ok_and(|url| url.scheme() == "http" && !is_local(&url)) {
+        let is_key = |content: &[u8]| String::from_utf8_lossy(content).contains("PRIVATE KEY-----");
+        for (name, _) in files.iter().filter(|(_, content)| is_key(content)) {
+            tracing::warn!("the private key {name} goes to {base} without encryption");
+        }
+    }
     let files: std::collections::BTreeMap<_, _> = files
         .into_iter()
         .map(|(path, content)| (path, BASE64_STANDARD.encode(content)))
         .collect();
 
     let body = serde_json::json!({
-        "name": args.test.file_stem().and_then(|s| s.to_str()),
+        "name": args.source.test.file_stem().and_then(|s| s.to_str()),
         "yaml": yaml,
         "env": load_opts.env,
         "files": files,

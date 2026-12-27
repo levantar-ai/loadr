@@ -10,10 +10,10 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::color::Colorize as _;
 use clap::Args;
 use loadr_core::summary::MetricSummary;
 use loadr_core::{MetricKind, Summary};
-use owo_colors::OwoColorize;
 
 use crate::commands::compare::{
     fmt_latency, fmt_pct, fmt_per_second, render_markdown_table, render_text_table,
@@ -584,6 +584,9 @@ mod tests {
             snapshot: Snapshot::default(),
             timeline: Vec::new(),
             trend_stats: Default::default(),
+            numbers: Default::default(),
+            selected: Vec::new(),
+            no_color: false,
             time_unit: None,
             sections: Vec::new(),
         }

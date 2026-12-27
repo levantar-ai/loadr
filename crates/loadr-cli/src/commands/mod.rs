@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod archive;
 pub mod compare;
 pub mod controller;
 pub mod convert;
@@ -6,6 +7,7 @@ pub mod download;
 pub mod explain;
 pub mod gen;
 pub mod history;
+pub mod new;
 pub mod payload;
 pub mod plugin;
 pub mod record;

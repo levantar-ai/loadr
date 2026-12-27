@@ -7,8 +7,8 @@
 
 use std::path::PathBuf;
 
+use crate::color::Colorize as _;
 use clap::Args;
-use owo_colors::OwoColorize;
 
 use loadr_core::summary::MetricSummary;
 use loadr_core::thresholds::ThresholdStatus;

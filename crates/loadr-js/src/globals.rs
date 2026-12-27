@@ -125,6 +125,14 @@ pub fn register<'js>(ctx: &Ctx<'js>, host: &HostCell) -> rquickjs::Result<()> {
 
     let h = host.clone();
     globals.set(
+        "__loadr_env_names",
+        Func::from(move || -> Vec<String> {
+            h.with_host(|host| host.env_names()).unwrap_or_default()
+        }),
+    )?;
+
+    let h = host.clone();
+    globals.set(
         "__loadr_open",
         Func::from(
             move |cx: Ctx<'js>,

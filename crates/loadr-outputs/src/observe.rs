@@ -796,6 +796,9 @@ mod tests {
             trend_stats: Default::default(),
             time_unit: None,
             sections: Vec::new(),
+            numbers: Default::default(),
+            selected: Vec::new(),
+            no_color: false,
         };
         let series = vec![ObservedSeries {
             name: "system_cpu".into(),
@@ -1094,6 +1097,9 @@ mod tests {
             trend_stats: Default::default(),
             time_unit: None,
             sections: Vec::new(),
+            numbers: Default::default(),
+            selected: Vec::new(),
+            no_color: false,
         }
     }
 

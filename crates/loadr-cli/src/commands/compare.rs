@@ -9,10 +9,10 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::color::Colorize as _;
 use clap::Args;
 use loadr_core::summary::{CheckSummary, MetricSummary};
 use loadr_core::{MetricKind, Summary};
-use owo_colors::OwoColorize;
 use serde::Serialize;
 
 /// Default relative tolerance applied to the default-gated fields when no
@@ -619,6 +619,9 @@ mod tests {
             snapshot: Snapshot::default(),
             timeline: Vec::new(),
             trend_stats: Default::default(),
+            numbers: Default::default(),
+            selected: Vec::new(),
+            no_color: false,
             time_unit: None,
             sections: Vec::new(),
         }

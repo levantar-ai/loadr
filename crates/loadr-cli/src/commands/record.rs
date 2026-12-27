@@ -5,8 +5,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::color::Colorize as _;
 use clap::Args;
-use owo_colors::OwoColorize;
 
 use loadr_record::{ca::Ca, Emit, Recording};
 

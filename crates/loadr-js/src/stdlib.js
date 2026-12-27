@@ -15,9 +15,9 @@ const once = (build) => {
 const metrics = once(() => {
   const declare = (Base, kind) =>
     class extends Base {
-      constructor(name) {
+      constructor(name, isTime = false) {
         super(name);
-        __loadr_declare_metric(this.name, kind);
+        __loadr_declare_metric(this.name, kind, isTime);
       }
     };
   return {
@@ -1604,13 +1604,18 @@ const grpc = (alias) => {
       if (!(client instanceof Client)) throw new TypeError("a gRPC stream needs a Client");
       return client.#id;
     }
-    // Read when the client connects.
+    // Gives the methods in the files. They are read again when the client connects.
+    #load(added) {
+      const methods = __loadr_protos(JSON.stringify(added));
+      for (const kind of Object.keys(added)) this.#protos[kind].push(...added[kind]);
+      return methods;
+    }
     load(includes, ...files) {
-      this.#protos.includes.push(...(includes ?? []).map(String));
-      this.#protos.files.push(...files.map(String));
+      const dirs = (includes ?? []).map(String);
+      return this.#load({ includes: dirs, files: files.map(String), sets: [] });
     }
     loadProtoset(path) {
-      this.#protos.sets.push(String(path));
+      return this.#load({ includes: [], files: [], sets: [String(path)] });
     }
     #run(options) {
       let done = false;

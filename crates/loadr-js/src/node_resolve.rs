@@ -74,7 +74,7 @@ pub struct Resolver {
     /// Files that scripts opened to read in parts.
     pub files: Files,
     /// Kinds of the metrics that scripts created, by name.
-    pub metrics: Mutex<BTreeMap<String, String>>,
+    pub metrics: Mutex<BTreeMap<String, (String, bool)>>,
 }
 
 impl Resolver {
@@ -86,7 +86,7 @@ impl Resolver {
         let home = std::env::home_dir().map(|home| canonical(&home));
         let root = private_ancestors(&base)
             .take_while(|dir| dir.parent().is_some() && Some(*dir) != home.as_deref())
-            .find(|dir| dir.join("package.json").is_file())
+            .find(|dir| dir.join("package.json").is_file() || dir.join(".git").exists())
             .unwrap_or(&base)
             .to_path_buf();
         Resolver {
@@ -156,9 +156,11 @@ impl Resolver {
             .ancestors()
             .filter(|dir| dir.ends_with("node_modules"))
             .any(|dir| dir.parent().is_some_and(|dir| self.root.starts_with(dir)));
-        if !in_packages && !found.starts_with(&self.root) {
+        let allowed = found.starts_with(&self.root) || loadr_core::script::may_read(&found);
+        if !in_packages && !allowed {
             return Err(format!(
-                "cannot import '{specifier}': refusing to read outside {}",
+                "cannot import '{specifier}': refusing to read outside {} \
+                 (allow more with --allow-read <DIR>)",
                 self.root.display()
             ));
         }
@@ -206,7 +208,10 @@ fn is_world_writable(_dir: &Path) -> bool {
 }
 
 fn package_json(dir: &Path) -> Option<Value> {
-    serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()
+    let file = dir.join("package.json");
+    let manifest = std::fs::read(&file).ok()?;
+    loadr_core::script::needs_file(&file);
+    serde_json::from_slice(&manifest).ok()
 }
 
 /// A file as named, with an extension added, or a directory's index.

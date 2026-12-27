@@ -29,6 +29,10 @@ static SEEN: LazyLock<Seen> = LazyLock::new(Seen::default);
 const PAUSE: Duration = Duration::from_secs(10);
 const LARGEST: usize = 1 << 20;
 
+/// Servers decide what is remembered, so there is a limit to it: this many of each kind.
+const MOST: usize = 256;
+const LARGEST_CERTIFICATE: usize = 1 << 14;
+
 fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -49,27 +53,37 @@ impl ServerCertVerifier for Watching {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        match status(ocsp_response) {
-            Some(status) => locked(&SEEN.stapled).insert(end_entity.to_vec(), status.into()),
-            None => locked(&SEEN.stapled).remove(end_entity.as_ref()),
-        };
         let check = |chain: &[CertificateDer<'_>]| {
             self.inner
                 .verify_server_cert(end_entity, chain, server_name, ocsp_response, now)
         };
-        let first = check(intermediates);
+        let mut checked = check(intermediates);
         let unknown = rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer);
-        if !self.fetch_issuers || first.as_ref().err() != Some(&unknown) {
-            return first;
+        if self.fetch_issuers && checked.as_ref().err() == Some(&unknown) {
+            let known = SEEN.issuers.read().unwrap_or_else(|e| e.into_inner());
+            let chain = [intermediates, known.as_slice()].concat();
+            checked = check(&chain);
+            if checked.is_err() {
+                let all = [end_entity].into_iter().chain(&chain);
+                let addresses = all.filter_map(|cert| issuer_address(cert));
+                let mut wanted = locked(&SEEN.wanted);
+                let room = MOST.saturating_sub(wanted.len());
+                wanted.extend(addresses.take(room));
+            }
         }
-        let known = SEEN.issuers.read().unwrap_or_else(|e| e.into_inner());
-        let chain = [intermediates, known.as_slice()].concat();
-        let second = check(&chain);
-        if second.is_err() {
-            let all = [end_entity].into_iter().chain(&chain);
-            locked(&SEEN.wanted).extend(all.filter_map(|cert| issuer_address(cert)));
+        if checked.is_ok() && end_entity.len() <= LARGEST_CERTIFICATE {
+            let mut stapled = locked(&SEEN.stapled);
+            match status(ocsp_response) {
+                Some(status) => {
+                    if stapled.len() >= MOST {
+                        stapled.clear();
+                    }
+                    stapled.insert(end_entity.to_vec(), status.into());
+                }
+                None => drop(stapled.remove(end_entity.as_ref())),
+            }
         }
-        second
+        checked
     }
 
     fn verify_tls12_signature(
@@ -132,11 +146,17 @@ pub(crate) async fn found_issuers(known: usize, network: &Network, user: u64) ->
         };
         let mut issuers = SEEN.issuers.write().unwrap_or_else(|e| e.into_inner());
         for cert in found {
-            if !issuers.contains(&cert) {
+            let fits = issuers.len() < MOST && cert.len() <= LARGEST_CERTIFICATE;
+            if fits && !issuers.contains(&cert) {
                 issuers.push(cert);
             }
         }
-        tried.insert(address, Instant::now());
+        if tried.len() >= MOST {
+            tried.retain(|_, at| at.elapsed() < PAUSE);
+        }
+        if tried.len() < MOST {
+            tried.insert(address, Instant::now());
+        }
     }
     known_issuers() > known
 }

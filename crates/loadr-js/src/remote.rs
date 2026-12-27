@@ -46,6 +46,19 @@ pub fn resolve(specifier: &str, referrer: &str) -> Option<Result<String, String>
     })
 }
 
+/// The modules that this process has downloaded, by URL.
+pub fn fetched() -> HashMap<String, String> {
+    FETCHED.lock().clone().unwrap_or_default()
+}
+
+/// Use these modules instead of downloading them.
+pub fn provide(modules: HashMap<String, String>) {
+    FETCHED
+        .lock()
+        .get_or_insert_with(HashMap::new)
+        .extend(modules);
+}
+
 /// Download the module at `url`.
 pub fn fetch(url: &str) -> Result<String, String> {
     let known = FETCHED

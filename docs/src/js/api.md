@@ -270,6 +270,7 @@ the page returns a promise:
   `getByPlaceholder`, `getByAltText`, `getByTitle`, `getByTestId` and
   `frameLocator`. Selectors are CSS, `//xpath` or `text=...`, joined with `>>`.
   Actions wait until the element can be used, and fail if several match.
+- `press('ControlOrMeta+A')` uses Command on a Mac and Control elsewhere.
 - Also there: `keyboard`, `mouse`, `touchscreen`, `evaluate`, `waitForURL`,
   `waitForResponse`, `waitForFunction`, `route` (answer or change requests), `on` for
   `console`, `dialog`, `popup`, `request` and `response`, `throttleNetwork` and

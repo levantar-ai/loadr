@@ -103,7 +103,7 @@ fn aes(
             let mut data = data.to_vec();
             let padding = 16 - data.len() % 16;
             data.extend(std::iter::repeat_n(padding as u8, padding));
-            for block in data.chunks_exact(16) {
+            for block in data.as_chunks::<16>().0 {
                 state.iter_mut().zip(block).for_each(|(s, b)| *s ^= b);
                 cipher.encrypt(&mut state);
                 out.extend(state);
@@ -114,8 +114,8 @@ fn aes(
             if data.is_empty() || !data.len().is_multiple_of(16) {
                 return Err(failed());
             }
-            for chunk in data.chunks_exact(16) {
-                let mut block: [u8; 16] = chunk.try_into().map_err(|_| failed())?;
+            for chunk in data.as_chunks::<16>().0 {
+                let mut block = *chunk;
                 cipher.decrypt(&mut block);
                 out.extend(block.iter().zip(state).map(|(b, s)| b ^ s));
                 state.copy_from_slice(chunk);

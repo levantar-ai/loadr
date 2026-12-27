@@ -533,7 +533,6 @@ const symbolKeys = [
 ];
 // `undefined` for characters that are not on the keyboard.
 const describeKey = (name, shift) => {
-  if (name === "ControlOrMeta") name = "Control";
   const side = /^(Shift|Control|Alt|Meta)(Left|Right)$/.exec(name);
   const key = side ? side[1] : name === "\n" ? "Enter" : name;
   if (Object.hasOwn(namedKeys, key)) {
@@ -548,6 +547,9 @@ const describeKey = (name, shift) => {
   return { key: text, code, number, text };
 };
 
+// What Command and a key do on a Mac, where Chrome leaves that to the system's menus.
+const macCommands = { a: "selectAll", c: "copy", v: "paste", x: "cut", z: "undo" };
+
 class Keyboard {
   #page;
   #held = new Set();
@@ -560,6 +562,10 @@ class Keyboard {
   async #send(type, { key, code, number, text }) {
     // With Ctrl, Alt or Meta a key is a command, not text.
     const typed = type === "keyDown" && !(this.modifiers & 7) ? text : undefined;
+    const command =
+      type === "keyDown" && this.#page.onMac && this.modifiers === MODIFIERS.Meta
+        ? macCommands[key.toLowerCase()]
+        : undefined;
     await this.#page.send("Input.dispatchKeyEvent", {
       type: type === "keyDown" && !typed ? "rawKeyDown" : type,
       modifiers: this.modifiers,
@@ -568,17 +574,22 @@ class Keyboard {
       windowsVirtualKeyCode: number,
       text: typed,
       unmodifiedText: typed,
+      commands: command && [command],
     });
   }
-  async down(name) {
+  #describe(name) {
+    if (name === "ControlOrMeta") name = this.#page.onMac ? "Meta" : "Control";
     const key = describeKey(name, this.#held.has("Shift"));
     if (!key) throw new Error(`keyboard: unknown key "${name}"`);
+    return key;
+  }
+  async down(name) {
+    const key = this.#describe(name);
     this.#held.add(key.key);
     await this.#send("keyDown", key);
   }
   async up(name) {
-    const key = describeKey(name, this.#held.has("Shift"));
-    if (!key) throw new Error(`keyboard: unknown key "${name}"`);
+    const key = this.#describe(name);
     this.#held.delete(key.key);
     await this.#send("keyUp", key);
   }
@@ -1606,6 +1617,9 @@ class Page {
   send(method, params) {
     if (this.#closed) return Promise.reject(new Error("the page is closed"));
     return this.#chrome.send(method, params, this.#session);
+  }
+  get onMac() {
+    return /Macintosh/.test(this.#chrome.userAgent);
   }
   get timeout() {
     return this.deadline() - Date.now();

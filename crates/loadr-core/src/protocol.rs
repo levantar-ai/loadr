@@ -383,8 +383,13 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let private = PrivatePort::new(port);
         for host in ["127.0.0.1", "localhost", "::ffff:127.0.0.1"] {
-            let error = connect((host, port)).await.unwrap_err();
-            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{host}");
+            let refusal = connect((host, port)).await.unwrap_err().kind();
+            // Windows cannot connect to an IPv4 address in this form at all.
+            let impossible = cfg!(windows) && host.starts_with("::");
+            assert!(
+                impossible || refusal == std::io::ErrorKind::PermissionDenied,
+                "{host}: {refusal}"
+            );
         }
         drop(private);
         assert!(connect(("127.0.0.1", port)).await.is_ok());

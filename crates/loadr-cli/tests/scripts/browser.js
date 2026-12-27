@@ -74,7 +74,7 @@ export default async function () {
   await page.locator('#file').setInputFiles(file);
   equal('file', await page.locator('#file').evaluate((input) => input.files[0].text()), 'hello');
 
-  await page.locator('input[name=user]').press('Control+A');
+  await page.locator('input[name=user]').press('ControlOrMeta+A');
   await page.keyboard.type('Ünï!');
   equal('typed', await page.locator('input[name=user]').inputValue(), 'Ünï!');
   equal('evaluate', await page.evaluate((a) => [a + 1, (1.5).toLocaleString()], 1), [2, '1,5']);

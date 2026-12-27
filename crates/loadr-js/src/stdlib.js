@@ -1923,6 +1923,22 @@ const modules = {
   "/http": (alias) => http[alias](),
   "/metrics": metrics,
   "/crypto": cryptoModule,
+  "/crypto/x509": () => {
+    const issuer = ({ postalCode, streetAddress, organizationalUnitName, ...rest }) => rest;
+    const parse = (pem) => {
+      if (typeof pem !== "string") throw new TypeError("a certificate is a string of PEM text");
+      const about = __loadr_certificate(pem);
+      const { key } = about.publicKey;
+      for (const part of ["n", "x", "y"]) if (part in key) key[part] = BigInt(key[part]);
+      return { ...about, issuer: issuer(about.issuer) };
+    };
+    return {
+      parse,
+      getAltNames: (pem) => parse(pem).altNames,
+      getIssuer: (pem) => parse(pem).issuer,
+      getSubject: (pem) => parse(pem).subject,
+    };
+  },
   "/webcrypto": () => ({ crypto }),
   "/encoding": encodings,
   "/data": () => ({ SharedArray }),

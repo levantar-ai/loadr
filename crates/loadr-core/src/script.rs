@@ -296,6 +296,10 @@ pub fn read_test_file(base_dir: &std::path::Path, path: &str) -> Result<Vec<u8>,
     std::fs::read(&file).map_err(|e| format!("open({path}): {e}"))
 }
 
+/// Why a file is not read.
+pub const OUTSIDE: &str =
+    "refusing to read outside the test directory (allow more with --allow-read <DIR>)";
+
 /// The real path of `path`, which scripts may only use below `base_dir`.
 pub fn test_file(base_dir: &std::path::Path, path: &str) -> Result<std::path::PathBuf, String> {
     let given = std::path::Path::new(path);
@@ -309,10 +313,7 @@ pub fn test_file(base_dir: &std::path::Path, path: &str) -> Result<std::path::Pa
     let file = real(&base_dir.join(path))?;
     let base = real(base_dir)?;
     if !file.starts_with(&base) && !may_read(&file) {
-        return Err(
-            "refusing to read outside the test directory (allow more with --allow-read <DIR>)"
-                .to_string(),
-        );
+        return Err(OUTSIDE.to_string());
     }
     if file.is_file() {
         needs_file(&base.join(path));

@@ -42,6 +42,8 @@ fn trace(vu: &mut VuContext, duration: Duration, interrupted: bool) {
         return;
     };
     let error = vu.failure.take().or_else(|| vu.abort.clone());
+    // It goes to somebody else's service.
+    let error = error.map(|error| vu.run.redact(&error).into_owned());
     let span = crate::output::IterationSpan {
         scenario: vu.scenario.clone(),
         vu: vu.vu_id,
@@ -2751,13 +2753,14 @@ impl ScriptHost for HostBridge<'_> {
     }
 
     fn abort(&mut self, reason: &str) {
-        self.vu.abort = Some(reason.to_string());
+        self.vu.abort = Some(self.vu.run.redact(reason).into_owned());
     }
 
     fn fail_test(&mut self, reason: &str) {
+        let reason = self.vu.run.redact(reason).into_owned();
         let mut failed = self.vu.run.counts.failed.lock();
-        failed.get_or_insert_with(|| reason.to_string());
-        self.vu.failure = Some(reason.to_string());
+        failed.get_or_insert_with(|| reason.clone());
+        self.vu.failure = Some(reason);
     }
 
     fn test_options(&self) -> serde_json::Value {

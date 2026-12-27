@@ -111,6 +111,7 @@ aes-gcm = { version = "0.11", default-features = false, features = ["aes", "allo
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh"] }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh"] }
 p521 = { version = "0.14", default-features = false, features = ["ecdsa", "ecdh"] }
+x509-parser = "0.18"
 num-bigint = "0.4"
 rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
 x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }

@@ -1336,6 +1336,7 @@ const NATIVES: &[&str] = &[
     "__loadr_abort",
     "__loadr_secret",
     "__loadr_key_info",
+    "__loadr_certificate",
     "__loadr_sign",
     "__loadr_pause",
     "__loadr_buffer_source",
@@ -1791,6 +1792,11 @@ fn native<'s>(
             cell.with_host(|h| h.save_image(&path, &data))
                 .map_err(no_host)?
                 .map_err(Thrown::Error)?;
+        }
+        "__loadr_certificate" => {
+            let pem = to_bytes(scope, args.get(0))?;
+            let about = crate::x509::parse(&pem).map_err(Thrown::Error)?;
+            return json_to_js(scope, &about);
         }
         "__loadr_key_info" => {
             let pem = to_bytes(scope, args.get(0))?;

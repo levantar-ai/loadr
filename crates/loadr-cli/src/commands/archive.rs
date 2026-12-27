@@ -120,13 +120,23 @@ pub fn archive(args: ArchiveArgs) -> anyhow::Result<i32> {
             tracing::warn!("secret `{name}` is not in the archive: {}", file.display());
         }
     }
+    let below = source.config()?;
+    let keys = below.get("tlsAuth").is_some();
+    let named = source
+        .env
+        .iter()
+        .map(|given| given.split('=').next().unwrap_or(given));
+    let named: Vec<&str> = named.chain(keys.then_some("tlsAuth")).collect();
+    if !named.is_empty() {
+        tracing::warn!("the archive has the values of {} in it", named.join(", "));
+    }
     let about = About {
         loadr: env!("CARGO_PKG_VERSION").to_string(),
         test: String::new(),
         env: source.env.clone(),
         no_system_env: source.no_system_env,
         layers: Layers {
-            below: source.config()?,
+            below,
             above: source.above()?,
         },
         modules: loadr_js::fetched(),
@@ -140,8 +150,19 @@ pub fn archive(args: ArchiveArgs) -> anyhow::Result<i32> {
         let opts = loadr_config::LoadOptions::new();
         load_script(&copy.args, &opts).context("the test would not run from an archive")?;
     }
-    std::fs::write(&args.output, packed)
-        .with_context(|| format!("cannot write {}", args.output.display()))?;
+    // Scripts and variables can have secrets in them. A new file, so that nobody has the
+    // old one open or wider permissions stay.
+    let written = (|| {
+        let dir = args
+            .output
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty());
+        let mut file = tempfile::NamedTempFile::new_in(dir.unwrap_or(Path::new(".")))?;
+        std::io::Write::write_all(&mut file, &packed)?;
+        file.persist(&args.output)?;
+        std::io::Result::Ok(())
+    })();
+    written.with_context(|| format!("cannot write {}", args.output.display()))?;
     let count = test.files.len();
     println!("{} ({count} files)", args.output.display());
     Ok(0)
@@ -308,6 +329,37 @@ pub fn deps(mut args: DepsArgs) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+/// Replace what is written into a test but is nobody's business; `${…}` is only a name.
+fn hide(value: &mut Value) {
+    const SECRET: [&str; 8] = [
+        "password",
+        "passphrase",
+        "secret",
+        "token",
+        "authorization",
+        "cookie",
+        "api-key",
+        "apikey",
+    ];
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(hide),
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                let name = name.to_lowercase().replace('_', "-");
+                match value {
+                    Value::String(text) if SECRET.iter().any(|secret| name.contains(secret)) => {
+                        if !text.contains("${") {
+                            *text = "***".to_string();
+                        }
+                    }
+                    value => hide(value),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn inspect(mut args: InspectArgs) -> anyhow::Result<i32> {
     let _unpacked = open_archive(&mut args.source)?;
     let test = open(&args.source)?;
@@ -317,14 +369,12 @@ pub fn inspect(mut args: InspectArgs) -> anyhow::Result<i32> {
         false => serde_json::to_value(&test.plan)?,
     };
     if let Some(Value::Array(identities)) = shown.get_mut("tlsAuth") {
-        for identity in identities.iter_mut().filter_map(Value::as_object_mut) {
-            for secret in ["key", "password"] {
-                if let Some(value) = identity.get_mut(secret) {
-                    *value = "***".into();
-                }
-            }
-        }
+        let keys = identities
+            .iter_mut()
+            .filter_map(|identity| identity.get_mut("key"));
+        keys.for_each(|key| *key = "***".into());
     }
+    hide(&mut shown);
     if args.execution_requirements {
         let (duration, vus) = test.plan.requirements().map_err(anyhow::Error::msg)?;
         let duration = duration.map(|time| loadr_config::Dur(time).to_string().replace(' ', ""));
@@ -342,6 +392,20 @@ pub fn inspect(mut args: InspectArgs) -> anyhow::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspect_hides_secrets() {
+        let mut shown = serde_json::json!({
+            "tls": { "key_password": "hunter2", "ca_file": "ca.pem" },
+            "headers": [{ "Authorization": "Bearer hunter2", "X-Api-Key": "${env.KEY}" }],
+        });
+        hide(&mut shown);
+        let hidden = serde_json::json!({
+            "tls": { "key_password": "***", "ca_file": "ca.pem" },
+            "headers": [{ "Authorization": "***", "X-Api-Key": "${env.KEY}" }],
+        });
+        assert_eq!(shown, hidden);
+    }
 
     fn packed(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut tar = tar::Builder::new(Vec::new());

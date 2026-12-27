@@ -3612,6 +3612,7 @@ dependencies = [
  "uuid",
  "v8",
  "x25519-dalek",
+ "x509-parser 0.18.1",
 ]
 
 [[package]]

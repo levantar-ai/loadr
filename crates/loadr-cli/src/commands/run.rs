@@ -122,7 +122,7 @@ pub struct RunArgs {
     pub junit: Option<PathBuf>,
     /// Extra output, `kind=value` (json=path, csv=path, prometheus=addr,
     /// influxdb=url,db, statsd=addr, otlp=endpoint). Repeatable.
-    #[arg(long, value_name = "SPEC")]
+    #[arg(short, long, alias = "out", value_name = "SPEC")]
     pub output: Vec<String>,
     /// Submit to a controller's API address (e.g. `controller-host:6464`)
     /// instead of running locally

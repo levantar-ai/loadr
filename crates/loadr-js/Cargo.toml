@@ -39,6 +39,7 @@ p256 = { workspace = true }
 p384 = { workspace = true }
 p521 = { workspace = true }
 num-bigint = { workspace = true }
+x509-parser = { workspace = true }
 rsa = { workspace = true }
 x25519-dalek = { workspace = true }
 flate2 = { workspace = true }

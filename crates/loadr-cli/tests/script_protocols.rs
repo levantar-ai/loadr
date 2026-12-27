@@ -235,11 +235,12 @@ fn secrets_from_a_service() {
         "headers": { "Authorization": "Bearer ${env.TOKEN}" },
     });
     std::fs::write(dir.path().join("vault.json"), service.to_string()).expect("write");
-    let script = "import secrets from 'loadr/secrets';
+    let script = "import secrets from 'loadr/secrets'; import exec from 'loadr/execution';
         export default async function () {
           const vault = await secrets.source('vault');
           const [a, b] = [await vault.get('db pass'), await secrets.get('direct')];
           console.log(`got ${a} ${a.length} ${b.length}`);
+          exec.test.fail(`not with ${a}`);
         }";
     let flags = ["--vus=3", "--iterations=3", "--secret=direct=12345"];
     let flags = [
@@ -248,8 +249,10 @@ fn secrets_from_a_service() {
     ]
     .concat();
     let (code, text) = run(script, dir.path(), &flags);
-    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(code, Some(99), "{text}");
     assert_eq!(text.matches("got *** 7 5").count(), 3, "{text}");
+    assert!(text.contains("not with ***"), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
     assert_eq!(*asked.lock().expect("lock"), ["/v1/db%20pass"; 2]);
 }
 

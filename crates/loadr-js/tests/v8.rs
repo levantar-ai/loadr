@@ -1175,3 +1175,56 @@ export default function () {
     std::io::Read::read_to_string(&mut gzip, &mut text).expect("gzip");
     assert_eq!(text, "x".repeat(5000));
 }
+
+#[test]
+fn certificates_are_read() {
+    let data = |name: &str| std::path::Path::new("tests/data").join(name).canonicalize();
+    let [rsa, ec] = ["rsa.pem", "ec.pem"].map(|name| {
+        let pem = std::fs::read_to_string(data(name).expect("fixture"));
+        serde_json::to_string(&pem.expect("read")).expect("json")
+    });
+    let script = format!(
+        "import x509, {{ getAltNames, getIssuer }} from 'loadr/crypto/x509';
+         export default () => {{
+           const [rsa, ec] = [x509.parse({rsa}), x509.parse({ec})];
+           const fails = (pem) => {{ try {{ x509.parse(pem); }} catch (e) {{ return true; }} }};
+           return [
+             rsa.subject.organizationalUnitName.join(), rsa.subject.streetAddress,
+             rsa.subject.names.length, 'streetAddress' in getIssuer({rsa}),
+             getAltNames({rsa}).join(), rsa.signatureAlgorithm, rsa.notBefore.length,
+             String(rsa.publicKey.key.n).slice(0, 9), rsa.publicKey.key.e,
+             rsa.fingerPrint.slice(0, 4).join(), rsa.fingerPrint.length,
+             ec.publicKey.algorithm, ec.publicKey.key.curve,
+             String(ec.publicKey.key.x).slice(0, 9), String(ec.publicKey.key.y).slice(0, 9),
+             ec.altNames.length, ec.subject.country, fails('x'), fails(undefined),
+             fails('-----BEGIN CERTIFICATE-----\\nMCow\\n-----END CERTIFICATE-----'),
+           ];
+         }};"
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    assert_eq!(
+        run_in(dir.path(), &script).expect("run"),
+        serde_json::json!([
+            "Ops,Dev",
+            "1 High St",
+            10,
+            false,
+            "acme.test,*.acme.test,x@acme.test,10.0.0.1,::1,https://acme.test/x",
+            "SHA256-RSA",
+            20,
+            "156471678",
+            65537,
+            "10,231,212,199",
+            20,
+            "ECDSA",
+            "P-256",
+            "442088135",
+            "794121526",
+            0,
+            "",
+            true,
+            true,
+            true,
+        ])
+    );
+}

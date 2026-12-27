@@ -76,7 +76,7 @@ struct Options {
 struct Client {
     options: Options,
     network: Arc<Network>,
-    tls: Option<Arc<rustls::ClientConfig>>,
+    tls: Option<crate::tls::Connector>,
     user: u64,
     idle: Mutex<HashMap<String, Vec<Connection>>>,
     limit: tokio::sync::Semaphore,
@@ -130,8 +130,8 @@ impl ProtocolHandler for RedisHandler {
                     None => None,
                     Some(own) => {
                         let config =
-                            crate::tls::client_config_for(&self.tls, own, &self.base_dir, vec![])?;
-                        Some(Arc::new(config))
+                            crate::tls::client_config_for(&self.tls, own, &self.base_dir, vec![]);
+                        Some(config?)
                     }
                 };
                 let client = Arc::new(Client {
@@ -284,11 +284,12 @@ impl Client {
         let (tcp, _) = self.network.dial(&url, self.user, &mut timings).await?;
         let stream: Box<dyn IoStream> = match &self.tls {
             None => Box::new(tcp),
-            Some(config) => {
+            Some(connector) => {
                 let name = crate::tls::server_name(None, &url).map_err(|e| e.to_string())?;
-                let connector = tokio_rustls::TlsConnector::from(config.clone());
-                let stream = connector.connect(name, tcp).await;
-                Box::new(stream.map_err(|e| format!("tls handshake with {node} failed: {e}"))?)
+                let connected = connector.connect(name, Box::new(tcp)).await;
+                connected
+                    .map_err(|e| format!("tls handshake with {node} failed: {e}"))?
+                    .stream
             }
         };
         let mut connection = Connection(BufReader::new(stream));

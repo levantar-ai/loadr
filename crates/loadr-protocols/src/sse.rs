@@ -265,17 +265,17 @@ impl SseHandler {
 
         let stream: Box<dyn IoStream> = if url.scheme() == "https" {
             let tls_start = Instant::now();
-            let connector = tokio_rustls::TlsConnector::from(self.tls.for_url(url));
+            let connector = self.tls.for_url(url);
             let sni = crate::tls::server_name(self.server_name.as_deref(), url)
                 .map_err(StreamError::Invalid)?;
-            let tls = connector.connect(sni, tcp).await.map_err(|e| {
+            let tls = connector.connect(sni, Box::new(tcp)).await.map_err(|e| {
                 transport(
                     format!("tls handshake with {host}:{port} failed: {e}"),
                     timings,
                 )
             })?;
             timings.tls_ms = ms_since(tls_start);
-            Box::new(tls)
+            tls.stream
         } else {
             Box::new(tcp)
         };

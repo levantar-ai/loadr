@@ -297,6 +297,17 @@ fn limits_statistics_and_tls_options_carry_over() {
     assert!(http.keep_cookies);
     assert_eq!(http.tls.min_version.as_deref(), Some("1.2"));
     assert_eq!(http.tls.max_version.as_deref(), Some("1.3"));
+    for (version, min, max) in [
+        (serde_json::json!("tls1.0"), Some("1.0"), Some("1.0")),
+        (serde_json::json!({ "min": "tls1.1" }), Some("1.1"), None),
+    ] {
+        let options = serde_json::json!({ "tlsVersion": version });
+        let (old, warnings) = loadr_convert::plan_from_options(options.as_object());
+        let tls = &old.defaults.http.tls;
+        assert_eq!(tls.min_version.as_deref(), min);
+        assert_eq!(tls.max_version.as_deref(), max);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
     let certs = &http.tls.identities;
     assert_eq!(
         (certs[0].cert.as_str(), certs[0].key.as_str()),

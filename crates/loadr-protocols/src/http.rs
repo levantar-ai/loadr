@@ -322,12 +322,11 @@ impl HttpHandler {
         if let (Some(proxy), Some(tls)) = (proxy.filter(|p| p.scheme() == "https"), &self.proxy_tls)
         {
             let start = Instant::now();
-            let connector = tokio_rustls::TlsConnector::from(tls.for_url(proxy));
             let name = crate::tls::server_name(None, proxy).map_err(|e| e.to_string())?;
-            let connected = connector.connect(name, tcp).await;
-            tcp = Box::new(
-                connected.map_err(|e| format!("tls handshake with the proxy failed: {e}"))?,
-            );
+            let connected = tls.for_url(proxy).connect(name, tcp).await;
+            tcp = connected
+                .map_err(|e| format!("tls handshake with the proxy failed: {e}"))?
+                .stream;
             timings.connect_ms += ms_since(start);
         }
 
@@ -342,26 +341,17 @@ impl HttpHandler {
         let mut about = format!("{}\n{}", addr.ip(), addr.port());
         let stream: Box<dyn IoStream> = if https {
             let start = Instant::now();
-            let connector = tokio_rustls::TlsConnector::from(self.tls.for_url(url));
             let sni = crate::tls::server_name(self.server_name.as_deref(), url)
                 .map_err(|e| e.to_string())?;
-            let tls = connector.connect(sni, tcp).await.map_err(|e| {
+            let connected = self.tls.for_url(url).connect(sni, tcp).await;
+            let tls = connected.map_err(|e| {
                 format!("tls handshake with {target_host}:{target_port} failed: {e}")
             })?;
             timings.tls_ms = ms_since(start);
-            let session = tls.get_ref().1;
-            use_h2 = session.alpn_protocol() == Some(b"h2");
-            let version = match session.protocol_version() {
-                Some(rustls::ProtocolVersion::TLSv1_3) => "tls1.3",
-                _ => "tls1.2",
-            };
-            let suite = session.negotiated_cipher_suite().map(|suite| suite.suite());
-            let suite = suite.and_then(|suite| suite.as_str()).unwrap_or_default();
-            about.push_str(&format!("\n{version}\n{}", suite.replace("TLS13_", "TLS_")));
-            let stapled = crate::certs::stapled(session.peer_certificates());
-            about.push('\n');
-            about.push_str(stapled.as_deref().unwrap_or("unknown"));
-            Box::new(tls)
+            use_h2 = tls.http2;
+            let stapled = tls.stapled.as_deref().unwrap_or("unknown");
+            about.push_str(&format!("\n{}\n{}\n{stapled}", tls.version, tls.cipher));
+            tls.stream
         } else {
             // Plaintext: HTTP/2 only with prior knowledge (and never to a proxy,
             // which speaks HTTP/1.1 absolute-form).

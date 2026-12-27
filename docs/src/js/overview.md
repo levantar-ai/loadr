@@ -106,7 +106,7 @@ export function buy() { http.post(`${__ENV.BASE_URL}/cart`, { sku: 1 }); }
 | `summaryTrendStats` | what the summary shows for timings, e.g. `['avg', 'p(99.9)', 'count']` |
 | `throw` | requests that get no response throw |
 | `tlsAuth` | client certificates in PEM format, `[{ cert, key, password, domains: ['*.example.com'] }]`; of several without `domains` the first is used |
-| `tlsVersion`, `tlsCipherSuites` | `{ min: 'tls1.2', max: 'tls1.3' }`, the only versions; ciphers for TLS 1.2 |
+| `tlsVersion`, `tlsCipherSuites` | `{ min: 'tls1.0', max: 'tls1.3' }`, by default from `tls1.2`; ciphers up to TLS 1.2, [old ones too](../protocols/http.md#old-servers) |
 | `tlsAIAFetch` | get the issuer of a certificate if the server left it out |
 | `blockHostnames`, `blacklistIPs` | hosts (`*.example.com`) and addresses (`10.0.0.0/8`) never to connect to |
 | `dns`, `localIPs` | `{ ttl: '5m', select: 'random', policy: 'preferIPv4' }`; addresses of this machine to connect from |

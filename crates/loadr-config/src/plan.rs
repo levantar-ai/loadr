@@ -331,16 +331,17 @@ pub struct TlsConfig {
     /// Override the SNI server name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_name: Option<String>,
-    /// Minimum TLS version: `1.2` or `1.3` (default `1.2`).
+    /// Minimum TLS version, from `1.0` to `1.3` (default `1.2`).
+    /// Servers with only 1.0 or 1.1 need it to be lower than that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_version: Option<String>,
-    /// Maximum TLS version: `1.2` or `1.3` (default: highest supported).
+    /// Maximum TLS version, from `1.0` to `1.3` (default `1.3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_version: Option<String>,
     /// Password of an encrypted `key_file`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_password: Option<String>,
-    /// Use only these ciphers for TLS 1.2, e.g.
+    /// Use only these ciphers for TLS 1.2 and older, weak ones too, e.g.
     /// `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cipher_suites: Vec<String>,

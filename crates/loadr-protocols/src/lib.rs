@@ -28,6 +28,7 @@ mod graphql;
 mod grpc;
 mod http;
 mod net;
+mod old_tls;
 mod pem;
 mod proxy;
 mod redis;

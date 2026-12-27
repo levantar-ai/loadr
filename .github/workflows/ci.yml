@@ -55,7 +55,10 @@ jobs:
         with: { toolchain: stable, targets: wasm32-wasip2 }
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with: { key: "${{ matrix.os }}" }
-      - run: cargo test ${{ matrix.args }} --locked
+      - run: cargo test ${{ matrix.args }} --locked --no-fail-fast
+        env:
+          # OpenSSL does not build with the perl that comes with Git for Windows.
+          OPENSSL_SRC_PERL: ${{ runner.os == 'Windows' && 'C:/Strawberry/perl/bin/perl.exe' || 'perl' }}
 
   # Release targets that no other job builds; V8 is linked in both.
   arm64:

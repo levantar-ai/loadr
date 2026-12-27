@@ -201,10 +201,10 @@ impl WsHandler {
 
         let stream: Box<dyn IoStream> = if url.scheme() == "wss" {
             let tls_start = Instant::now();
-            let connector = tokio_rustls::TlsConnector::from(self.tls.for_url(url));
+            let connector = self.tls.for_url(url);
             let sni = crate::tls::server_name(self.server_name.as_deref(), url)
                 .map_err(SessionError::Invalid)?;
-            let tls = tokio::time::timeout_at(deadline, connector.connect(sni, tcp))
+            let tls = tokio::time::timeout_at(deadline, connector.connect(sni, Box::new(tcp)))
                 .await
                 .map_err(|_| SessionError::Timeout { timings })?
                 .map_err(|e| {
@@ -214,7 +214,7 @@ impl WsHandler {
                     )
                 })?;
             timings.tls_ms = ms_since(tls_start);
-            Box::new(tls)
+            tls.stream
         } else {
             Box::new(tcp)
         };

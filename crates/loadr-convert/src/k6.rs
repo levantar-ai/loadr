@@ -359,16 +359,18 @@ impl K6Converter {
                 "tlsVersion" => {
                     let version = |value: &serde_json::Value| {
                         let version = value.as_str()?.strip_prefix("tls")?;
-                        ["1.2", "1.3"]
+                        ["1.0", "1.1", "1.2", "1.3"]
                             .contains(&version)
                             .then(|| version.to_string())
                     };
                     let bound = |name| version(value.get(name).unwrap_or(value));
                     http.tls.min_version = bound("min");
                     http.tls.max_version = bound("max");
-                    let highest = value.get("max").unwrap_or(value);
-                    if highest.is_string() && http.tls.max_version.is_none() {
-                        self.warn("options.tlsVersion", "loadr speaks TLS 1.2 and 1.3 only");
+                    let given = |name| value.get(name).unwrap_or(value).is_string();
+                    if (given("min") && http.tls.min_version.is_none())
+                        || (given("max") && http.tls.max_version.is_none())
+                    {
+                        self.warn("options.tlsVersion", "loadr speaks TLS 1.0 to 1.3 only");
                     }
                 }
                 "tlsAuth" => {

@@ -296,18 +296,17 @@ async fn connect_tls(
     uri: &http::Uri,
     network: &Network,
     user: u64,
-    config: Arc<rustls::ClientConfig>,
+    connector: Arc<crate::tls::Connector>,
     server_name: Option<&str>,
 ) -> std::io::Result<hyper_util::rt::TokioIo<Box<dyn IoStream>>> {
-    let connector = tokio_rustls::TlsConnector::from(config);
     loop {
         let known = crate::certs::known_issuers();
         let (url, tcp) = dial(network, user, uri).await?;
         let name = crate::tls::server_name(server_name, &url).map_err(std::io::Error::other)?;
-        match connector.connect(name, tcp).await {
-            Ok(stream) => return Ok(hyper_util::rt::TokioIo::new(Box::new(stream))),
+        match connector.connect(name, Box::new(tcp)).await {
+            Ok(tls) => return Ok(hyper_util::rt::TokioIo::new(tls.stream)),
             Err(_) if crate::certs::found_issuers(known, network, user).await => {}
-            Err(e) => return Err(e),
+            Err(e) => return Err(std::io::Error::other(e)),
         }
     }
 }

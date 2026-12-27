@@ -85,6 +85,9 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
       - name: Build loadr (bundled with the app)
         shell: bash
+        env:
+          # OpenSSL does not build with the perl that comes with Git for Windows.
+          OPENSSL_SRC_PERL: ${{ runner.os == 'Windows' && 'C:/Strawberry/perl/bin/perl.exe' || 'perl' }}
         run: |
           if [ "${{ runner.os }}" = "macOS" ]; then
             # Bundle a universal2 loadr so one binary runs on Intel AND Apple

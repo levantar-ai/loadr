@@ -27,7 +27,7 @@ Two paths, freely mixed:
 | `setup()` / `teardown()` | identical lifecycle |
 | `k6 run script.js` | `loadr run script.js`, or `loadr run test.yaml` |
 | `k6 run -e NAME=value` | `loadr run -e NAME=value` |
-| exit code 99 on threshold failure | identical |
+| exit code 99 on threshold failure | identical, as are [those for other failures](../reference/exit-codes.md) |
 | `--out junit` / xk6-output-junit | `--junit` (built in) + [GitHub Action](../ci/github-actions.md) |
 | k6 Cloud / dashboards | built-in web UI + Prometheus/Grafana outputs |
 | `K6_VUS`, `K6_DURATION`, ... | `LOADR_VUS`, `LOADR_DURATION`, ... |
@@ -54,14 +54,13 @@ the `js:` block and listed as a warning, so the converted test **always runs**.
 - **Modules**: all of k6's own modules work, those in `k6/experimental` included.
 - **Browser**: close the page to record its web vitals. Tests that block hosts or
   addresses can use neither a context's `proxy` nor `connectOverCDP()`.
-- **TLS** is 1.2 or 1.3 with modern ciphers. Of several certificates in `tlsAuth` without
-  `domains`, the first is used.
+- **TLS**: of several certificates in `tlsAuth` without `domains`, the first is used.
 - **`http`**: `compression: 'zstd'` is an error.
 - **Secrets**: `--secret-source` is [`--secret` and `--secrets`](../getting-started/cli.md#secrets).
 - **Other flags**: `--out` works; `k6 new`, `archive`, `deps` and `inspect` are `loadr new`,
   `archive`, `deps` and `inspect`. k6's archives and its REST API are not supported, nor
   is Grafana Cloud.
-- **Exit code**: 99 for every failed test, whatever the reason.
+- **Exit codes**: a file that does not exist and a wrong command line are 1 or 2, not 255.
 - **`open()` and imports** cannot leave the test's directory (or its npm project or git
   repository, for imports). `--allow-read <DIR>` allows another one.
 - **`maxVUs`** in `loadr inspect` adds up the peaks of scenarios that overlap.

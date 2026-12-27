@@ -1,4 +1,4 @@
-//! Shared rustls client configuration built once per handler from
+//! Shared TLS client configuration built once per handler from
 //! [`loadr_config::TlsConfig`].
 
 use std::path::{Path, PathBuf};
@@ -10,6 +10,9 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+
+use crate::net::IoStream;
+use crate::old_tls::{self, OldTls};
 
 /// Resolve a possibly-relative path against the test definition directory.
 pub(crate) fn resolve_path(base_dir: &Path, path: &Path) -> PathBuf {
@@ -127,12 +130,61 @@ pub(crate) struct ScriptTls {
     pub insecure: bool,
 }
 
+/// A certificate, its issuers and its key.
+pub(crate) type Identity = (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>);
+
+/// How to open TLS connections.
+pub(crate) enum Connector {
+    Modern(Arc<rustls::ClientConfig>),
+    Old(OldTls),
+}
+
+/// An open connection, and what was agreed on for it.
+pub(crate) struct Connected {
+    pub stream: Box<dyn IoStream>,
+    pub http2: bool,
+    /// Such as `tls1.3`.
+    pub version: &'static str,
+    pub cipher: String,
+    /// The status that came with the server's certificate.
+    pub stapled: Option<Arc<str>>,
+}
+
+impl Connector {
+    pub(crate) async fn connect(
+        &self,
+        name: ServerName<'static>,
+        stream: Box<dyn IoStream>,
+    ) -> Result<Connected, String> {
+        let config = match self {
+            Connector::Modern(config) => config.clone(),
+            Connector::Old(old) => return old.connect(name, stream).await,
+        };
+        let connector = tokio_rustls::TlsConnector::from(config);
+        let stream = connector.connect(name, stream).await;
+        let stream = stream.map_err(|e| e.to_string())?;
+        let session = stream.get_ref().1;
+        let suite = session.negotiated_cipher_suite().map(|suite| suite.suite());
+        let suite = suite.and_then(|suite| suite.as_str()).unwrap_or_default();
+        Ok(Connected {
+            http2: session.alpn_protocol() == Some(b"h2"),
+            version: match session.protocol_version() {
+                Some(rustls::ProtocolVersion::TLSv1_3) => "tls1.3",
+                _ => "tls1.2",
+            },
+            cipher: suite.replace("TLS13_", "TLS_"),
+            stapled: crate::certs::stapled(session.peer_certificates()),
+            stream: Box::new(stream),
+        })
+    }
+}
+
 /// The TLS settings of a test: the same for every host, but for the client
 /// certificate.
 pub(crate) struct Tls {
-    everywhere: Arc<rustls::ClientConfig>,
+    everywhere: Arc<Connector>,
     /// Domain patterns and the settings for them.
-    by_domain: Vec<(Vec<String>, Arc<rustls::ClientConfig>)>,
+    by_domain: Vec<(Vec<String>, Arc<Connector>)>,
 }
 
 impl Tls {
@@ -183,7 +235,7 @@ impl Tls {
         })
     }
 
-    pub(crate) fn for_url(&self, url: &url::Url) -> Arc<rustls::ClientConfig> {
+    pub(crate) fn for_url(&self, url: &url::Url) -> Arc<Connector> {
         let host = url.host_str().unwrap_or_default();
         let mut configs = self.by_domain.iter();
         let own = configs.find(|(domains, _)| {
@@ -195,24 +247,23 @@ impl Tls {
     }
 }
 
-/// rustls has no weak ciphers to offer; those it lacks are left out.
-fn cipher_suites(names: &[String]) -> Result<rustls::crypto::CryptoProvider, ProtocolError> {
-    let mut provider = rustls::crypto::ring::default_provider();
+/// Leave only the ciphers `names` for TLS 1.2, and say which of them rustls does not have.
+fn choose(provider: &mut rustls::crypto::CryptoProvider, names: &[String]) -> Vec<String> {
     let named = |suite: &rustls::SupportedCipherSuite, name: &str| {
         suite.suite().as_str().is_some_and(|known| known == name)
     };
-    for name in names {
-        let known = provider.cipher_suites.iter();
-        if !known.clone().any(|suite| named(suite, name)) && !name.starts_with("TLS_AES") {
-            let all = known.filter_map(|suite| suite.suite().as_str());
-            let all: Vec<_> = all.filter(|name| !name.starts_with("TLS13")).collect();
-            tracing::warn!("cipher {name} is not supported, only {}", all.join(", "));
-        }
-    }
+    let missing = names.iter().filter(|name| {
+        let mut known = provider.cipher_suites.iter();
+        // Those of TLS 1.3 are always on.
+        !known.any(|suite| named(suite, name))
+            && !name.starts_with("TLS_AES")
+            && !name.starts_with("TLS_CHACHA20")
+    });
+    let missing = missing.cloned().collect();
     provider
         .cipher_suites
         .retain(|suite| suite.tls13().is_some() || names.iter().any(|name| named(suite, name)));
-    Ok(provider)
+    missing
 }
 
 /// The authorities that this machine trusts, for example a company's own, or those in
@@ -225,8 +276,7 @@ static SYSTEM_ROOTS: LazyLock<Vec<CertificateDer<'static>>> = LazyLock::new(|| {
     found.certs
 });
 
-/// Build a rustls [`rustls::ClientConfig`] from loadr TLS settings and what a
-/// script adds to them.
+/// Build a [`Connector`] from loadr TLS settings and what a script adds to them.
 ///
 /// Roots are the bundled webpki roots and this machine's; `ca_file` adds extra roots,
 /// `cert_file`/`key_file` enable client auth and `insecure_skip_verify`
@@ -236,7 +286,7 @@ pub(crate) fn client_config_for(
     script: &ScriptTls,
     base_dir: &Path,
     alpn: Vec<Vec<u8>>,
-) -> Result<rustls::ClientConfig, ProtocolError> {
+) -> Result<Connector, ProtocolError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     roots.add_parsable_certificates(SYSTEM_ROOTS.iter().cloned());
@@ -259,38 +309,49 @@ pub(crate) fn client_config_for(
 
     // Restrict TLS versions when configured (default: 1.2 + 1.3).
     let parse_ver = |v: &str| -> Result<u8, ProtocolError> {
-        match v
-            .trim()
-            .trim_start_matches("1.")
-            .trim_start_matches("TLSv1.")
-        {
+        match v.trim().trim_start_matches("TLSv").trim_start_matches("1.") {
+            "0" => Ok(0),
+            "1" => Ok(1),
             "2" => Ok(2),
             "3" => Ok(3),
             other => Err(ProtocolError::Tls(format!(
-                "unsupported TLS version `{other}` (use `1.2` or `1.3`)"
+                "unsupported TLS version `{other}` (use `1.0`, `1.1`, `1.2` or `1.3`)"
             ))),
         }
     };
     let min = tls.min_version.as_deref().map(parse_ver).transpose()?;
     let max = tls.max_version.as_deref().map(parse_ver).transpose()?;
+    let max = max.unwrap_or(3);
+    let min = min.unwrap_or(if max < 2 { 0 } else { 2 });
+    if min > max {
+        return Err(ProtocolError::Tls(
+            "TLS min_version is higher than max_version".to_string(),
+        ));
+    }
     let mut versions: Vec<&'static rustls::SupportedProtocolVersion> = Vec::new();
     for (n, v) in [
         (2u8, &rustls::version::TLS12),
         (3u8, &rustls::version::TLS13),
     ] {
-        if min.map(|m| n >= m).unwrap_or(true) && max.map(|m| n <= m).unwrap_or(true) {
+        if (min..=max).contains(&n) {
             versions.push(v);
         }
     }
-    if versions.is_empty() {
-        return Err(ProtocolError::Tls(
-            "TLS min_version/max_version exclude every supported version".to_string(),
-        ));
+    let mut provider = rustls::crypto::ring::default_provider();
+    let mut old = min < 2;
+    let mut names = tls.cipher_suites.clone();
+    if !names.is_empty() {
+        // Some know this one by a shorter name.
+        for name in names.iter_mut().filter(|it| it.ends_with("_POLY1305")) {
+            name.push_str("_SHA256");
+        }
+        for name in choose(&mut provider, &names) {
+            match old_tls::cipher(&name) {
+                Some(_) => old = true,
+                None => tracing::warn!("cipher {name} is not supported"),
+            }
+        }
     }
-    let provider = match tls.cipher_suites.as_slice() {
-        [] => rustls::crypto::ring::default_provider(),
-        names => cipher_suites(names)?,
-    };
     let provider = Arc::new(provider);
     let insecure = tls.insecure_skip_verify || script.insecure;
     let inner: Arc<dyn ServerCertVerifier> = if insecure {
@@ -305,11 +366,6 @@ pub(crate) fn client_config_for(
         inner,
         fetch_issuers: tls.fetch_issuers,
     };
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&versions)
-        .map_err(|e| ProtocolError::Tls(format!("no cipher for these TLS versions: {e}")))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier));
     let given = tls.identities.iter().find(|it| it.domains.is_empty());
     let given = given.filter(|_| script.cert.is_none() && script.key.is_none());
     let cert = script.cert.as_ref().or(given.map(|it| &it.cert));
@@ -337,6 +393,22 @@ pub(crate) fn client_config_for(
             ))
         }
     };
+    if old {
+        let ciphers: Vec<_> = names.iter().filter_map(|it| old_tls::cipher(it)).collect();
+        if ciphers.is_empty() && !names.is_empty() {
+            let text = "none of the ciphers is supported".to_string();
+            return Err(ProtocolError::Tls(text));
+        }
+        let verifier = Arc::new(verifier);
+        let old = OldTls::new((min, max), &ciphers, identity.as_ref(), &alpn, verifier);
+        let old = old.map_err(|e| ProtocolError::Tls(format!("cannot use older TLS: {e}")))?;
+        return Ok(Connector::Old(old));
+    }
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&versions)
+        .map_err(|e| ProtocolError::Tls(format!("no cipher for these TLS versions: {e}")))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier));
     let mut config = match identity {
         Some((certs, key)) => builder
             .with_client_auth_cert(certs, key)
@@ -345,7 +417,7 @@ pub(crate) fn client_config_for(
     };
 
     config.alpn_protocols = alpn;
-    Ok(config)
+    Ok(Connector::Modern(Arc::new(config)))
 }
 
 /// SNI server name for `url`, honoring the `server_name` override.
@@ -387,10 +459,10 @@ mod tests {
             };
             client_config_for(&TlsConfig::default(), &script, Path::new("."), vec![])
         };
-        assert!(config(Some("secret"))
-            .expect("config")
-            .client_auth_cert_resolver
-            .has_certs());
+        let Ok(Connector::Modern(open)) = config(Some("secret")) else {
+            panic!("no config");
+        };
+        assert!(open.client_auth_cert_resolver.has_certs());
         assert!(config(Some("wrong")).is_err());
         assert!(config(None).is_err());
     }

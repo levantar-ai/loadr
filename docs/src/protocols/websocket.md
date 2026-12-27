@@ -39,3 +39,7 @@ response body; `extras` exposes `msgs_sent`, `msgs_received` and
 
 wss:// uses the same TLS configuration as HTTP (custom CAs, mTLS,
 `insecure_skip_verify`).
+
+## From a script
+
+To talk both ways, or keep several connections open, use a [script](../js/api.md#websocket-v8).

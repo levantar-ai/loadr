@@ -38,6 +38,7 @@ defaults:
     keep_alive: true                    # reuse connections within a VU
     proxy: http://proxy.internal:3128
     cookies: true                       # automatic per-VU cookie jar
+    requests_per_second: 100            # ceiling for all scenarios together (default none)
     tls:
       insecure_skip_verify: false
       ca_file: ./ca.pem                 # extra trusted roots

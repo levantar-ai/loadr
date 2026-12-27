@@ -20,7 +20,9 @@ use hyper::body::{Body, Frame, SizeHint};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use loadr_config::{HttpDefaults, HttpVersionPref};
 use loadr_core::error::ProtocolError;
-use loadr_core::protocol::{PreparedRequest, ProtocolHandler, ProtocolResponse, Timings};
+use loadr_core::protocol::{
+    LastConnection, PreparedRequest, ProtocolHandler, ProtocolResponse, Timings,
+};
 use loadr_core::vu::VuContext;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
@@ -135,11 +137,11 @@ impl PooledSender {
     }
 }
 
-/// Per-VU connection pool with when each connection was last used, stored in
-/// `VuContext::extensions`.
+/// Per-VU connection pool, stored in `VuContext::extensions`: when each connection
+/// was last used, and what [`LastConnection`] says of it.
 #[derive(Default)]
 struct HttpPool {
-    conns: HashMap<PoolKey, (PooledSender, Instant)>,
+    conns: HashMap<PoolKey, (PooledSender, Instant, Arc<str>)>,
 }
 
 /// Per-VU HTTP cache (JMeter HTTP Cache Manager). Stores cacheable GET
@@ -300,7 +302,11 @@ impl HttpHandler {
     /// Establish a new connection: DNS → TCP → (CONNECT tunnel) → (TLS) →
     /// hyper handshake. Fills `timings` phase-by-phase. Errors are transport
     /// failures reported as strings (they become `ProtocolResponse::error`).
-    async fn connect(&self, url: &Url, timings: &mut Timings) -> Result<PooledSender, String> {
+    async fn connect(
+        &self,
+        url: &Url,
+        timings: &mut Timings,
+    ) -> Result<(PooledSender, Arc<str>), String> {
         let https = url.scheme() == "https";
         let (target_host, target_port) = host_port(url)?;
         let via_proxy = self.proxy.is_some();
@@ -333,7 +339,7 @@ impl HttpHandler {
         };
 
         let start = Instant::now();
-        let mut tcp = TcpStream::connect(addr)
+        let mut tcp = loadr_core::protocol::connect(addr)
             .await
             .map_err(|e| format!("connection to {addr} failed: {e}"))?;
         let _ = tcp.set_nodelay(true);
@@ -346,6 +352,7 @@ impl HttpHandler {
         }
 
         let use_h2;
+        let mut about = format!("{}\n{}", addr.ip(), addr.port());
         let stream: Box<dyn IoStream> = if https {
             let start = Instant::now();
             let connector = tokio_rustls::TlsConnector::from(self.tls.clone());
@@ -355,7 +362,15 @@ impl HttpHandler {
                 format!("tls handshake with {target_host}:{target_port} failed: {e}")
             })?;
             timings.tls_ms = ms_since(start);
-            use_h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+            let session = tls.get_ref().1;
+            use_h2 = session.alpn_protocol() == Some(b"h2");
+            let version = match session.protocol_version() {
+                Some(rustls::ProtocolVersion::TLSv1_3) => "tls1.3",
+                _ => "tls1.2",
+            };
+            let suite = session.negotiated_cipher_suite().map(|suite| suite.suite());
+            let suite = suite.and_then(|suite| suite.as_str()).unwrap_or_default();
+            about.push_str(&format!("\n{version}\n{}", suite.replace("TLS13_", "TLS_")));
             Box::new(tls)
         } else {
             // Plaintext: HTTP/2 only with prior knowledge (and never to a proxy,
@@ -388,7 +403,7 @@ impl HttpHandler {
             PooledSender::H1(sender)
         };
         timings.connect_ms += ms_since(start);
-        Ok(sender)
+        Ok((sender, about.into()))
     }
 
     /// Build the `http::Request` for one hop, returning the request, the
@@ -516,7 +531,7 @@ impl HttpHandler {
             pool.conns.remove(&key)
         };
         let pooled = match pooled {
-            Some((sender, last_used)) => {
+            Some((sender, last_used, about)) => {
                 // Nothing watched the connection since then if the runtime only
                 // runs during requests, so let it notice that the server hung up:
                 // the first turn collects the event, the second one handles it.
@@ -525,19 +540,21 @@ impl HttpHandler {
                     tokio::task::yield_now().await;
                     tokio::task::yield_now().await;
                 }
-                Some(sender)
+                Some((sender, about))
             }
             None => None,
         };
         let mut sender = match pooled {
-            Some(mut s) if !s.is_closed() => match s.ready().await {
-                Ok(()) => Some(s),
+            Some((mut s, about)) if !s.is_closed() => match s.ready().await {
+                Ok(()) => Some((s, about)),
                 Err(_) => None,
             },
             _ => None,
         };
         let reused = sender.is_some();
-        let mut sender = match sender.take() {
+        let last = ctx.extensions.get_or_insert_with(LastConnection::default);
+        last.0 = None;
+        let (mut sender, about) = match sender.take() {
             Some(s) => s,
             None => match self.connect(url, &mut timings).await {
                 Ok(s) => s,
@@ -549,6 +566,9 @@ impl HttpHandler {
         if !reused {
             timings.blocked_ms = timings.dns_ms + timings.connect_ms + timings.tls_ms;
         }
+
+        let last = ctx.extensions.get_or_insert_with(LastConnection::default);
+        last.0 = Some(Arc::clone(&about));
 
         let (req, sent_at, bytes_sent) =
             self.build_request(ctx, request, url, method, body, sender.is_h2())?;
@@ -633,7 +653,7 @@ impl HttpHandler {
             .unwrap_or(false);
         if self.keep_alive && !conn_close && !sender.is_closed() {
             let pool = ctx.extensions.get_or_insert_with(HttpPool::default);
-            pool.conns.insert(key, (sender, Instant::now()));
+            pool.conns.insert(key, (sender, Instant::now(), about));
         }
 
         let headers: Vec<(String, String)> = parts

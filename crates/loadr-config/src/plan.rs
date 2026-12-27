@@ -72,6 +72,10 @@ pub struct TestPlan {
     /// Plugins to load for this test.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginRef>,
+    /// Statistics that the end-of-run summary shows for timings, e.g.
+    /// `[avg, max, p(99.99)]` (default: avg, min, med, max, p(90), p(95), p(99)).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub summary_trend_stats: Vec<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -147,6 +151,19 @@ pub struct HttpDefaults {
     /// (`host` or `host:port` → `ip` or `ip:port`). k6's `options.hosts`.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub hosts: IndexMap<String, String>,
+    /// Most requests per second of the whole test, over all scenarios.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_per_second: Option<f64>,
+    /// Most requests a script's `http.batch()` sends at once (default `20`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<u32>,
+    /// Like `batch`, for each host (default `6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_per_host: Option<u32>,
+    /// Keep the cookies of a JavaScript test from one iteration to the next.
+    /// Users of YAML tests always keep theirs.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keep_cookies: bool,
 }
 
 impl HttpDefaults {
@@ -176,6 +193,10 @@ impl Default for HttpDefaults {
             discard_response_bodies: false,
             tracing: false,
             hosts: IndexMap::new(),
+            requests_per_second: None,
+            batch: None,
+            batch_per_host: None,
+            keep_cookies: false,
         }
     }
 }
@@ -220,6 +241,10 @@ pub struct TlsConfig {
     /// Maximum TLS version: `1.2` or `1.3` (default: highest supported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_version: Option<String>,
+    /// Client certificate and key that a script gave, in PEM format. Never
+    /// written anywhere.
+    #[serde(skip)]
+    pub identity: Option<(String, String)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +329,12 @@ pub struct Scenario {
     /// Tags added to all samples from this scenario.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tags: BTreeMap<String, String>,
+    /// Environment variables of this scenario only.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Iterations that end sooner wait until this much time has passed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_iteration_duration: Option<Dur>,
 }
 
 /// Chaos / fault-injection hooks applied to every request in a scenario:

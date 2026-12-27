@@ -107,7 +107,7 @@ impl TcpHandler {
         let addr = resolve(&host, port, &mut timings).await?;
 
         let connect_start = Instant::now();
-        let mut stream = TcpStream::connect(addr)
+        let mut stream = loadr_core::protocol::connect(addr)
             .await
             .map_err(|e| format!("connection to {addr} failed: {e}"))?;
         let _ = stream.set_nodelay(true);

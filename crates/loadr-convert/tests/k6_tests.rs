@@ -272,3 +272,34 @@ fn script_without_default_function_fails() {
         .expect_err("no default function");
     assert!(matches!(err, ConvertError::Js(_)), "got {err:?}");
 }
+
+#[test]
+fn limits_statistics_and_tls_options_carry_over() {
+    let options = serde_json::json!({
+        "rps": 50, "batch": 5, "batchPerHost": 2, "noCookiesReset": true,
+        "minIterationDuration": "2s", "summaryTrendStats": ["avg", "p(99.9)", "nonsense"],
+        "tlsVersion": { "min": "tls1.2", "max": "tls1.3" },
+        "tlsAuth": [{ "cert": "CERT", "key": "KEY" }],
+        "scenarios": {
+            "a": { "executor": "constant-vus", "vus": 1, "duration": "1s", "env": { "N": 1 } },
+        },
+    });
+    let (plan, warnings) = loadr_convert::plan_from_options(options.as_object());
+    let http = &plan.defaults.http;
+    assert_eq!(http.requests_per_second, Some(50.0));
+    assert_eq!((http.batch, http.batch_per_host), (Some(5), Some(2)));
+    assert!(http.keep_cookies);
+    assert_eq!(http.tls.min_version.as_deref(), Some("1.2"));
+    assert_eq!(http.tls.max_version.as_deref(), Some("1.3"));
+    assert_eq!(http.tls.identity, Some(("CERT".into(), "KEY".into())));
+    assert_eq!(plan.summary_trend_stats, ["avg", "p(99.9)"]);
+    let scenario = &plan.scenarios["a"];
+    assert_eq!(scenario.env["N"], "1");
+    let least = scenario.min_iteration_duration.expect("duration");
+    assert_eq!(least.as_duration().as_secs(), 2);
+    // Only the statistic that does not exist, and the key is not in the plan's text.
+    let elements: Vec<_> = warnings.iter().map(|w| w.element.as_str()).collect();
+    assert_eq!(elements, ["options.summaryTrendStats"]);
+    let text = serde_yaml::to_string(&plan).expect("yaml");
+    assert!(!text.contains("KEY"), "{text}");
+}

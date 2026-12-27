@@ -22,7 +22,6 @@ use loadr_config::HttpDefaults;
 use loadr_core::error::ProtocolError;
 use loadr_core::protocol::{PreparedRequest, ProtocolHandler, ProtocolResponse, Timings};
 use loadr_core::vu::VuContext;
-use tokio::net::TcpStream;
 use url::Url;
 
 use crate::net::{host_port, ms_since, resolve, IoStream};
@@ -265,7 +264,7 @@ impl SseHandler {
             .map_err(|e| transport(e, timings))?;
 
         let connect_start = Instant::now();
-        let tcp = TcpStream::connect(addr)
+        let tcp = loadr_core::protocol::connect(addr)
             .await
             .map_err(|e| transport(format!("connection to {addr} failed: {e}"), timings))?;
         let _ = tcp.set_nodelay(true);

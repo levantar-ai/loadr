@@ -83,18 +83,32 @@ pub const BUILTIN_METRIC_DEFS: &[(&str, MetricKind, bool)] = &[
     ("faults_injected", MetricKind::Counter, false),
     ("data_sent", MetricKind::Counter, false),
     ("data_received", MetricKind::Counter, false),
+    ("ws_sessions", MetricKind::Counter, false),
     ("ws_connecting", MetricKind::Trend, true),
     ("ws_session_duration", MetricKind::Trend, true),
     ("ws_msgs_sent", MetricKind::Counter, false),
     ("ws_msgs_received", MetricKind::Counter, false),
+    ("ws_ping", MetricKind::Trend, true),
     ("grpc_reqs", MetricKind::Counter, false),
     ("grpc_req_duration", MetricKind::Trend, true),
+    ("grpc_streams", MetricKind::Counter, false),
+    ("grpc_streams_msgs_sent", MetricKind::Counter, false),
+    ("grpc_streams_msgs_received", MetricKind::Counter, false),
     ("tcp_reqs", MetricKind::Counter, false),
     ("tcp_req_duration", MetricKind::Trend, true),
     ("udp_reqs", MetricKind::Counter, false),
     ("udp_req_duration", MetricKind::Trend, true),
     ("graphql_reqs", MetricKind::Counter, false),
     ("graphql_req_duration", MetricKind::Trend, true),
+    ("browser_web_vital_ttfb", MetricKind::Trend, true),
+    ("browser_web_vital_fcp", MetricKind::Trend, true),
+    ("browser_web_vital_lcp", MetricKind::Trend, true),
+    ("browser_web_vital_inp", MetricKind::Trend, true),
+    ("browser_web_vital_cls", MetricKind::Trend, false),
+    ("browser_http_req_duration", MetricKind::Trend, true),
+    ("browser_http_req_failed", MetricKind::Rate, false),
+    ("browser_data_sent", MetricKind::Counter, false),
+    ("browser_data_received", MetricKind::Counter, false),
 ];
 
 /// Registry of known metrics: built-ins, YAML custom metrics, and metrics
@@ -238,6 +252,8 @@ impl RequestSamples {
 pub enum Emission {
     Sample(Sample),
     Request(RequestSamples),
+    /// Every VU has loaded: the test's time counts from here.
+    StartClock,
 }
 
 /// Cloneable fan-in handle that VUs use to emit samples.
@@ -260,6 +276,10 @@ impl MetricsBus {
 
     pub fn request(&self, samples: RequestSamples) {
         let _ = self.tx.send(Emission::Request(samples));
+    }
+
+    pub fn start_clock(&self) {
+        let _ = self.tx.send(Emission::StartClock);
     }
 
     pub fn emit_value(&self, metric: &Arc<str>, kind: MetricKind, value: f64, tags: &Arc<Tags>) {

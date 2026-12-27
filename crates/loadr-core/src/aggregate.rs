@@ -378,6 +378,12 @@ impl Aggregator {
         }
     }
 
+    /// Count the test's time from now on; what was recorded so far stays.
+    pub fn start_clock(&mut self) {
+        self.start = Instant::now();
+        self.last_snapshot = self.start;
+    }
+
     pub fn elapsed(&self) -> Duration {
         self.start.elapsed()
     }

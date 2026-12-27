@@ -32,9 +32,13 @@ Kinds: **Counter** (sum), **Gauge** (last/min/max), **Rate** (pass fraction),
 
 | Metric | Kind |
 |---|---|
-| `ws_connecting`, `ws_session_duration` | Trend |
-| `ws_msgs_sent`, `ws_msgs_received` | Counter |
+| `ws_connecting`, `ws_session_duration`, `ws_ping` (scripts) | Trend |
+| `ws_msgs_sent`, `ws_msgs_received`, `ws_sessions` (scripts) | Counter |
 | `grpc_reqs` / `grpc_req_duration` | Counter / Trend |
+| `grpc_streams`, `grpc_streams_msgs_sent`, `grpc_streams_msgs_received` (scripts) | Counter |
+| `browser_http_req_duration` / `browser_http_req_failed` (scripts) | Trend / Rate |
+| `browser_data_sent`, `browser_data_received` (scripts) | Counter |
+| `browser_web_vital_ttfb`, `_fcp`, `_lcp`, `_inp`, `_cls` (scripts) | Trend, tagged `rating` |
 | `graphql_reqs` / `graphql_req_duration` | Counter / Trend |
 | `tcp_reqs` / `tcp_req_duration` | Counter / Trend |
 | `udp_reqs` / `udp_req_duration` | Counter / Trend |

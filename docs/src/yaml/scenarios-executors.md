@@ -17,6 +17,8 @@ scenarios:
     pacing: { iterations_per_second: 10 }   # constant-throughput governor
     think_time: { type: constant, duration: 1s }  # default pause after each request
     tags: { kind: api }          # tags on all samples from this scenario
+    env: { REGION: eu }          # ${env.REGION} and __ENV.REGION in this scenario only
+    min_iteration_duration: 2s   # shorter iterations wait until this long has passed
 ```
 
 The scenario `tags` map (name → value) is attached to every sample from the

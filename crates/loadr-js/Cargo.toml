@@ -28,6 +28,14 @@ url = { workspace = true }
 swc_ts_fast_strip = { workspace = true }
 tungstenite = { workspace = true }
 ring = { workspace = true }
+aes = { workspace = true }
+aes-gcm = { workspace = true }
+p256 = { workspace = true }
+p384 = { workspace = true }
+p521 = { workspace = true }
+num-bigint = { workspace = true }
+flate2 = { workspace = true }
+brotli = { workspace = true }
 swc_common = { workspace = true }
 bytes = { workspace = true }
 http-body-util = { workspace = true }

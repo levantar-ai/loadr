@@ -78,8 +78,10 @@ export function buy() { http.post(`${__ENV.BASE_URL}/cart`, { sku: 1 }); }
 
 - `options` takes `scenarios` (or just `vus` with `duration`, `iterations` or
   `stages`), `thresholds`, `tags`, `hosts`, `userAgent`, `maxRedirects`,
-  `insecureSkipTLSVerify`, `discardResponseBodies` and `noConnectionReuse`. loadr
-  warns about any other. Without `options` the test is one iteration.
+  `insecureSkipTLSVerify`, `discardResponseBodies`, `noConnectionReuse` and those in
+  the table below. loadr warns about any other. Without `options` the test is one
+  iteration.
+- The test's clock starts once every user has loaded the script.
 - An iteration may take 10 minutes, and starts without cookies.
 - `handleSummary(data)` may return an object of files to write, by path, with
   `stdout` for the console. They must be in the working directory or the test's
@@ -90,16 +92,29 @@ export function buy() { http.post(`${__ENV.BASE_URL}/cart`, { sku: 1 }); }
 - Scripts run directly use V8. With `--controller`, `-e KEY=VALUE` is refused:
   set the variables where the agents run.
 
+| Option | Effect |
+|---|---|
+| `rps` | most requests per second of all scenarios together |
+| `batch`, `batchPerHost` | how many requests `http.batch()` sends at once (20, and 6 per host) |
+| `minIterationDuration` | shorter iterations wait until this long has passed |
+| `noCookiesReset` | keep cookies from one iteration to the next |
+| `summaryTrendStats` | what the summary shows for timings, e.g. `['avg', 'p(99.9)', 'count']` |
+| `throw` | requests that get no response throw |
+| `tlsAuth`, `tlsVersion` | one client certificate `[{ cert, key }]` in PEM format; `{ min: 'tls1.2', max: 'tls1.3' }` |
+| `env` of a scenario | adds to `__ENV` in that scenario |
+
+loadr does not send the key in `tlsAuth` to agents and refuses such a test with
+`--controller`: name the files in a YAML test's `tls:` block instead.
+
 ## Choosing an engine
 
 Both engines are compiled into the `loadr` binary and run the same scripts with
 the same standard library; there is nothing else to install.
 
 - `v8` (default) — JIT-compiled, and the only engine that can import your own
-  files and npm packages.
-- `quickjs` — a small interpreter. A VU with a simple script needs about
-  0.2 MB instead of 1.2 MB, so set `js.engine: quickjs` for very high
-  VU counts.
+  files and npm packages, and use WebSocket, gRPC and browser pages from scripts.
+- `quickjs` — a small interpreter. The process starts about 10 MB smaller. Each VU
+  with a simple script then takes about 0.2 MB on either engine.
 
 ### Importing files and npm packages (V8)
 
@@ -118,9 +133,9 @@ and dynamic `import()` work as they do in Node, with these limits:
   `crypto`, `events`, `path`, `perf_hooks`, `process`, `querystring`, `stream`,
   `string_decoder`, `timers`, `url` (only `URL` and `URLSearchParams`) and `util`.
   Packages that need others (`fs`, `net`, `http`, ...) fail to load.
-- `crypto` has hashes, HMAC, random values and signing with RSA and EC (P-256,
-  P-384) keys in PEM format, which covers creating tokens with `jsonwebtoken`. It
-  cannot verify RSA or EC signatures, encrypt, or derive keys.
+- `crypto` has hashes, HMAC, random values, RSA and EC signatures with keys in PEM
+  format, AES in CBC, CTR and GCM mode, RSA encryption, PBKDF2 and HKDF. That covers
+  creating and checking tokens with `jsonwebtoken`. It cannot generate RSA keys.
 - These globals are provided: `Buffer`, `process`, `performance`, `URL`, `URLSearchParams`, `TextEncoder`,
   `TextDecoder` (UTF-8 only), `Event`, `EventTarget`, `queueMicrotask`,
   `setTimeout`, `setInterval`, `setImmediate` and their `clear` functions.
@@ -201,7 +216,8 @@ the others. Each VU has:
   each; set `memory_limit_mb` to give every VU an engine and a limit to itself;
 - a wall-clock interrupt per call (`timeout`) — infinite loops are killed;
 - no filesystem or network access except through the provided APIs
-  (`open()` is restricted to the test's directory).
+  (`open()` is restricted to the test's directory and those given with
+  `--allow-read <DIR>`).
 
 On x86-64 Linux, V8 has 4 GB for the scripts of all VUs in one process. Keep large data in a `SharedArray`, which does not count, and spread
 bigger tests over several [agents](../distributed/overview.md).

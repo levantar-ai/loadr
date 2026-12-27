@@ -18,6 +18,10 @@ pub struct RunArgs {
     /// variable for this run. Repeatable.
     #[arg(short, long)]
     pub env: Vec<String>,
+    /// Let scripts `open()` files below this directory too, not only those next
+    /// to the test. Repeatable.
+    #[arg(long, value_name = "DIR")]
+    pub allow_read: Vec<PathBuf>,
     /// Override VU count (single-scenario tests only)
     #[arg(long)]
     pub vus: Option<u64>,
@@ -254,6 +258,7 @@ fn load_yaml(
 async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
     let mut opts = loadr_config::LoadOptions::new();
     opts.env = script_test::apply_env(&args.env)?;
+    loadr_core::script::allow_reads(&args.allow_read).map_err(anyhow::Error::msg)?;
     opts.check_files = true;
     let (loaded, yaml) = if script_test::is_script(&args.test) {
         let duration = args.duration.as_deref();
@@ -534,11 +539,19 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
         !args.env.iter().any(|entry| entry.contains('=')),
         "-e KEY=VALUE is not sent to agents; set the variable where they run"
     );
+    anyhow::ensure!(
+        args.allow_read.is_empty(),
+        "--allow-read does not work with --controller: agents have only the test's own files"
+    );
     let mut load_opts = loadr_config::LoadOptions::new();
     load_opts.env = script_test::apply_env(&args.env)?;
     let (plan, yaml) = if script_test::is_script(&args.test) {
         let duration = args.duration.as_deref();
         let (loaded, yaml) = script_test::load(&args.test, args.vus, duration, &load_opts)?;
+        anyhow::ensure!(
+            loaded.plan.defaults.http.tls.identity.is_none(),
+            "`tlsAuth` keys are not sent to agents; use a YAML test with `defaults.http.tls`"
+        );
         (loaded.plan, yaml)
     } else {
         let yaml = std::fs::read_to_string(&args.test)?;

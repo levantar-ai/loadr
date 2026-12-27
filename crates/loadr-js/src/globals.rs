@@ -615,6 +615,37 @@ fn b64_engine(variant: Option<&str>) -> Result<&'static base64::engine::GeneralP
     }
 }
 
+/// `data` in the format of a `Content-Encoding`.
+pub fn compress(format: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::{write, Compression};
+    use std::io::Write as _;
+    let failed = |e: std::io::Error| format!("cannot compress the body: {e}");
+    match format {
+        "gzip" => {
+            let mut encoder = write::GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(data).map_err(failed)?;
+            encoder.finish().map_err(failed)
+        }
+        "deflate" => {
+            let mut encoder = write::ZlibEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(data).map_err(failed)?;
+            encoder.finish().map_err(failed)
+        }
+        "br" => {
+            let mut out = Vec::new();
+            let params = brotli::enc::BrotliEncoderParams {
+                quality: 5,
+                ..Default::default()
+            };
+            brotli::BrotliCompress(&mut &data[..], &mut out, &params).map_err(failed)?;
+            Ok(out)
+        }
+        _ => Err(format!(
+            "compression: \"{format}\" is not supported (use gzip, deflate or br)"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

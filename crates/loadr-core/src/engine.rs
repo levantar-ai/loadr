@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::aggregate::{Aggregator, Snapshot};
 use crate::error::EngineError;
 use crate::executor::{partition_spec, run_scenario, ExecEnv, ScenarioRunSpec};
-use crate::flow::{FlowRunner, ScenarioProgram};
+use crate::flow::{FlowRunner, Goal, ScenarioProgram, Throttle};
 use crate::metrics::{BuiltinMetrics, Emission, MetricRegistry, MetricsBus, Sample, Tags};
 use crate::output::Output;
 use crate::protocol::ProtocolRegistry;
@@ -168,6 +168,7 @@ pub struct Engine {
     snapshot_interval: Duration,
     http_defaults: Arc<loadr_config::HttpDefaults>,
     standalone: bool,
+    summary_trend_stats: Vec<String>,
     // Handle plumbing.
     handle: RunHandle,
     snapshots_tx: watch::Sender<Arc<Snapshot>>,
@@ -248,7 +249,8 @@ impl Engine {
             registry,
             base_dir: base_dir.clone(),
             setup_data: parking_lot::RwLock::new(serde_json::Value::Null),
-            started: std::time::Instant::now(),
+            started: parking_lot::RwLock::new(std::time::Instant::now()),
+            counts: Default::default(),
         });
 
         // Thresholds.
@@ -259,6 +261,10 @@ impl Engine {
         let mut external_targets = HashMap::new();
         let scale_map: HashMap<String, watch::Sender<u64>> = HashMap::new();
         let scale = Arc::new(parking_lot::Mutex::new(scale_map));
+        let test_throttle = plan.defaults.http.requests_per_second;
+        // Every agent sends its share.
+        let agents = opts.partition.map_or(1, |(_, count)| count) as f64;
+        let test_throttle = test_throttle.map(|rate| Arc::new(Throttle::new(rate / agents)));
         for (name, scenario) in &plan.scenarios {
             let mut spec = scenario
                 .executor_spec()
@@ -271,15 +277,13 @@ impl Engine {
                 scale.lock().insert(name.clone(), tx);
                 external_targets.insert(name.clone(), rx);
             }
-            let program = Arc::new(ScenarioProgram::compile(&plan, name, scenario, &base_dir)?);
+            let mut program = ScenarioProgram::compile(&plan, name, scenario, &base_dir)?;
+            program.test_throttle = test_throttle.clone();
+            let program = Arc::new(program);
             scenarios.push(PreparedScenario {
                 run_spec: ScenarioRunSpec {
                     name: Arc::from(name.as_str()),
                     spec,
-                    start_time: scenario
-                        .start_time
-                        .map(|d| d.as_duration())
-                        .unwrap_or(Duration::ZERO),
                     graceful_stop: scenario
                         .graceful_stop
                         .map(|d| d.as_duration())
@@ -332,6 +336,7 @@ impl Engine {
             snapshot_interval: opts.snapshot_interval,
             http_defaults: Arc::new(plan.defaults.http.clone()),
             standalone: plan.js.as_ref().is_some_and(|js| js.standalone),
+            summary_trend_stats: plan.summary_trend_stats.clone(),
             handle,
             snapshots_tx,
             thresholds_tx,
@@ -388,6 +393,7 @@ impl Engine {
             think_time: None,
             pacing: None,
             throttle: None,
+            test_throttle: None,
             faults: None,
             barriers: parking_lot::Mutex::new(std::collections::HashMap::new()),
             tags: Arc::new({
@@ -398,6 +404,9 @@ impl Engine {
             http: self.http_defaults.clone(),
             cookies_auto: self.http_defaults.cookies,
             standalone: self.standalone,
+            env: Default::default(),
+            min_iteration_duration: Duration::ZERO,
+            goal: Goal::Iterations(1),
             executor: Default::default(),
             start_time: Duration::ZERO,
             iterations: Default::default(),
@@ -438,6 +447,7 @@ impl Engine {
             .iter()
             .map(|_| Arc::new(AtomicU64::new(0)))
             .collect();
+        *self.run_ctx.counts.active.lock() = active_counters.clone();
         let gauge_task = {
             let bus = bus.clone();
             let builtins = self.builtins.clone();
@@ -466,6 +476,8 @@ impl Engine {
 
         // Spawn scenarios.
         let vu_ids = Arc::new(AtomicU64::new(0));
+        let (loading, mut loaded) = mpsc::channel(1);
+        let (start_tx, start) = watch::channel(None);
         let mut scenario_tasks = Vec::new();
         let scenario_names: Vec<String> = self
             .scenarios
@@ -490,6 +502,8 @@ impl Engine {
                 vu_ids: vu_ids.clone(),
                 active_vus: active_counters[i].clone(),
                 abort_tx: abort_tx.clone(),
+                loading: Some(loading.clone()),
+                start: start.clone(),
                 external_target: self
                     .external_targets
                     .get(prepared.run_spec.name.as_ref())
@@ -498,6 +512,15 @@ impl Engine {
             scenario_tasks.push(tokio::spawn(run_scenario(prepared.run_spec, env)));
         }
         drop(abort_tx);
+
+        // Nobody sends: this ends when every VU that starts with the test has
+        // loaded its script.
+        drop(loading);
+        let _ = loaded.recv().await;
+        let now = std::time::Instant::now();
+        *self.run_ctx.started.write() = now;
+        bus.start_clock();
+        let _ = start_tx.send(Some(now));
 
         // Wait for completion or abort.
         let mut aborted: Option<String> = None;
@@ -573,6 +596,7 @@ impl Engine {
             threshold_statuses,
             aborted.clone(),
             timeline,
+            &self.summary_trend_stats,
         );
         for output in &mut outputs {
             output.finish(&summary).await;
@@ -659,6 +683,7 @@ fn record(
                 samples.push(sample);
             }
         }
+        Emission::StartClock => agg.start_clock(),
         Emission::Request(request) => {
             agg.record_all(&request.tags, request.each(builtins));
             if let Some(samples) = samples {

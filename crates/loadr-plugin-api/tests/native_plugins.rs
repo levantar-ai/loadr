@@ -42,7 +42,8 @@ fn minimal_vu() -> VuContext {
         registry: Arc::new(MetricRegistry::with_builtins()),
         base_dir: ".".into(),
         setup_data: parking_lot::RwLock::new(serde_json::Value::Null),
-        started: std::time::Instant::now(),
+        started: std::time::Instant::now().into(),
+        counts: Default::default(),
     });
     VuContext::new(1, Arc::from("test"), Arc::new(Tags::new()), bus, run, true)
 }
@@ -80,6 +81,7 @@ async fn output_plugin_writes_report_file() {
         Vec::new(),
         None,
         Vec::new(),
+        &[],
     );
     output.finish(&summary).await;
 

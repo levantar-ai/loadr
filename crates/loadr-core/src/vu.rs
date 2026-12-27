@@ -2,7 +2,8 @@
 //! the template expression resolver.
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use rand::rngs::SmallRng;
@@ -20,6 +21,12 @@ pub struct Extensions {
 }
 
 impl Extensions {
+    pub fn get<T: Any + Send>(&self) -> Option<&T> {
+        self.map
+            .get(&TypeId::of::<T>())
+            .and_then(|b| b.downcast_ref())
+    }
+
     pub fn get_mut<T: Any + Send>(&mut self) -> Option<&mut T> {
         self.map
             .get_mut(&TypeId::of::<T>())
@@ -53,8 +60,21 @@ pub struct RunContext {
     pub base_dir: std::path::PathBuf,
     /// Data from JS `setup()`.
     pub setup_data: parking_lot::RwLock<serde_json::Value>,
-    /// When the run was prepared.
-    pub started: std::time::Instant,
+    /// When the test's clock started: once every VU had loaded its script.
+    pub started: parking_lot::RwLock<std::time::Instant>,
+    pub counts: RunCounts,
+}
+
+/// How far the run is, for scripts that ask.
+#[derive(Default)]
+pub struct RunCounts {
+    pub completed: AtomicU64,
+    /// Iterations cut short by the end of the test.
+    pub interrupted: AtomicU64,
+    /// VUs whose script is loaded.
+    pub initialized: AtomicU64,
+    /// Running VUs of each scenario.
+    pub active: parking_lot::Mutex<Vec<Arc<AtomicU64>>>,
 }
 
 /// Everything one virtual user owns.
@@ -71,6 +91,8 @@ pub struct VuContext {
     pub cookies: CookieJar,
     pub metrics: MetricsBus,
     pub run: Arc<RunContext>,
+    /// Environment variables of this scenario only.
+    pub env: Arc<BTreeMap<String, String>>,
     pub rng: SmallRng,
     pub extensions: Extensions,
     /// Per-VU data feeder state (cursors + shuffle orders).
@@ -83,6 +105,8 @@ pub struct VuContext {
     pub scenario_iteration: u64,
     /// Set by a script to stop the whole test.
     pub abort: Option<String>,
+    /// Cancelled when the VU has to stop, even in the middle of an iteration.
+    pub stop: tokio_util::sync::CancellationToken,
     /// The tag sets of the latest samples.
     tag_sets: parking_lot::Mutex<std::collections::VecDeque<TagSet>>,
 }
@@ -129,6 +153,7 @@ impl VuContext {
             cookies: CookieJar::new(cookies_auto),
             metrics,
             run,
+            env: Default::default(),
             rng: SmallRng::seed_from_u64(0x10ad ^ vu_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             extensions: Extensions::default(),
             data_state: crate::data::VuFeedState::new(),
@@ -136,6 +161,7 @@ impl VuContext {
             last_request_failed: false,
             scenario_iteration: 0,
             abort: None,
+            stop: Default::default(),
             tag_sets: Default::default(),
         }
     }
@@ -191,6 +217,10 @@ impl VuContext {
         Ok(row)
     }
 
+    pub fn env_var(&self, name: &str) -> Option<&String> {
+        self.env.get(name).or_else(|| self.run.env.get(name))
+    }
+
     /// Resolve a `${...}` template expression. Returns `None` for unknown
     /// references and `Err` for exhausted `stop`-mode data sources.
     ///
@@ -198,7 +228,7 @@ impl VuContext {
     pub fn resolve_expr(&mut self, expr: &str) -> Result<Option<String>, NextRowError> {
         // Namespaced references.
         if let Some(name) = expr.strip_prefix("env.") {
-            return Ok(self.run.env.get(name).cloned());
+            return Ok(self.env_var(name).cloned());
         }
         if let Some(name) = expr.strip_prefix("vars.") {
             return Ok(self.run.variables.get(name).map(json_to_string));
@@ -273,7 +303,8 @@ mod tests {
             registry: Arc::new(MetricRegistry::with_builtins()),
             base_dir: ".".into(),
             setup_data: parking_lot::RwLock::new(serde_json::Value::Null),
-            started: std::time::Instant::now(),
+            started: parking_lot::RwLock::new(std::time::Instant::now()),
+            counts: Default::default(),
         })
     }
 

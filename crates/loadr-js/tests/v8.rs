@@ -2,6 +2,8 @@ const ENGINE: loadr_config::JsRuntime = loadr_config::JsRuntime::V8;
 
 include!("suite/cases.rs");
 
+use hmac::{KeyInit as _, Mac as _, SimpleHmac};
+
 fn engine_with(script: &str, timeout_ms: u64, memory_mb: u64) -> JsEngine {
     let config = loadr_config::JsConfig {
         file: None,
@@ -375,6 +377,11 @@ fn buffer_and_text_encoding() {
     eval_all(&[
         ("Buffer.from('héllo').toString('base64')", json!("aMOpbGxv")),
         ("Buffer.from('aMOpbGxv', 'base64').toString()", json!("héllo")),
+        (
+            "[Buffer.from([251, 255]).toString('base64url'), ...Buffer.from('-_8', 'base64url'),
+              Buffer.byteLength('-_8', 'base64url'), Buffer.isEncoding('base64url')]",
+            json!(["-_8", 251, 255, 2, true]),
+        ),
         (
             "Buffer.concat([Buffer.from('ff', 'hex'), Buffer.alloc(1)]).length",
             json!(2),
@@ -797,8 +804,9 @@ export default async function () {
             "cookies": [true, "/x", "2, 3"],
             "timing": true,
             "size": true,
-            "json": "body,cookies,duration_ms,error,error_code,headers,protocol,request,status,\
-                     status_text,timings,url",
+            "json": "body,cookies,duration_ms,error,error_code,headers,protocol,remote_ip,\
+                     remote_port,request,status,status_text,timings,tls_cipher_suite,\
+                     tls_version,url",
             "changed": { "a": 1 },
         })
     );
@@ -950,10 +958,201 @@ export default function () {
     let request = &host.requests[0];
     assert_eq!(request.body.as_deref(), Some(&b"a=x+y&b=1&b=2"[..]));
     let config = loadr_config::JsConfig {
-        script: Some("import ws from 'k6/ws'; export default () => {}".to_string()),
+        script: Some("import x from 'k6/nothing'; export default () => {}".to_string()),
         engine: Some(ENGINE),
         ..Default::default()
     };
     let error = JsEngine::new(&config, Path::new(".")).expect_err("unsupported");
-    assert!(error.to_string().contains("YAML test"), "{error}");
+    assert!(error.to_string().contains("not available"), "{error}");
+}
+
+/// Published vectors, and every key format there and back.
+#[test]
+fn web_crypto_follows_the_standards() {
+    let mut host = MockHost::new();
+    let rsa = include_str!("suite/rfc7515_rs256.json");
+    host.files.insert("rsa.json".into(), rsa.into());
+    let script = r#"
+import node from 'node:crypto';
+const { subtle } = crypto;
+const text = (s) => new TextEncoder().encode(s);
+const hex = (data) => Buffer.from(data).toString('hex');
+const unhex = (s) => new Uint8Array(Buffer.from(s, 'hex'));
+const refused = (run) => run().then(() => 'accepted', (e) => e.name);
+export default async function () {
+  const out = {};
+  const { key, input, signature } = JSON.parse(open('rsa.json'));
+  const use = (format, data, name, usages, more) =>
+    subtle.importKey(format, data, { name, ...more }, true, usages);
+
+  const secret = await use('raw', text('Jefe'), 'HMAC', ['sign'], { hash: 'SHA-256' });
+  out.hmac = hex(await subtle.sign('HMAC', secret, text('what do ya want for nothing?')));
+  const pbkdf2 = await use('raw', text('passwd'), 'PBKDF2', ['deriveBits']);
+  const salted = { name: 'PBKDF2', hash: 'SHA-256', salt: text('salt'), iterations: 1 };
+  out.pbkdf2 = hex(await subtle.deriveBits(salted, pbkdf2, 256));
+  const hkdf = await use('raw', new Uint8Array(22).fill(11), 'HKDF', ['deriveBits']);
+  const [salt, info] = [unhex('000102030405060708090a0b0c'), unhex('f0f1f2f3f4f5f6f7f8f9')];
+  out.hkdf = hex(await subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, hkdf, 336));
+
+  const rs = { hash: 'SHA-256' };
+  const own = await use('jwk', key, 'RSASSA-PKCS1-v1_5', ['sign'], rs);
+  const signed = await subtle.sign('RSASSA-PKCS1-v1_5', own, text(input));
+  out.rsa = Buffer.from(signed).toString('base64url') === signature;
+  const { kty, n, e } = key;
+  const anyone = await use('jwk', { kty, n, e }, 'RSASSA-PKCS1-v1_5', ['verify'], rs);
+  out.verified = [await subtle.verify('RSASSA-PKCS1-v1_5', anyone, signed, text(input)),
+    await subtle.verify('RSASSA-PKCS1-v1_5', anyone, signed, text('other'))];
+  const spki = await subtle.exportKey('spki', anyone);
+  const sealed = await subtle.encrypt('RSA-OAEP', await use('spki', spki, 'RSA-OAEP', ['encrypt'], rs), text('hi'));
+  const pkcs8 = await subtle.exportKey('pkcs8', own);
+  const opener = await use('pkcs8', pkcs8, 'RSA-OAEP', ['decrypt'], rs);
+  out.oaep = Buffer.from(await subtle.decrypt('RSA-OAEP', opener, sealed)).toString();
+  const pem = `-----BEGIN PUBLIC KEY-----\n${Buffer.from(spki).toString('base64')}\n-----END PUBLIC KEY-----`;
+  out.node = node.createVerify('RSA-SHA256').update(input).verify(pem, signature, 'base64url');
+
+  for (const namedCurve of ['P-256', 'P-384', 'P-521']) {
+    const algorithm = { name: 'ECDSA', namedCurve, hash: 'SHA-256' };
+    const pair = await subtle.generateKey(algorithm, true, ['sign', 'verify']);
+    const copies = await Promise.all(['jwk', 'pkcs8'].map(async (format) =>
+      subtle.importKey(format, await subtle.exportKey(format, pair.privateKey), algorithm, true, ['sign'])));
+    const checks = await Promise.all(['jwk', 'spki', 'raw'].map(async (format) =>
+      subtle.importKey(format, await subtle.exportKey(format, pair.publicKey), algorithm, true, ['verify'])));
+    const results = [];
+    for (const signer of copies) for (const checker of checks) {
+      const signature = await subtle.sign(algorithm, signer, text('data'));
+      results.push(await subtle.verify(algorithm, checker, signature, text('data')),
+        !(await subtle.verify(algorithm, checker, signature, text('Data'))));
+    }
+    out[namedCurve] = results.length === 12 && results.every(Boolean);
+  }
+
+  const aes = await subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['wrapKey', 'unwrapKey']);
+  const gcm = { name: 'AES-GCM', iv: new Uint8Array(12) };
+  const wrapped = await subtle.wrapKey('raw', secret, aes, gcm);
+  const back = await subtle.unwrapKey('raw', wrapped, aes, gcm, { name: 'HMAC', ...rs }, true, ['sign']);
+  out.wrapped = Buffer.from(await subtle.exportKey('raw', back)).toString();
+  const locked = await subtle.generateKey({ name: 'AES-CBC', length: 128 }, false, ['encrypt']);
+  out.refused = [
+    await refused(() => subtle.exportKey('raw', locked)),
+    await refused(() => subtle.decrypt({ name: 'AES-CBC', iv: new Uint8Array(16) }, locked, text('x'))),
+    await refused(() => subtle.encrypt(gcm, locked, text('x'))),
+    await refused(() => use('spki', text('junk'), 'ECDSA', ['verify'], { namedCurve: 'P-256' })),
+    await refused(() => subtle.unwrapKey('raw', text('0123456789abcdefg'), aes, gcm, 'HMAC', true, [])),
+  ];
+  const cipher = node.createCipheriv('aes-128-cbc', '0123456789abcdef', 'fedcba9876543210');
+  const cbc = cipher.update('a secret', 'utf8', 'hex') + cipher.final('hex');
+  const decipher = node.createDecipheriv('aes-128-cbc', '0123456789abcdef', 'fedcba9876543210');
+  out.cipher = decipher.update(cbc, 'hex', 'utf8') + decipher.final('utf8');
+  return out;
+}
+"#;
+    let result = run_default(script, &mut host);
+    let expected = json!({
+        "hmac": "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+        "pbkdf2": "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc",
+        "hkdf": "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf\
+                 34007208d5b887185865",
+        "rsa": true, "verified": [true, false], "oaep": "hi", "node": true,
+        "P-256": true, "P-384": true, "P-521": true, "wrapped": "Jefe",
+        "refused": ["InvalidAccessError", "InvalidAccessError", "InvalidAccessError",
+            "DataError", "OperationError"],
+        "cipher": "a secret",
+    });
+    assert_eq!(result, expected);
+}
+
+/// The user, password and server challenge of [MS-NLMP] section 4.2, whose key
+/// (`NTOWFv2`) is published there.
+#[test]
+fn ntlm_answers_the_challenge() {
+    use base64::prelude::{Engine as _, BASE64_STANDARD};
+    let mut challenge = b"NTLMSSP\0\x02\0\0\0".to_vec();
+    challenge.extend([0; 12]);
+    challenge.extend([1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+    challenge.extend([0; 8]);
+    // A target of 4 bytes at 48: the end of the list.
+    challenge.extend([4, 0, 4, 0, 48, 0, 0, 0, 0, 0, 0, 0]);
+    let mut host = MockHost::new();
+    host.response_status = 401;
+    let offer = format!("NTLM {}", BASE64_STANDARD.encode(&challenge));
+    host.response_headers = vec![("WWW-Authenticate".into(), offer)];
+    let script = "import http from 'loadr/http';
+        export default () => http.post('http://Domain%5CUser:Password@t/', 'body', { auth: 'ntlm' }).status;";
+    assert_eq!(run_default(script, &mut host), json!(401));
+
+    // A question without the body, then the answer with it, and no third try.
+    let [hello, answer] = host.requests.as_slice() else {
+        panic!("{} requests", host.requests.len());
+    };
+    assert_eq!(
+        (hello.body.as_deref(), hello.url.as_str()),
+        (None, "http://t/")
+    );
+    assert_eq!(hello.expected_statuses, Some(vec![(200, 399), (401, 401)]));
+    assert_eq!(answer.body.as_deref(), Some(&b"body"[..]));
+    assert_eq!(answer.expected_statuses, None);
+    let token = header(answer, "authorization").expect("login");
+    let token = BASE64_STANDARD
+        .decode(token.strip_prefix("NTLM ").expect("ntlm"))
+        .expect("base64");
+    let field = |i: usize| {
+        let number = |at: usize| usize::from(token[at]) + 256 * usize::from(token[at + 1]);
+        let (length, start) = (number(12 + i * 8), number(16 + i * 8));
+        &token[start..start + length]
+    };
+    let key = [
+        0x0c, 0x86, 0x8a, 0x40, 0x3b, 0xfd, 0x7a, 0x93, 0xa3, 0x00, 0x1e, 0xf2, 0x2e, 0xf0, 0x2e,
+        0x3f,
+    ];
+    let proof = |blob: &[u8]| {
+        let mut mac = SimpleHmac::<md5::Md5>::new_from_slice(&key).expect("key");
+        mac.update(&challenge[24..32]);
+        mac.update(blob);
+        mac.finalize().into_bytes().to_vec()
+    };
+    assert_eq!(field(0)[..16], proof(&field(0)[16..]), "LMv2");
+    assert_eq!(field(1)[..16], proof(&field(1)[16..]), "NTLMv2");
+    let wide = |text: &str| {
+        text.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (field(2), field(3)),
+        (&wide("Domain")[..], &wide("User")[..])
+    );
+}
+
+#[test]
+fn requests_compress_and_responses_name_their_connection() {
+    let mut host = MockHost::new();
+    let result = run_default(
+        r#"
+import http from 'loadr/http';
+export default function () {
+  const r = http.post('http://t/', 'x'.repeat(5000), { compression: 'gzip, br' });
+  let unknown;
+  try { http.post('http://t/', 'x', { compression: 'lzma' }); } catch (e) { unknown = e.message; }
+  return [r.remote_ip, r.remote_port, r.tls_version === http.TLS_1_3, r.tls_cipher_suite,
+    JSON.parse(JSON.stringify(r)).remote_port, /lzma/.test(unknown)];
+}
+"#,
+        &mut host,
+    );
+    let expected = json!(["10.0.0.7", 443, true, "TLS_AES_128_GCM_SHA256", 443, true]);
+    assert_eq!(result, expected);
+    let [request] = host.requests.as_slice() else {
+        panic!("{} requests", host.requests.len());
+    };
+    assert_eq!(
+        header(request, "content-encoding").as_deref(),
+        Some("gzip, br")
+    );
+    let mut gzip = Vec::new();
+    let mut body = request.body.as_deref().expect("body");
+    brotli::BrotliDecompress(&mut body, &mut gzip).expect("br");
+    let mut text = String::new();
+    let mut gzip = flate2::read::GzDecoder::new(&gzip[..]);
+    std::io::Read::read_to_string(&mut gzip, &mut text).expect("gzip");
+    assert_eq!(text, "x".repeat(5000));
 }

@@ -217,10 +217,11 @@ impl K6Converter {
 
         for (key, value) in obj {
             let http = &mut self.plan.defaults.http;
+            let limit = value.as_u64().map(|n| u32::try_from(n).unwrap_or(u32::MAX));
             match key.as_str() {
                 "vus" | "duration" | "iterations" | "stages" | "scenarios" | "thresholds" => {}
-                // Only about services and time limits that loadr does not have.
-                "cloud" | "ext" | "setupTimeout" | "teardownTimeout" => {}
+                // Only about services, time limits and reports that loadr does not have.
+                "cloud" | "ext" | "setupTimeout" | "teardownTimeout" | "noUsageReport" => {}
                 _ if value.is_null() || value == false => {}
                 "tags" => {
                     for (name, tag) in value.as_object().into_iter().flatten() {
@@ -246,6 +247,51 @@ impl K6Converter {
                 "insecureSkipTLSVerify" => http.tls.insecure_skip_verify = value == true,
                 "discardResponseBodies" => http.discard_response_bodies = value == true,
                 "noConnectionReuse" | "noVUConnectionReuse" => http.keep_alive = value != true,
+                "noCookiesReset" => http.keep_cookies = value == true,
+                "rps" if value.as_f64().is_some_and(|rate| rate > 0.0) => {
+                    http.requests_per_second = value.as_f64();
+                }
+                "rps" => {}
+                "batch" if limit.is_some() => http.batch = limit,
+                "batchPerHost" if limit.is_some() => http.batch_per_host = limit,
+                "minIterationDuration" => {
+                    let least = self.dur_field("options.minIterationDuration", value);
+                    for scenario in self.plan.scenarios.values_mut() {
+                        scenario.min_iteration_duration = least;
+                    }
+                }
+                "summaryTrendStats" => {
+                    for stat in value.as_array().into_iter().flatten() {
+                        let stat = json_to_plain_string(stat);
+                        match loadr_config::parse_agg(&stat) {
+                            Ok(_) => self.plan.summary_trend_stats.push(stat),
+                            Err(e) => self.warn("options.summaryTrendStats", e.to_string()),
+                        }
+                    }
+                }
+                "tlsVersion" => {
+                    let version = |value: &serde_json::Value| {
+                        let version = value.as_str()?.strip_prefix("tls")?;
+                        ["1.2", "1.3"]
+                            .contains(&version)
+                            .then(|| version.to_string())
+                    };
+                    let bound = |name| version(value.get(name).unwrap_or(value));
+                    http.tls.min_version = bound("min");
+                    http.tls.max_version = bound("max");
+                }
+                "tlsAuth" => {
+                    let entries = value.as_array().map(Vec::as_slice).unwrap_or_default();
+                    let text = |name: &str| Some(entries.first()?.get(name)?.as_str()?.to_string());
+                    http.tls.identity = text("cert").zip(text("key"));
+                    if entries.len() > 1 {
+                        self.warn("options.tlsAuth", "only the first certificate is used");
+                    } else if http.tls.identity.is_none() {
+                        self.warn("options.tlsAuth", "needs `cert` and `key`");
+                    } else if text("password").is_some_and(|password| !password.is_empty()) {
+                        self.warn("options.tlsAuth", "encrypted keys are not supported");
+                    }
+                }
                 other => self.warn(
                     format!("options.{other}"),
                     "option is not supported by the converter; review manually",
@@ -350,6 +396,13 @@ impl K6Converter {
                 "gracefulStop" => s.graceful_stop = self.dur_field(&path, value),
                 "gracefulRampDown" => s.graceful_ramp_down = self.dur_field(&path, value),
                 "exec" => s.exec = value.as_str().map(str::to_string),
+                "env" => {
+                    for (name, value) in value.as_object().into_iter().flatten() {
+                        s.env.insert(name.clone(), json_to_plain_string(value));
+                    }
+                }
+                // Every scenario can open browser pages.
+                "options" => {}
                 "tags" => {
                     if let Some(tags) = value.as_object() {
                         s.tags = tags

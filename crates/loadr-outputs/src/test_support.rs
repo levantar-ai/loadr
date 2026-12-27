@@ -63,6 +63,7 @@ pub(crate) fn fixture_summary() -> Summary {
         Vec::new(),
         None,
         Vec::new(),
+        &[],
     )
 }
 

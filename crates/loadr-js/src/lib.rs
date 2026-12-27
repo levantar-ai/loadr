@@ -26,6 +26,7 @@ mod signing;
 mod source;
 mod typescript;
 mod v8_engine;
+mod webcrypto;
 
 use std::collections::HashSet;
 use std::path::Path;

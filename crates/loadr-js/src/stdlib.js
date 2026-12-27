@@ -284,6 +284,22 @@ const makeHttp = (alias) => {
     set timings(value) {
       this.#keep("timings", value);
     }
+    // The connection it came over; absent if there was none.
+    #connection(line) {
+      return this.#raw[15]?.split("\n")[line];
+    }
+    get remote_ip() {
+      return this.#connection(0) ?? "";
+    }
+    get remote_port() {
+      return Number(this.#connection(1) ?? 0);
+    }
+    get tls_version() {
+      return this.#connection(2) ?? "";
+    }
+    get tls_cipher_suite() {
+      return this.#connection(3) ?? "";
+    }
     get cookies() {
       const cookies = {};
       for (const [name, value] of headerPairs(this.#raw)) {
@@ -304,7 +320,9 @@ const makeHttp = (alias) => {
     }
     toJSON() {
       const { headers, timings, cookies, request } = this;
-      return { ...this, headers, timings, cookies, request };
+      const { remote_ip, remote_port, tls_version, tls_cipher_suite } = this;
+      const connection = { remote_ip, remote_port, tls_version, tls_cipher_suite };
+      return { ...this, headers, timings, cookies, request, ...connection };
     }
     json(selector) {
       if (!defined(this.body)) throw new Error("the response has no body to read as JSON");
@@ -370,13 +388,20 @@ const makeHttp = (alias) => {
     const auth = p.auth ?? "basic";
     if (credentials && auth === "basic" && !has("authorization")) {
       headers.Authorization = `Basic ${__loadr_b64encode(credentials.join(":"))}`;
-    } else if (auth !== "basic" && auth !== "digest") {
-      throw new Error(`auth: "${auth}" is not supported (use basic or digest)`);
+    } else if (!["basic", "digest", "ntlm"].includes(auth)) {
+      throw new Error(`auth: "${auth}" is not supported (use basic, digest or ntlm)`);
     }
-    if (p.compression) throw new Error("the `compression` request parameter is not supported");
+    // The first request only asks how to log in; `retry` answers.
+    let login = credentials && auth !== "basic" ? auth : undefined;
+    if (login === "ntlm") headers.Authorization = `NTLM ${ntlm.hello}`;
 
-    const { body, type } = encodeBody(input, alias);
+    let { body, type } = encodeBody(input, alias);
     if (type && !has("content-type")) headers["Content-Type"] = type;
+    if (p.compression && defined(body)) {
+      const formats = String(p.compression).split(",").map((format) => format.trim());
+      for (const format of formats) body = __loadr_compress(format, body);
+      if (!has("content-encoding")) headers["Content-Encoding"] = formats.join(", ");
+    }
 
     const jar = p.jar && CookieJar.id(p.jar);
     let without;
@@ -411,27 +436,54 @@ const makeHttp = (alias) => {
       method, url, body: isBytes(body) ? "" : (body ?? ""), cookies: p.cookies ?? {},
       headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, [v]])),
     });
+    const fail = p.throw ?? globalThis.__loadr_script?.options?.throw;
     return {
-      call: () => [method, url, body, some(headers), some(tags), name, options],
+      alone: auth === "ntlm",
+      call() {
+        const request = [method, url, body, some(headers), some(tags), name, options];
+        if (login) {
+          // shortcut: a 401 that does not ask for this login counts as expected too.
+          const usual = options?.expected ?? [[200, 399]];
+          const wanted = usual.length ? [...usual, [401, 401]] : usual;
+          request[6] = { ...options, expected: wanted };
+          if (login === "ntlm") request[2] = null;
+        }
+        return request;
+      },
       finish(raw) {
-        if (raw[ERROR] && p.throw) throw new Error(`${method} ${url}: ${raw[ERROR]}`);
+        if (raw[ERROR] && fail) throw new Error(`${method} ${url}: ${raw[ERROR]}`);
         if (raw[ERROR] && alias) console.warn(`${method} ${url} failed: ${raw[ERROR]}`);
         return new Response(raw, sent, discard === true);
       },
-      // The request again, answering a digest challenge in `raw`.
+      // The request again, with the login that `raw` asks for.
       retry(raw) {
-        if (auth !== "digest" || !credentials || raw[STATUS] !== 401) return;
+        if (!login) return;
+        const kind = login;
+        login = undefined;
+        // An NTLM server that wants no login has not seen the body yet.
+        if (raw[STATUS] !== 401) {
+          delete headers.Authorization;
+          return kind === "ntlm" && defined(body) ? this.call() : undefined;
+        }
         const challenge = headerPairs(raw).find(
-          ([name, value]) => name.toLowerCase() === "www-authenticate" && /^digest /i.test(value)
+          ([name, value]) =>
+            name.toLowerCase() === "www-authenticate" && value.toLowerCase().startsWith(`${kind} `)
         );
         if (!challenge) return;
-        headers.Authorization = digestAuth(challenge[1], credentials, method, url);
+        headers.Authorization =
+          kind === "ntlm"
+            ? `NTLM ${ntlm.answer(challenge[1].slice(5).trim(), credentials)}`
+            : digestAuth(challenge[1], credentials, method, url);
         return this.call();
       },
     };
   };
 
   const send = (requests) => {
+    // An NTLM login belongs to one connection, which nothing else may use meanwhile.
+    if (requests.length > 1 && requests.some((request) => request.alone)) {
+      return requests.flatMap((request) => send([request]));
+    }
     const raws = __loadr_http_batch(requests.map((request) => request.call()));
     return requests.map((request, i) => {
       const again = request.retry(raws[i]);
@@ -488,6 +540,10 @@ const makeHttp = (alias) => {
     CookieJar,
     file: (data, filename, contentType) => new FileData(data, filename, contentType),
     FileData,
+    TLS_1_0: "tls1.0",
+    TLS_1_1: "tls1.1",
+    TLS_1_2: "tls1.2",
+    TLS_1_3: "tls1.3",
     url: (strings, ...values) => ({
       url: String.raw({ raw: strings }, ...values),
       name: strings.join("${}"),
@@ -508,6 +564,102 @@ const makeHttp = (alias) => {
     Response,
   };
   return http;
+};
+
+// NTLM version 2, from Microsoft's specification [MS-NLMP].
+const ntlm = {
+  // RFC 1320, which no current crypto library has: only NTLM still needs it.
+  md4(data) {
+    const words = new Uint32Array((((data.length + 8) >> 6) + 1) * 16);
+    data.forEach((byte, i) => (words[i >> 2] |= byte << ((i % 4) * 8)));
+    words[data.length >> 2] |= 0x80 << ((data.length % 4) * 8);
+    words[words.length - 2] = data.length * 8;
+    const rounds = [
+      [(x, y, z) => (x & y) | (~x & z), 0, [3, 7, 11, 19], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]],
+      [(x, y, z) => (x & y) | (x & z) | (y & z), 0x5a827999, [3, 5, 9, 13], [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]],
+      [(x, y, z) => x ^ y ^ z, 0x6ed9eba1, [3, 9, 11, 15], [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]],
+    ];
+    const state = Uint32Array.of(0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
+    for (let at = 0; at < words.length; at += 16) {
+      let [a, b, c, d] = state;
+      for (const [mix, constant, shifts, order] of rounds) {
+        order.forEach((word, i) => {
+          const sum = (a + mix(b, c, d) + words[at + word] + constant) | 0;
+          const shift = shifts[i % 4];
+          [a, b, c, d] = [d, (sum << shift) | (sum >>> (32 - shift)), b, c];
+        });
+      }
+      [a, b, c, d].forEach((value, i) => (state[i] += value));
+    }
+    return new Uint8Array(state.buffer);
+  },
+  utf16: (text) => new Uint8Array(Uint16Array.from(text, (unit) => unit.charCodeAt(0)).buffer),
+  hmac: (key, ...parts) => new Uint8Array(fromHex(__loadr_hmac("md5", key, ntlm.join(...parts), "hex"))),
+  join: (...parts) => Uint8Array.from(parts.flatMap((part) => [...part])),
+  message(type, size) {
+    const bytes = new Uint8Array(size);
+    bytes.set(__loadr_utf8_encode("NTLMSSP"));
+    bytes[8] = type;
+    return bytes;
+  },
+  // Unicode, NTLM, signing and session security version 2, 128 and 56 bits.
+  FLAGS: 0xa0088205,
+  get hello() {
+    const bytes = ntlm.message(1, 32);
+    new DataView(bytes.buffer).setUint32(12, ntlm.FLAGS, true);
+    return __loadr_b64encode(bytes);
+  },
+  answer(challenge, [login, password]) {
+    const given = __loadr_b64decode(challenge, "std", true);
+    const view = new DataView(given.buffer, given.byteOffset, given.byteLength);
+    if (given.length < 32 || given[8] !== 2) throw new Error("the server's NTLM answer is damaged");
+    // `DOMAIN\\user`, `user@domain` or just `user`.
+    const [, domain = "", user] = /^(?:([^\\]*)\\)?(.*)$/s.exec(login);
+    const nonce = given.slice(24, 32);
+    let target = new Uint8Array();
+    if (given.length >= 48) {
+      const at = view.getUint32(44, true);
+      target = given.slice(at, at + view.getUint16(40, true));
+    }
+    // The server's own time, if it says: then the older response must be empty.
+    let time;
+    const pairs = new DataView(target.buffer);
+    for (let at = 0; at + 4 <= target.length; at += 4 + pairs.getUint16(at + 2, true)) {
+      const id = pairs.getUint16(at, true);
+      if (id === 0) break;
+      if (id === 7) time = target.slice(at + 4, at + 12);
+    }
+    const old = time === undefined;
+    if (old) {
+      // Tenths of microseconds since 1601.
+      time = new Uint8Array(8);
+      new DataView(time.buffer).setBigUint64(0, (BigInt(Date.now()) + 11644473600000n) * 10000n, true);
+    }
+    const mine = __loadr_random_bytes(8);
+    const identity = ntlm.utf16(user.toUpperCase() + domain);
+    const key = ntlm.hmac(ntlm.md4(ntlm.utf16(password)), identity);
+    const zero = new Uint8Array(4);
+    const blob = ntlm.join([1, 1], zero, [0, 0], time, mine, zero, target, zero);
+    const parts = [
+      old ? ntlm.join(ntlm.hmac(key, nonce, mine), mine) : new Uint8Array(24),
+      ntlm.join(ntlm.hmac(key, nonce, blob), blob),
+      ntlm.utf16(domain),
+      ntlm.utf16(user),
+      new Uint8Array(),
+      new Uint8Array(),
+    ];
+    const header = ntlm.message(3, 64);
+    const fields = new DataView(header.buffer);
+    let at = header.length;
+    parts.forEach((part, i) => {
+      fields.setUint16(12 + i * 8, part.length, true);
+      fields.setUint16(14 + i * 8, part.length, true);
+      fields.setUint32(16 + i * 8, at, true);
+      at += part.length;
+    });
+    fields.setUint32(60, ntlm.FLAGS, true);
+    return __loadr_b64encode(ntlm.join(header, ...parts));
+  },
 };
 
 const digestAuth = (challenge, [user, password], method, url) => {
@@ -744,16 +896,6 @@ class SharedArray {
 
 // ----- execution --------------------------------------------------------------------
 const execution = once(() => {
-  const unavailable = (target, group, names) => {
-    for (const name of names) {
-      Object.defineProperty(target, name, {
-        get() {
-          throw new Error(`${group}.${name} is not available in loadr`);
-        },
-      });
-    }
-    return target;
-  };
   const tags = new Proxy(
     {},
     {
@@ -791,49 +933,56 @@ const execution = once(() => {
     // `metadata` can be set, but loadr has no output that takes it.
     metrics: { tags, metadata: {} },
   };
-  const scenario = unavailable(
-    {
-      get name() {
-        return __loadr_execution().scenario;
-      },
-      get executor() {
-        return __loadr_execution().executor.replaceAll("_", "-");
-      },
-      get startTime() {
-        const { elapsed_ms, scenario_start_ms } = __loadr_execution();
-        return Math.round(Date.now() - elapsed_ms + scenario_start_ms);
-      },
-      // shortcut: counted per agent, needs a shared counter to be unique across
-      // the agents of a distributed run.
-      get iterationInTest() {
-        return __loadr_execution().scenario_iteration;
-      },
-      get iterationInInstance() {
-        return __loadr_execution().scenario_iteration;
-      },
+  const scenario = {
+    get name() {
+      return __loadr_execution().scenario;
     },
-    "scenario",
-    ["progress"]
-  );
-  const instance = unavailable(
-    {
-      get currentTestRunDuration() {
-        return __loadr_execution().elapsed_ms;
-      },
+    get executor() {
+      return __loadr_execution().executor.replaceAll("_", "-");
     },
-    "instance",
-    ["iterationsCompleted", "iterationsInterrupted", "vusActive", "vusInitialized"]
-  );
-  const test = unavailable(
-    {
-      abort(reason = "test aborted by the script") {
-        __loadr_abort(String(reason));
-        throw new Error(String(reason));
-      },
+    get startTime() {
+      const { elapsed_ms, scenario_start_ms } = __loadr_execution();
+      return Math.round(Date.now() - elapsed_ms + scenario_start_ms);
     },
-    "test",
-    ["options"]
-  );
+    get progress() {
+      return __loadr_execution().progress;
+    },
+    // shortcut: counted per agent, needs a shared counter to be unique across
+    // the agents of a distributed run.
+    get iterationInTest() {
+      return __loadr_execution().scenario_iteration;
+    },
+    get iterationInInstance() {
+      return __loadr_execution().scenario_iteration;
+    },
+  };
+  const instance = {
+    get currentTestRunDuration() {
+      return __loadr_execution().elapsed_ms;
+    },
+    get iterationsCompleted() {
+      return __loadr_execution().completed;
+    },
+    get iterationsInterrupted() {
+      return __loadr_execution().interrupted;
+    },
+    get vusActive() {
+      return __loadr_execution().vus_active;
+    },
+    get vusInitialized() {
+      return __loadr_execution().vus_initialized;
+    },
+  };
+  const test = {
+    abort(reason = "test aborted by the script") {
+      __loadr_abort(String(reason));
+      throw new Error(String(reason));
+    },
+    // What the script exports as `options`.
+    get options() {
+      return globalThis.__loadr_script?.options ?? {};
+    },
+  };
   return { vu, scenario, instance, test };
 });
 
@@ -892,6 +1041,428 @@ const cryptoModule = (alias) => {
   };
 };
 
+// ----- connections ------------------------------------------------------------------
+// loadr has no event loop: what happens on a connection is read by whoever
+// waits, and is passed to that connection's `handler(kind, value)`.
+const connections = once(() => {
+  const handlers = new Map();
+  const backlog = [];
+  const dispatch = ([id, kind, value, last]) => {
+    const handler = handlers.get(id);
+    if (last) handlers.delete(id);
+    handler?.(kind, value);
+  };
+  const self = {
+    // The iteration lasts until every connection opened with `hold` is gone.
+    connect(protocol, options, tags, hold, handler) {
+      const id = __loadr_session_open(protocol, options, tags, hold);
+      handlers.set(id, handler);
+      return id;
+    },
+    open: () => handlers.size > 0,
+    next(ms) {
+      const event = backlog.shift() ?? __loadr_session_next(ms);
+      if (event) dispatch(event);
+      return !!event;
+    },
+    // Handle one event of connection `id`; those of others wait their turn.
+    nextOf(id, ms) {
+      const at = backlog.findIndex((event) => event[0] === id);
+      const event = at < 0 ? __loadr_session_next(ms) : backlog.splice(at, 1)[0];
+      if (event?.[0] === id) dispatch(event);
+      else if (event) backlog.push(event);
+    },
+    // When the script call ends, and its connections with it.
+    reset() {
+      for (const handler of handlers.values()) handler("lost");
+      handlers.clear();
+      backlog.length = 0;
+    },
+  };
+  __loadr_set_connections(self);
+  return self;
+});
+
+const milliseconds = (value, name = "timeout") => {
+  if (!defined(value) || typeof value === "number") return value ?? undefined;
+  const units = { ms: 1, s: 1000, m: 60_000, h: 3_600_000 };
+  let total = 0;
+  const rest = String(value).replace(/(\d+(?:\.\d+)?)(ms|s|m|h)/g, (_, amount, unit) => {
+    total += amount * units[unit];
+    return "";
+  });
+  if (rest || !value) throw new TypeError(`${name}: "${value}" is not a duration such as "10s"`);
+  return total;
+};
+// An address for the metrics, without logins, tokens and the like.
+const publicPart = (url) => url.replace(/[?#].*$/s, "").replace(/\/\/[^/]*@/, "//");
+const textPairs = (object) =>
+  Object.entries(object ?? {}).flatMap(([name, value]) =>
+    (Array.isArray(value) ? value : [value]).filter(defined).map((item) => [name, String(item)])
+  );
+const listed = (pairs) => {
+  const values = {};
+  for (const [name, value] of pairs) (values[name] ??= []).push(value);
+  return values;
+};
+
+// ----- WebSocket ----------------------------------------------------------------------
+const ws = once(() => {
+  const { connect, nextOf } = connections();
+  const openSocket = (url, protocols, params, handler) => {
+    if (params?.compression) {
+      throw new Error("WebSocket: the `compression` parameter is not supported");
+    }
+    const { name = publicPart(url), ...tags } = params?.tags ?? {};
+    const options = {
+      url,
+      protocols,
+      headers: textPairs(params?.headers),
+      timeout_ms: milliseconds(params?.timeout),
+    };
+    return connect("ws", options, { ...tags, name, method: "GET" }, true, handler);
+  };
+  const sendable = (data) => {
+    if (typeof data === "string" || isBytes(data)) return data;
+    throw new TypeError("WebSocket: send() takes a string, an ArrayBuffer or a typed array");
+  };
+  const sizeOf = (data) =>
+    typeof data === "string" ? __loadr_utf8_encode(data).length : data.byteLength;
+  const checkClose = (code, reason) => {
+    if (code !== 1000 && !(code >= 3000 && code <= 4999)) {
+      throw new RangeError("WebSocket: the close code must be 1000 or from 3000 to 4999");
+    }
+    if (sizeOf(String(reason)) > 123) throw new SyntaxError("WebSocket: the reason is too long");
+  };
+  const [CONNECTING, OPEN, CLOSING, CLOSED] = [0, 1, 2, 3];
+  const states = { CONNECTING, OPEN, CLOSING, CLOSED };
+
+  class WebSocket extends EventTarget {
+    #id;
+    #handlers = {};
+    constructor(url, protocols, params) {
+      super();
+      const parsed = new URL(String(url));
+      parsed.protocol = parsed.protocol.replace(/^http/, "ws");
+      this.url = parsed.href;
+      this.readyState = CONNECTING;
+      this.protocol = "";
+      this.extensions = "";
+      this.bufferedAmount = 0;
+      // There is no Blob: binary messages are always ArrayBuffers.
+      this.binaryType = "arraybuffer";
+      const wanted = defined(protocols) ? [protocols].flat().map(String) : [];
+      this.#id = openSocket(this.url, wanted, params, (kind, value) => this.#on(kind, value));
+    }
+    #emit(type, fields) {
+      this.dispatchEvent(Object.assign(new Event(type), { timestamp: Date.now() }, fields));
+    }
+    #on(kind, value) {
+      switch (kind) {
+        case "open": {
+          const protocol = value.headers.find(([name]) => name === "sec-websocket-protocol");
+          this.protocol = protocol?.[1] ?? "";
+          // Closed by the script while it was connecting.
+          if (this.readyState !== CONNECTING) return;
+          this.readyState = OPEN;
+          return this.#emit("open");
+        }
+        case "sent":
+          this.bufferedAmount -= value;
+          return;
+        case "text":
+          return this.#emit("message", { data: value, origin: new URL(this.url).origin });
+        case "binary":
+          return this.#emit("message", { data: value.buffer, origin: new URL(this.url).origin });
+        case "ping":
+        case "pong":
+          return this.#emit(kind, { data: value.buffer });
+        case "error":
+          return this.#emit("error", { message: value, error: value });
+        case "close": {
+          this.readyState = CLOSED;
+          const { code, reason } = value;
+          return this.#emit("close", { code, reason, wasClean: code !== 1006 });
+        }
+      }
+    }
+    send(data) {
+      if (this.readyState === CONNECTING) {
+        throw new Error("WebSocket: send() before the connection is open");
+      }
+      sendable(data);
+      this.bufferedAmount += sizeOf(data);
+      if (this.readyState === OPEN) __loadr_session_send(this.#id, "send", data);
+    }
+    ping(data = "") {
+      if (this.readyState === OPEN) __loadr_session_send(this.#id, "ping", sendable(data));
+    }
+    close(code = 1000, reason = "") {
+      checkClose(code, reason);
+      if (this.readyState >= CLOSING) return;
+      this.readyState = CLOSING;
+      __loadr_session_send(this.#id, "close", { code, reason: String(reason) });
+    }
+    static {
+      Object.assign(WebSocket, states);
+      Object.assign(WebSocket.prototype, states);
+      for (const type of ["open", "message", "error", "close", "ping", "pong"]) {
+        Object.defineProperty(WebSocket.prototype, `on${type}`, {
+          configurable: true,
+          enumerable: true,
+          get() {
+            return this.#handlers[type] ?? null;
+          },
+          set(handler) {
+            this.removeEventListener(type, this.#handlers[type]);
+            this.#handlers[type] = typeof handler === "function" ? handler : undefined;
+            this.addEventListener(type, this.#handlers[type]);
+          },
+        });
+      }
+    }
+  }
+
+  // Runs a whole connection inside one call, which returns when it is closed.
+  const run = (url, params, callback) => {
+    if (typeof params === "function") [params, callback] = [undefined, params];
+    if (typeof callback !== "function") {
+      throw new TypeError("connect() takes a URL, parameters and a function");
+    }
+    const listeners = {};
+    const emit = (name, ...args) => {
+      for (const listener of listeners[name] ?? []) listener(...args);
+    };
+    const timers = new Set();
+    const schedule = (fn, ms, repeat) => {
+      if (!(ms > 0)) throw new RangeError("socket timers take a delay above 0 ms");
+      timers.add({ fn, ms, repeat, due: Date.now() + ms });
+    };
+    let id;
+    let open = true;
+    let goodbye;
+    const send = (kind, data) => __loadr_session_send(id, kind, data);
+    const socket = {
+      on: (name, listener) => void (listeners[name] ??= []).push(listener),
+      send: (text) => send("send", String(text)),
+      sendBinary: (data) => {
+        if (!isBytes(data)) throw new TypeError("sendBinary() takes an ArrayBuffer");
+        send("send", data);
+      },
+      ping: () => send("ping", ""),
+      setTimeout: (fn, ms) => schedule(fn, ms, false),
+      setInterval: (fn, ms) => schedule(fn, ms, true),
+      close: (code = 1000) => {
+        goodbye ??= code;
+        send("close", { code, reason: "" });
+      },
+    };
+    const response = { url: String(url), status: 0, headers: {}, body: "", error: "" };
+    id = openSocket(String(url), [], params, (kind, value) => {
+      switch (kind) {
+        case "open":
+          response.status = value.status;
+          for (const [name, text] of value.headers) response.headers[headerCase(name)] = text;
+          callback(socket);
+          return emit("open");
+        case "text":
+          return emit("message", value);
+        case "binary":
+          return emit("binaryMessage", value.buffer);
+        case "ping":
+        case "pong":
+          return emit(kind, __loadr_utf8_decode(value));
+        case "error":
+          response.error = value;
+          return emit("error", { message: value, error: () => value });
+        case "close":
+          open = false;
+          response.status = value.status;
+          // 1006: the server hung up without a goodbye of its own.
+          return emit("close", value.code === 1006 ? goodbye ?? 1006 : value.code);
+      }
+    });
+    while (open) {
+      const due = Math.min(...[...timers].map((timer) => timer.due));
+      nextOf(id, Math.min(Math.max(due - Date.now(), 0), 1000));
+      for (const timer of timers) {
+        if (!open || timer.due > Date.now()) continue;
+        if (timer.repeat) timer.due = Date.now() + timer.ms;
+        else timers.delete(timer);
+        timer.fn();
+      }
+    }
+    return response;
+  };
+  return { WebSocket, connect: run };
+});
+
+// ----- gRPC -----------------------------------------------------------------------------
+const grpc = once(() => {
+  const { connect, nextOf } = connections();
+  const statuses = [
+    "OK", "Canceled", "Unknown", "InvalidArgument", "DeadlineExceeded", "NotFound",
+    "AlreadyExists", "PermissionDenied", "ResourceExhausted", "FailedPrecondition", "Aborted",
+    "OutOfRange", "Unimplemented", "Internal", "Unavailable", "DataLoss", "Unauthenticated",
+  ];
+  // Values of `-bin` keys are bytes, which travel in base64.
+  const metadataPairs = (metadata) =>
+    Object.entries(metadata ?? {}).flatMap(([name, value]) => {
+      const binary = name.toLowerCase().endsWith("-bin");
+      const values = Array.isArray(value) ? value : [value];
+      return values.map((v) => [name, binary ? __loadr_b64encode(toBytes(v), "rawstd") : String(v)]);
+    });
+  let lastClient = 0;
+
+  // Start a call; `on` has a function for each kind of event.
+  const start = (client, method, params, timeout_ms, on) => {
+    method = String(method).replace(/^\/?/, "/");
+    const { name = method, ...tags } = params?.tags ?? {};
+    const options = {
+      op: "call",
+      client: Client.id(client),
+      method,
+      metadata: metadataPairs(params?.metadata),
+      timeout_ms,
+    };
+    const [, service, call] = /^\/(.*)\/(.*)$/.exec(method) ?? [];
+    const labels = { ...tags, name, method: call ?? method, service: service ?? "" };
+    return connect("grpc", options, labels, true, (kind, value) => on[kind]?.(value));
+  };
+
+  class Client {
+    #id = ++lastClient;
+    #protos = { files: [], includes: [], sets: [] };
+    static id(client) {
+      if (!(client instanceof Client)) throw new TypeError("a gRPC stream needs a Client");
+      return client.#id;
+    }
+    // Read when the client connects.
+    load(includes, ...files) {
+      this.#protos.includes.push(...(includes ?? []).map(String));
+      this.#protos.files.push(...files.map(String));
+    }
+    loadProtoset(path) {
+      this.#protos.sets.push(String(path));
+    }
+    #run(options) {
+      let done = false;
+      let failure;
+      const id = connect("grpc", { client: this.#id, ...options }, {}, true, (kind, value) => {
+        done = true;
+        if (kind === "error") failure = value;
+      });
+      while (!done) nextOf(id, 1000);
+      if (failure) throw new Error(failure);
+    }
+    connect(address, params = {}) {
+      const [, scheme, host] = /^(?:(\w+):\/\/)?(.*?)\/?$/.exec(String(address));
+      if (scheme && !/^(grpcs?|https?)$/.test(scheme)) {
+        throw new Error(`connect(): "${scheme}://" is not a gRPC address`);
+      }
+      const { cacerts, cert, key, password, insecureSkipVerify } = params.tls ?? {};
+      if (password) throw new Error("connect(): encrypted keys are not supported");
+      this.#run({
+        op: "connect",
+        address: host,
+        plaintext: params.plaintext ?? /^(grpc|http)$/.test(scheme ?? ""),
+        timeout_ms: milliseconds(params.timeout),
+        reflect: !!params.reflect,
+        metadata: metadataPairs(params.reflectMetadata),
+        tls: { ca: [cacerts ?? []].flat(), cert, key, insecure: !!insecureSkipVerify },
+        authority: params.authority,
+        max_receive: params.maxReceiveSize,
+        max_send: params.maxSendSize,
+        ...this.#protos,
+      });
+      return true;
+    }
+    #call(method, message, params, settle, fail) {
+      const result = { status: 0, message: null, headers: {}, trailers: {}, error: null };
+      const id = start(this, method, params, milliseconds(params?.timeout), {
+        headers: (pairs) => void (result.headers = listed(pairs)),
+        message: (value) => void (result.message = value),
+        invalid: (text) => fail(new Error(`${method}: ${text}`)),
+        end({ status, message, trailers }) {
+          result.status = status;
+          result.trailers = listed(trailers);
+          if (status) {
+            result.message = null;
+            result.error = { code: status, message, details: [] };
+          }
+          settle(result);
+        },
+      });
+      __loadr_session_send(id, "message", message ?? {});
+      __loadr_session_send(id, "end");
+      return id;
+    }
+    invoke(method, message, params) {
+      let result;
+      let failure;
+      const id = this.#call(
+        method, message, params, (value) => (result = value), (error) => (failure = error)
+      );
+      while (!result && !failure) nextOf(id, 1000);
+      if (failure) throw failure;
+      return result;
+    }
+    asyncInvoke(method, message, params) {
+      return new Promise((resolve, reject) => this.#call(method, message, params, resolve, reject));
+    }
+    close() {
+      this.#run({ op: "close" });
+    }
+  }
+
+  class Stream {
+    #id;
+    #listeners = {};
+    #open = true;
+    constructor(client, method, params) {
+      const finish = (error) => {
+        this.#open = false;
+        if (error) this.#emit("error", error);
+        this.#emit("end");
+      };
+      let headers = {};
+      this.#id = start(client, method, params, milliseconds(params?.timeout) ?? 0, {
+        headers: (pairs) => void (headers = listed(pairs)),
+        message: (value) => this.#emit("data", value, headers),
+        invalid: (message) => finish({ code: 3, message, details: [] }),
+        end: ({ status, message }) =>
+          finish(status ? { code: status, message, details: [] } : undefined),
+      });
+    }
+    #emit(name, ...args) {
+      for (const listener of this.#listeners[name] ?? []) listener(...args);
+    }
+    on(name, listener) {
+      if (!["data", "error", "end"].includes(name)) {
+        throw new Error(`gRPC streams have no "${name}" event`);
+      }
+      (this.#listeners[name] ??= []).push(listener);
+      return this;
+    }
+    write(message) {
+      if (!this.#open) throw new Error("the gRPC stream has ended");
+      __loadr_session_send(this.#id, "message", message ?? {});
+    }
+    // Nothing more to send; the server may still answer.
+    end() {
+      __loadr_session_send(this.#id, "end");
+    }
+    close() {
+      __loadr_session_send(this.#id, "cancel");
+    }
+  }
+  return {
+    Client,
+    Stream,
+    ...Object.fromEntries(statuses.map((name, code) => [`Status${name}`, code])),
+  };
+});
+
 // ----- modules ----------------------------------------------------------------------
 const fail = (message) => {
   throw new Error(message === undefined ? "test failed" : String(message));
@@ -923,10 +1494,18 @@ const modules = {
   "/http": (alias) => http[alias](),
   "/metrics": metrics,
   "/crypto": cryptoModule,
+  "/webcrypto": () => ({ crypto }),
   "/encoding": encodings,
   "/data": () => ({ SharedArray }),
   "/execution": execution,
   "/html": html,
+  "/ws": ws,
+  "/grpc": grpc,
+  "/browser": once(() => {
+    const module = {};
+    __loadr_bundle("browser", { connect: connections().connect, milliseconds, publicPart }, undefined, module);
+    return module.exports;
+  }),
   "/timers": () => ({ setTimeout, clearTimeout, setInterval, clearInterval }),
   "/secrets": () => ({
     get: async (name) => secretFrom(name),
@@ -936,10 +1515,16 @@ const modules = {
 
 module.exports = (name) => {
   const [, tool, path] = /^(\w+)(.*)$/.exec(name);
-  const build = modules[path.replace(/^\/experimental\/timers$/, "/timers")];
+  const others = {
+    "/experimental/timers": "/timers",
+    "/websockets": "/ws",
+    "/experimental/browser": "/browser",
+    "/experimental/webcrypto": "/webcrypto",
+    "/experimental/websockets": "/ws",
+    "/net/grpc": "/grpc",
+    "/experimental/grpc": "/grpc",
+  };
+  const build = modules[(tool !== "loadr" && others[path]) || path];
   if (build) return build(tool !== "loadr");
-  throw new Error(
-    `'${name}' is not available to scripts. WebSocket, gRPC and browser traffic is ` +
-      "written as steps of a YAML test"
-  );
+  throw new Error(`'${name}' is not available to scripts`);
 };

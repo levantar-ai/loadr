@@ -19,6 +19,10 @@ loadr run --summary-export results.json test.yaml
 loadr report results.json -o report.html
 ```
 
+`summary_trend_stats: [avg, max, "p(99.9)"]` at the top level of the test chooses what the
+summary in the terminal shows for timings, and adds those values to the exported JSON as
+`trend_stats`.
+
 `loadr report` accepts any summary JSON produced by `--summary-export`,
 including one fetched from a controller's `/api/runs/{id}/summary` endpoint in
 distributed mode.

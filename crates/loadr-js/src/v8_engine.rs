@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use loadr_core::error::ScriptError;
 use loadr_core::protocol::Timings;
 use loadr_core::script::{read_test_file, HostHttpRequest, HostHttpResponse, ScriptHost, VuScript};
+use loadr_core::session::{Payload, SessionCommand};
 use parking_lot::{Mutex, MutexGuard};
 use serde_json::json;
 use url::{form_urlencoded, quirks, Url};
@@ -27,6 +28,7 @@ use crate::node_resolve::Resolver;
 use crate::remote;
 use crate::signing;
 use crate::source::Source;
+use crate::webcrypto;
 
 /// How often the watchdog looks for calls past their deadline.
 const WATCHDOG_TICK: Duration = Duration::from_millis(10);
@@ -405,6 +407,9 @@ impl V8VuScript {
                     return Err(e);
                 }
             };
+            // For library code that looks at the script's `options`.
+            let key = v8::String::new(tc, "__loadr_script").ok_or_else(|| caught(tc))?;
+            context.global(tc).set(tc, key.into(), exports.into());
             let drop_timers = global_function(tc, "__loadr_drop_timers");
             let drop_timers = drop_timers.ok_or_else(|| caught(tc))?;
             Ok((
@@ -686,18 +691,25 @@ fn global_function<'s>(
     global.get(scope, key.into())?.try_into().ok()
 }
 
-/// Fire timers until `promise` settles or none are left. V8 drains the
-/// microtask queue after each. `None` means a JS exception is pending.
+/// Handle timers and connections until `promise` settles or none are left.
+/// `None` means a JS exception is pending.
 fn run_timers(scope: &mut v8::PinScope<'_, '_>, promise: v8::Local<'_, v8::Promise>) -> Option<()> {
-    while promise.state() == v8::PromiseState::Pending {
-        v8::scope!(let scope, scope);
-        let next_timer = global_function(scope, "__loadr_next_timer")?;
-        let this = v8::undefined(scope).into();
-        if !next_timer.call(scope, this, &[])?.is_true() {
-            break;
-        }
-    }
+    while promise.state() == v8::PromiseState::Pending && run_next(scope)? {}
     Some(())
+}
+
+/// Handle the next timer or event, or wait a while for one; false if there is
+/// nothing to wait for. V8 drains the microtask queue afterwards.
+fn run_next(scope: &mut v8::PinScope<'_, '_>) -> Option<bool> {
+    v8::scope!(let scope, scope);
+    let next = global_function(scope, "__loadr_run_next")?;
+    let this = v8::undefined(scope).into();
+    Some(next.call(scope, this, &[])?.is_true())
+}
+
+fn sessions_held() -> bool {
+    let host = running(|vu| vu.host.clone());
+    host.is_some_and(|host| host.with_host(|h| h.sessions_held()).unwrap_or(false))
 }
 
 fn compile<'s>(
@@ -740,6 +752,8 @@ static NODE_BUNDLE: LazyLock<Source> =
 static HTML_BUNDLE: LazyLock<Source> =
     LazyLock::new(|| Source::new(include_str!("vendor/html.js")));
 static STDLIB: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("stdlib.js")));
+static BROWSER: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("browser.js")));
+static WEBCRYPTO: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("webcrypto.js")));
 
 /// Every module a VU has loaded. Modules are keyed by
 /// built-in name or absolute path.
@@ -980,6 +994,17 @@ fn settle(
             return Err(terminated());
         }
         value = promise.result_if_settled(tc)?;
+    }
+    // The call lasts until the connections it opened are closed.
+    while sessions_held() {
+        match run_next(tc) {
+            Some(true) => {}
+            Some(false) => break,
+            None => return Err(caught(tc)),
+        }
+        if tc.is_execution_terminating() {
+            return Err(terminated());
+        }
     }
     js_to_json(tc, value).map_err(|_| caught(tc))
 }
@@ -1277,6 +1302,12 @@ const NATIVES: &[&str] = &[
     "__loadr_query_format",
     "__loadr_url_parse",
     "__loadr_url_set",
+    "__loadr_session_open",
+    "__loadr_session_send",
+    "__loadr_session_next",
+    "__loadr_save_image",
+    "__loadr_webcrypto",
+    "__loadr_compress",
 ];
 
 fn call_native<'s>(
@@ -1482,6 +1513,8 @@ fn native<'s>(
                 "node" => &NODE_BUNDLE,
                 "html" => &HTML_BUNDLE,
                 "stdlib" => &STDLIB,
+                "browser" => &BROWSER,
+                "webcrypto" => &WEBCRYPTO,
                 _ => return Err(Thrown::Error(format!("unknown bundle {name}"))),
             };
             let parameters = ["exports", "require", "module"];
@@ -1594,6 +1627,62 @@ fn native<'s>(
                 return string(scope, &secret);
             }
         }
+        "__loadr_session_open" => {
+            let protocol = to_string(scope, args.get(0))?;
+            let options = js_to_json(scope, args.get(1))?;
+            let tags = string_pairs(scope, args.get(2))?;
+            let hold = args.get(3).is_true();
+            let id = cell
+                .with_host(|h| h.session_open(&protocol, options, tags, hold))
+                .map_err(no_host)?
+                .map_err(Thrown::Error)?;
+            return Ok(v8::Number::new(scope, id.into()).into());
+        }
+        "__loadr_session_send" => {
+            let id = args.get(0).uint32_value(scope).ok_or(Thrown::Pending)?;
+            let kind = to_string(scope, args.get(1))?;
+            let data = args.get(2);
+            let payload = if data.is_undefined() {
+                Payload::None
+            } else if data.is_string() {
+                Payload::Text(to_string(scope, data)?)
+            } else if data.is_array_buffer() || data.is_array_buffer_view() {
+                Payload::Binary(to_bytes(scope, data)?.into())
+            } else {
+                Payload::Json(js_to_json(scope, data)?)
+            };
+            cell.with_host(|h| h.session_send(id, SessionCommand { kind, payload }))
+                .map_err(no_host)?;
+        }
+        "__loadr_session_next" => {
+            let ms = args.get(0).number_value(scope).ok_or(Thrown::Pending)?;
+            let wait = Duration::from_millis(ms.clamp(0.0, 1000.0) as u64);
+            let next = unlocked(|| cell.with_host(|h| h.session_next(wait)));
+            let Some((id, event)) = next.map_err(no_host)?.map_err(Thrown::Error)? else {
+                return Ok(v8::undefined(scope).into());
+            };
+            let payload = match event.payload {
+                Payload::None => v8::undefined(scope).into(),
+                Payload::Text(text) => string(scope, &text)?,
+                Payload::Binary(data) => from_bytes(scope, data.into())?,
+                Payload::Json(value) => json_to_js(scope, &value)?,
+            };
+            let event = [
+                v8::Number::new(scope, id.into()).into(),
+                string(scope, event.kind)?,
+                payload,
+                v8::Boolean::new(scope, event.last).into(),
+            ];
+            return Ok(v8::Array::new_with_elements(scope, &event).into());
+        }
+        "__loadr_save_image" => {
+            let path = to_string(scope, args.get(0))?;
+            let data = to_string(scope, args.get(1))?;
+            let data = globals::b64_decode_bytes(&data, None).map_err(Thrown::Type)?;
+            cell.with_host(|h| h.save_image(&path, &data))
+                .map_err(no_host)?
+                .map_err(Thrown::Error)?;
+        }
         "__loadr_key_info" => {
             let pem = to_bytes(scope, args.get(0))?;
             let info = signing::key_info(&pem).map_err(Thrown::Error)?;
@@ -1606,6 +1695,22 @@ fn native<'s>(
             let pss = args.get(3).is_true();
             let signature = signing::sign(&hash, &pem, &data, pss).map_err(Thrown::Error)?;
             return from_bytes(scope, signature);
+        }
+        "__loadr_webcrypto" => {
+            let operation = to_string(scope, args.get(0))?;
+            let name = to_string(scope, args.get(1))?;
+            let number = args.get(2).number_value(scope).ok_or(Thrown::Pending)?;
+            let parts = (3..args.length())
+                .map(|i| to_bytes(scope, args.get(i)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let done = unlocked(|| webcrypto::run(&operation, &name, number as usize, &parts));
+            return from_bytes(scope, done.map_err(Thrown::Error)?);
+        }
+        "__loadr_compress" => {
+            let format = to_string(scope, args.get(0))?;
+            let data = to_bytes(scope, args.get(1))?;
+            let compressed = globals::compress(&format, &data).map_err(Thrown::Error)?;
+            return from_bytes(scope, compressed);
         }
         "__loadr_pause" => {
             let ms = args.get(0).number_value(scope).ok_or(Thrown::Pending)?;
@@ -1848,6 +1953,9 @@ fn response_list<'s>(
     ];
     for (_, ms) in ms_values(&response.timings) {
         values.push(v8::Number::new(scope, ms).into());
+    }
+    if let Some(connection) = &response.connection {
+        values.push(string(scope, connection)?);
     }
     Ok(v8::Array::new_with_elements(scope, &values).into())
 }

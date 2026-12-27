@@ -50,21 +50,22 @@ the `js:` block and listed as a warning, so the converted test **always runs**.
 
 - **Trend values**: loadr's `res.duration_ms` ≈ k6's `res.timings.duration`.
   The converter rewrites the common forms; review custom timing math.
-- **Not available to scripts**: `k6/ws`, `k6/websockets`, `k6/net/grpc`,
-  `k6/browser` and `k6/experimental/*` other than timers. Write those as YAML
-  steps with loadr's `ws`, `grpc` and `browser` protocols.
-- **`http` parameters**: `auth: 'ntlm'` and `compression` are errors.
-- **`k6/execution`**: `scenario.progress`, `test.options` and the VU and iteration
-  counts of `instance` are errors.
-- **Responses** have no `ocsp`, `tls_version`, `tls_cipher_suite` or `remote_ip`.
-- **WebCrypto**: `crypto.subtle` is not available. Use `k6/crypto`, or Node's
-  `crypto` for signing.
+- **Modules**: `k6`, `k6/http`, `k6/ws`, `k6/websockets`, `k6/net/grpc`,
+  `k6/browser`, `k6/metrics`, `k6/crypto`, `k6/encoding`, `k6/data`, `k6/execution`,
+  `k6/html`, `k6/timers`, `k6/secrets` and `crypto.subtle` work. Not available:
+  `k6/experimental/redis`, `fs`, `csv` and `streams`.
+- **Browser**: there is no `devices` list; pass `viewport` and `userAgent` yourself.
+  Close the page to record its web vitals.
+- **`http`**: `compression: 'zstd'` is an error, and responses have no `ocsp`.
+- **gRPC and `tlsAuth`** keys must not be encrypted, and only the first certificate in
+  `tlsAuth` is used. WebSocket messages are not compressed.
+- **WebCrypto** cannot generate RSA keys.
 - **Secrets** come from the YAML `secrets:` block or environment variables;
   `--secret-source` does not exist.
-- **Options**: loadr warns about those it ignores, such as `rps`, `batch`,
-  `summaryTrendStats` and `noCookiesReset`.
+- **Options**: loadr warns about those it ignores: `blockHostnames`, `blacklistIPs`,
+  `dns`, `localIPs`, `tlsCipherSuites`, `systemTags` and `httpDebug`.
 - **`open()` and imports** cannot leave the test's directory (or its npm
-  project, for imports), so `open('../data.json')` fails.
+  project, for imports). `--allow-read <DIR>` lets `open()` read another one.
 - **`check()`** records a failure when a condition throws, instead of stopping the
   iteration.
 - **HTML** is parsed as written; missing tags are not repaired as in a browser.

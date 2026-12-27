@@ -2,25 +2,28 @@
 //! phases (DNS/TCP/TLS timed individually, upgrade handshake as `waiting`).
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use futures::{SinkExt as _, StreamExt as _};
 use loadr_config::HttpDefaults;
 use loadr_core::error::ProtocolError;
 use loadr_core::protocol::{
     PreparedRequest, ProtocolHandler, ProtocolResponse, Timings, WsRequest,
 };
+use loadr_core::session::{Payload, SessionCommand, SessionEvent, SessionIo};
 use loadr_core::vu::VuContext;
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-use tokio_tungstenite::tungstenite::protocol::Message;
+use serde_json::json;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
+use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest as _};
 use url::Url;
 
 use crate::net::{host_port, ms_since, resolve, IoStream};
 
 /// WebSocket protocol handler.
+#[derive(Clone)]
 pub struct WsHandler {
     tls: Arc<rustls::ClientConfig>,
     server_name: Option<String>,
@@ -62,9 +65,11 @@ impl ProtocolHandler for WsHandler {
 
         let start = Instant::now();
         let deadline = tokio::time::Instant::now() + request.timeout;
-        match self.session(request, &url, &ws_opts, deadline).await {
+        match self.run(request, &url, &ws_opts, deadline).await {
             Ok(response) => Ok(response),
-            Err(SessionError::Transport { message, timings }) => Ok(ProtocolResponse {
+            Err(SessionError::Transport {
+                message, timings, ..
+            }) => Ok(ProtocolResponse {
                 status: 0,
                 error: Some(message),
                 timings,
@@ -85,25 +90,77 @@ impl ProtocolHandler for WsHandler {
             Err(SessionError::Invalid(e)) => Err(e),
         }
     }
+
+    fn session(
+        &self,
+        _ctx: &mut VuContext,
+        options: serde_json::Value,
+        io: SessionIo,
+    ) -> Result<BoxFuture<'static, ()>, ProtocolError> {
+        let options: ScriptOptions = serde_json::from_value(options)
+            .map_err(|e| ProtocolError::InvalidRequest(e.to_string()))?;
+        let url = Url::parse(&options.url)
+            .map_err(|e| ProtocolError::InvalidRequest(format!("`{}`: {e}", options.url)))?;
+        if !matches!(url.scheme(), "ws" | "wss") {
+            return Err(ProtocolError::InvalidRequest(format!(
+                "a WebSocket URL starts with ws:// or wss://, not {}://",
+                url.scheme()
+            )));
+        }
+        let handler = self.clone();
+        Ok(Box::pin(async move {
+            handler.script_session(url, options, io).await;
+        }))
+    }
 }
 
+/// What a script asks for, see `openSocket` in `loadr-js/src/stdlib.js`.
+#[derive(serde::Deserialize)]
+struct ScriptOptions {
+    url: String,
+    headers: Vec<(String, String)>,
+    protocols: Vec<String>,
+    timeout_ms: f64,
+}
+
+/// How long the server may take to confirm that the connection closes.
+const CLOSE_TIME: Duration = Duration::from_secs(3);
+
+type Stream = tokio_tungstenite::WebSocketStream<Box<dyn IoStream>>;
+type UpgradeResponse = tungstenite::handshake::client::Response;
+
 enum SessionError {
-    Transport { message: String, timings: Timings },
-    Timeout { timings: Timings },
+    /// `status` is the server's answer when it refused the upgrade, or 0.
+    Transport {
+        message: String,
+        status: i64,
+        timings: Timings,
+    },
+    Timeout {
+        timings: Timings,
+    },
     Invalid(ProtocolError),
 }
 
+fn transport_error(message: String, timings: Timings) -> SessionError {
+    SessionError::Transport {
+        message,
+        status: 0,
+        timings,
+    }
+}
+
 impl WsHandler {
-    async fn session(
+    /// Connect and upgrade, measuring each phase.
+    async fn connect(
         &self,
-        request: &PreparedRequest,
         url: &Url,
-        ws_opts: &WsRequest,
+        headers: &[(String, String)],
+        subprotocols: &[String],
         deadline: tokio::time::Instant,
-    ) -> Result<ProtocolResponse, SessionError> {
+    ) -> Result<(Stream, UpgradeResponse, Timings), SessionError> {
         let mut timings = Timings::default();
-        let transport =
-            |message: String, timings: Timings| SessionError::Transport { message, timings };
+        let transport = transport_error;
 
         // --- Connect: DNS → TCP → (TLS) ---
         let (host, port) = host_port(url).map_err(|e| transport(e, timings))?;
@@ -118,7 +175,7 @@ impl WsHandler {
             .map_err(|e| transport(e, timings))?;
 
         let connect_start = Instant::now();
-        let tcp = tokio::time::timeout_at(deadline, TcpStream::connect(addr))
+        let tcp = tokio::time::timeout_at(deadline, loadr_core::protocol::connect(addr))
             .await
             .map_err(|_| SessionError::Timeout { timings })?
             .map_err(|e| transport(format!("connection to {addr} failed: {e}"), timings))?;
@@ -152,8 +209,8 @@ impl WsHandler {
                 "invalid websocket url `{url}`: {e}"
             )))
         })?;
-        if !ws_opts.subprotocols.is_empty() {
-            let value = ws_opts.subprotocols.join(", ");
+        if !subprotocols.is_empty() {
+            let value = subprotocols.join(", ");
             let value = http::HeaderValue::from_str(&value).map_err(|e| {
                 SessionError::Invalid(ProtocolError::InvalidRequest(format!(
                     "invalid subprotocols: {e}"
@@ -163,7 +220,7 @@ impl WsHandler {
                 .headers_mut()
                 .insert("Sec-WebSocket-Protocol", value);
         }
-        for (name, value) in &request.headers {
+        for (name, value) in headers {
             let name: http::HeaderName = name.parse().map_err(|e| {
                 SessionError::Invalid(ProtocolError::InvalidRequest(format!(
                     "invalid header name `{name}`: {e}"
@@ -178,14 +235,35 @@ impl WsHandler {
         }
 
         let hs_start = Instant::now();
-        let (mut ws, hs_response) = tokio::time::timeout_at(
+        let (ws, hs_response) = tokio::time::timeout_at(
             deadline,
             tokio_tungstenite::client_async(hs_request, stream),
         )
         .await
         .map_err(|_| SessionError::Timeout { timings })?
-        .map_err(|e| transport(format!("websocket handshake failed: {e}"), timings))?;
+        .map_err(|e| SessionError::Transport {
+            status: match &e {
+                tungstenite::Error::Http(response) => response.status().as_u16().into(),
+                _ => 0,
+            },
+            message: format!("websocket handshake failed: {e}"),
+            timings,
+        })?;
         timings.waiting_ms = ms_since(hs_start);
+        Ok((ws, hs_response, timings))
+    }
+
+    async fn run(
+        &self,
+        request: &PreparedRequest,
+        url: &Url,
+        ws_opts: &WsRequest,
+        deadline: tokio::time::Instant,
+    ) -> Result<ProtocolResponse, SessionError> {
+        let transport = transport_error;
+        let (mut ws, hs_response, mut timings) = self
+            .connect(url, &request.headers, &ws_opts.subprotocols, deadline)
+            .await?;
 
         // --- Send frames ---
         let mut msgs_sent: u64 = 0;
@@ -329,5 +407,192 @@ impl WsHandler {
                 "last_message": last_text,
             }),
         })
+    }
+    /// Run a connection for a script until either side closes it.
+    async fn script_session(&self, url: Url, options: ScriptOptions, io: SessionIo) {
+        let SessionIo {
+            mut commands,
+            events,
+            ..
+        } = io;
+        let started = Instant::now();
+        let timeout = Duration::from_secs_f64((options.timeout_ms / 1000.0).clamp(0.0, 86_400.0));
+        let deadline = tokio::time::Instant::now() + timeout;
+        let connecting = self.connect(&url, &options.headers, &options.protocols, deadline);
+        let connected = tokio::select! {
+            connected = connecting => connected,
+            () = let_go(&mut commands) => Err(transport_error(
+                "closed before the connection was established".to_string(),
+                Timings::default(),
+            )),
+        };
+        let (ws, response, timings) = match connected {
+            Ok(connected) => connected,
+            Err(error) => {
+                let (message, status) = match error {
+                    SessionError::Transport {
+                        message, status, ..
+                    } => (message, status),
+                    SessionError::Timeout { .. } => {
+                        (format!("connecting timed out after {timeout:?}"), 0)
+                    }
+                    SessionError::Invalid(e) => (e.to_string(), 0),
+                };
+                let mut event = SessionEvent::new("error", Payload::Json(json!(message)))
+                    .sample("ws_sessions", 1.0)
+                    .sample("http_req_failed", 1.0);
+                event.status = Some(status);
+                events.send(event).await;
+                let lost = json!({ "code": 1006, "reason": "", "status": status });
+                events
+                    .send(SessionEvent::new("close", Payload::Json(lost)).last())
+                    .await;
+                return;
+            }
+        };
+
+        let headers = response.headers().iter().map(|(name, value)| {
+            let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+            (name.as_str().to_string(), value)
+        });
+        let open = json!({
+            "status": response.status().as_u16(),
+            "headers": headers.collect::<Vec<_>>(),
+        });
+        let mut event = SessionEvent::new("open", Payload::Json(open))
+            .sample("ws_sessions", 1.0)
+            .sample("ws_connecting", timings.blocked_ms);
+        event.status = Some(101);
+        events.send(event).await;
+
+        let (mut sink, mut stream) = ws.split();
+        // Reading goes on during a slow write: the server may be waiting for us
+        // to read before it takes more.
+        let pinged = std::sync::Mutex::new(std::collections::VecDeque::new());
+        let closing = std::sync::atomic::AtomicBool::new(false);
+        let writing = async {
+            loop {
+                let Some(SessionCommand { kind, payload }) = commands.recv().await else {
+                    let _ = sink.send(Message::Close(None)).await;
+                    break;
+                };
+                let data = match &payload {
+                    Payload::Binary(data) => data.clone(),
+                    Payload::Text(text) => Bytes::copy_from_slice(text.as_bytes()),
+                    _ => Bytes::new(),
+                };
+                let size = data.len();
+                let message = match (kind.as_str(), payload) {
+                    ("send", Payload::Text(text)) => Message::Text(text.into()),
+                    ("send", _) => Message::Binary(data),
+                    ("ping", _) => {
+                        if let Ok(mut pinged) = pinged.lock() {
+                            pinged.push_back((data.clone(), Instant::now()));
+                        }
+                        Message::Ping(data)
+                    }
+                    ("close", Payload::Json(frame)) => {
+                        let code = frame["code"].as_u64().unwrap_or(1000) as u16;
+                        let reason = frame["reason"].as_str().unwrap_or_default().to_string();
+                        closing.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let _ = sink
+                            .send(Message::Close(Some(CloseFrame {
+                                code: code.into(),
+                                reason: reason.into(),
+                            })))
+                            .await;
+                        break;
+                    }
+                    _ => continue,
+                };
+                let counts = matches!(message, Message::Text(_) | Message::Binary(_));
+                if sink.send(message).await.is_err() {
+                    // The reading half reports why.
+                    break;
+                }
+                if counts {
+                    let sent = SessionEvent::new("sent", Payload::Json(json!(size)))
+                        .sample("ws_msgs_sent", 1.0)
+                        .sample("data_sent", size as f64);
+                    events.send(sent).await;
+                }
+            }
+            tokio::time::sleep(CLOSE_TIME).await;
+        };
+        let reading = async {
+            let mut goodbye = None;
+            loop {
+                let event = match stream.next().await {
+                    None | Some(Err(tungstenite::Error::ConnectionClosed)) => {
+                        break (goodbye, None)
+                    }
+                    Some(Err(e)) => break (goodbye, Some(e.to_string())),
+                    Some(Ok(message)) => match message {
+                        Message::Text(text) => {
+                            let size = text.len() as f64;
+                            SessionEvent::new("text", Payload::Text(text.as_str().to_string()))
+                                .sample("ws_msgs_received", 1.0)
+                                .sample("data_received", size)
+                        }
+                        Message::Binary(data) => {
+                            let size = data.len() as f64;
+                            SessionEvent::new("binary", Payload::Binary(data))
+                                .sample("ws_msgs_received", 1.0)
+                                .sample("data_received", size)
+                        }
+                        Message::Ping(data) => SessionEvent::new("ping", Payload::Binary(data)),
+                        Message::Pong(data) => {
+                            let sent = pinged.lock().ok().and_then(|mut pinged| {
+                                let at = pinged.iter().position(|(sent, _)| *sent == data)?;
+                                pinged.drain(..=at).next_back()
+                            });
+                            let event = SessionEvent::new("pong", Payload::Binary(data));
+                            match sent {
+                                Some((_, sent)) => event.sample("ws_ping", ms_since(sent)),
+                                None => event,
+                            }
+                        }
+                        Message::Close(frame) => {
+                            goodbye = Some(frame.map_or((1005, String::new()), |frame| {
+                                (frame.code.into(), frame.reason.to_string())
+                            }));
+                            continue;
+                        }
+                        Message::Frame(_) => continue,
+                    },
+                };
+                if !events.send(event).await {
+                    break (goodbye, None);
+                }
+            }
+        };
+        // Ends when the server has hung up, or did not answer our goodbye.
+        let (goodbye, error) = tokio::select! {
+            ended = reading => ended,
+            () = writing => (None, None),
+        };
+        // Some servers hang up as soon as they are told goodbye.
+        let closing = closing.load(std::sync::atomic::Ordering::Relaxed);
+        let failed = goodbye.is_none() && error.is_some() && !closing;
+        if let (Some(message), true) = (error, failed) {
+            events
+                .send(SessionEvent::new("error", Payload::Json(json!(message))))
+                .await;
+        }
+        let (code, reason): (u16, _) = goodbye.unwrap_or((1006, String::new()));
+        let close = json!({ "code": code, "reason": reason, "status": 101 });
+        let event = SessionEvent::new("close", Payload::Json(close))
+            .sample("ws_session_duration", ms_since(started))
+            .sample("http_req_failed", f64::from(failed));
+        events.send(event.last()).await;
+    }
+}
+
+/// Resolves when the script closes a connection that is still being set up.
+async fn let_go(commands: &mut tokio::sync::mpsc::UnboundedReceiver<SessionCommand>) {
+    while let Some(command) = commands.recv().await {
+        if command.kind == "close" {
+            return;
+        }
     }
 }

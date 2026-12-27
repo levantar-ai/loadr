@@ -41,6 +41,10 @@ pub fn load(
         serde_json::Value::Object(options) => Some(options.clone()),
         _ => anyhow::bail!("`options` must be an object"),
     };
+    // The script library looks at it itself.
+    if let Some(options) = &mut options {
+        options.remove("throw");
+    }
     if let Some(duration) = duration {
         let options = options.get_or_insert_default();
         for replaced in ["scenarios", "stages", "iterations"] {
@@ -83,7 +87,9 @@ pub fn load(
     plan.js = Some(config);
 
     let yaml = serde_yaml::to_string(&plan)?;
-    let loaded = loadr_config::load_str_with_base(&yaml, base_dir, opts)?;
+    let mut loaded = loadr_config::load_str_with_base(&yaml, base_dir, opts)?;
+    // Not in the text, which may be stored.
+    loaded.plan.defaults.http.tls.identity = plan.defaults.http.tls.identity;
     Ok((loaded, yaml))
 }
 
@@ -102,57 +108,12 @@ pub fn apply_env(entries: &[String]) -> anyhow::Result<Option<String>> {
     Ok(block)
 }
 
-/// Files with a report's extension that other tools act on.
-const PROJECT_FILES: [&str; 14] = [
-    "package.json",
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "tsconfig.json",
-    "jsconfig.json",
-    "deno.json",
-    "composer.json",
-    "requirements.txt",
-    "constraints.txt",
-    "cmakelists.txt",
-    "pom.xml",
-    "build.xml",
-    "claude.md",
-    "agents.md",
-];
-
-/// Write a file that `handleSummary()` returned. Scripts may contain downloaded
-/// code, so it must land in `cwd` (which `path` is relative to) or `test_dir`,
-/// and never on a symlink, in something hidden such as `.git` or `.bashrc`, or on
-/// anything but a report: source code and project files run or steer other tools.
+/// Write a file that `handleSummary()` returned. Source code is not a report:
+/// it would be run by other tools.
 pub fn write_summary(path: &str, content: &str, cwd: &Path, test_dir: &Path) -> anyhow::Result<()> {
-    let target = cwd.join(path);
-    let name = target.file_name().context("it is not a file name")?;
-    let dir = target.parent().unwrap_or(cwd).canonicalize()?;
-    let target = dir.join(name);
-    let inside = [cwd, test_dir]
-        .iter()
-        .filter_map(|root| target.strip_prefix(root.canonicalize().ok()?).ok())
-        .any(|inner| !inner.iter().any(|part| part.as_encoded_bytes()[0] == b'.'));
-    anyhow::ensure!(
-        inside,
-        "it must be a visible file in the working directory or the test's directory"
-    );
-    let name = name.to_string_lossy().to_ascii_lowercase();
-    let is_report = [".json", ".html", ".txt", ".xml", ".csv", ".md"]
-        .iter()
-        .any(|extension| name.ends_with(extension));
-    anyhow::ensure!(
-        is_report,
-        "its name must end in .json, .html, .txt, .xml, .csv or .md"
-    );
-    let in_packages = target.iter().any(|part| part == "node_modules");
-    anyhow::ensure!(
-        !in_packages && !PROJECT_FILES.contains(&name.as_str()),
-        "it is a project file"
-    );
-    anyhow::ensure!(!target.is_symlink(), "it is a symbolic link");
-    std::fs::write(&target, content)?;
-    Ok(())
+    let kinds = [".json", ".html", ".txt", ".xml", ".csv", ".md"];
+    loadr_core::script::write_file(path, content.as_bytes(), [cwd, test_dir], &kinds)
+        .map_err(anyhow::Error::msg)
 }
 
 #[cfg(test)]

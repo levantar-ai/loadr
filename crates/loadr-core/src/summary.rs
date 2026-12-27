@@ -7,6 +7,7 @@ use loadr_config::MetricSelector;
 use serde::{Deserialize, Serialize};
 
 use crate::aggregate::{AggValues, Aggregator, SeriesSnapshot, Snapshot};
+use crate::error::Cause;
 use crate::metrics::MetricKind;
 use crate::thresholds::{CompiledThreshold, ThresholdStatus};
 
@@ -157,6 +158,9 @@ pub struct Summary {
     pub thresholds_passed: bool,
     /// Set when the run was aborted (reason).
     pub aborted: Option<String>,
+    /// What kind of reason `aborted` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<Cause>,
     /// The final full snapshot (per-tag series detail).
     pub snapshot: Snapshot,
     /// Per-interval time series for charting (throughput, latency percentiles,
@@ -284,6 +288,7 @@ impl Summary {
             thresholds,
             thresholds_passed,
             aborted,
+            cause: None,
             snapshot,
             timeline,
             trend_stats,
@@ -486,6 +491,26 @@ impl Summary {
         self.numbers.contains(name) || builtin.any(|(known, _, time)| *known == name && !time)
     }
 
+    /// Why the run did not just end, for people.
+    fn ended_by(&self) -> Option<String> {
+        let reason = self.aborted.as_ref()?;
+        Some(match self.cause {
+            Some(Cause::MarkedFailed) => format!("run {reason}"),
+            Some(Cause::Script | Cause::TeardownTimeout) => reason.clone(),
+            _ => format!("run aborted: {reason}"),
+        })
+    }
+
+    /// The exit code of `loadr run`.
+    pub fn exit_code(&self) -> i32 {
+        match self.cause {
+            Some(cause) => cause as i32,
+            None if self.aborted.is_some() => 1,
+            None if self.thresholds_passed => 0,
+            None => Cause::Thresholds as i32,
+        }
+    }
+
     /// Console summary rendering (plain text; the CLI adds color).
     pub fn render_console(&self) -> String {
         let mut out = String::new();
@@ -496,13 +521,8 @@ impl Summary {
             self.scenarios.len(),
             self.duration_secs
         ));
-        if let Some(reason) = &self.aborted {
-            let what = if reason.starts_with(MARKED_FAILED) {
-                "run"
-            } else {
-                "run aborted:"
-            };
-            out.push_str(&format!("  ! {what} {reason}\n\n"));
+        if let Some(reason) = self.ended_by() {
+            out.push_str(&format!("  ! {reason}\n\n"));
         }
 
         self.render_metrics(
@@ -683,10 +703,10 @@ impl Summary {
 
         // A run-level testcase that fails when the run was aborted, so a crash or
         // abort_on_fail never reports as an all-green suite.
-        let (run_case, run_failures) = match &self.aborted {
+        let (run_case, run_failures) = match &self.ended_by() {
             Some(reason) => (
                 format!(
-                    "    <testcase name=\"run completed\" classname=\"run\">\n      <failure message=\"run aborted: {}\"/>\n    </testcase>\n",
+                    "    <testcase name=\"run completed\" classname=\"run\">\n      <failure message=\"{}\"/>\n    </testcase>\n",
                     xml_escape(reason)
                 ),
                 1u64,

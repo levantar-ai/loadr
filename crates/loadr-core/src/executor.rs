@@ -9,6 +9,7 @@ use loadr_config::ExecutorSpec;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
+use crate::error::Cause;
 use crate::flow::{FlowRunner, IterationOutcome};
 use crate::metrics::{BuiltinMetrics, MetricsBus};
 use crate::script::ScriptEngine;
@@ -41,7 +42,7 @@ pub struct ExecEnv {
     /// Active VU count for this scenario (drives the `vus` gauge).
     pub active_vus: Arc<AtomicU64>,
     /// Report an `abort_test` condition.
-    pub abort_tx: mpsc::UnboundedSender<String>,
+    pub abort_tx: mpsc::UnboundedSender<(Cause, String)>,
     /// Dropped by [`ExecEnv::begin`]; the clock starts when none is left.
     pub loading: Option<mpsc::Sender<()>>,
     /// When the clock started.
@@ -182,7 +183,7 @@ impl ExecEnv {
                 false
             }
             IterationOutcome::AbortTest(reason) => {
-                let _ = self.abort_tx.send(reason);
+                let _ = self.abort_tx.send((Cause::Aborted, reason));
                 false
             }
         }

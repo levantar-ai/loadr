@@ -76,7 +76,7 @@ fn library_script() {
         .output()
         .expect("run loadr");
     let stdout = String::from_utf8_lossy(&failed.stdout);
-    assert_eq!(failed.status.code(), Some(99), "{stdout}");
+    assert_eq!(failed.status.code(), Some(110), "{stdout}");
     assert!(
         stdout.contains("run marked as failed by the script: bad data"),
         "{stdout}"
@@ -152,7 +152,7 @@ fn archives_run_elsewhere() {
     assert_eq!(code, Some(0), "{text}");
 
     let (code, text) = loadr(&tests, &["deps", "--json", "t.js"]);
-    assert!(code == Some(1) && text.contains("--allow-read"), "{text}");
+    assert!(code == Some(107) && text.contains("--allow-read"), "{text}");
     std::fs::create_dir(project.path().join(".git")).expect("mkdir");
     let (code, text) = loadr(&tests, &["deps", "--json", "t.js"]);
     assert_eq!(code, Some(0), "{text}");
@@ -249,7 +249,7 @@ fn secrets_from_a_service() {
     ]
     .concat();
     let (code, text) = run(script, dir.path(), &flags);
-    assert_eq!(code, Some(99), "{text}");
+    assert_eq!(code, Some(110), "{text}");
     assert_eq!(text.matches("got *** 7 5").count(), 3, "{text}");
     assert!(text.contains("not with ***"), "{text}");
     assert!(!text.contains("hunter2"), "{text}");
@@ -482,7 +482,7 @@ ONE = first-secret
 
     let started = std::time::Instant::now();
     let (code, text) = with(&["-e", "SLOW=1"]);
-    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(code, Some(100), "{text}");
     assert!(
         text.contains("setup() failed") && text.contains("200ms"),
         "{text}"
@@ -866,5 +866,94 @@ mod browser {
         assert!(dir.path().join("shots/shop.png").exists());
         let metrics = std::fs::read_to_string(dir.path().join("metrics.json")).expect("metrics");
         assert!(metrics.contains("http://shop.test/two") && !metrics.contains("t0ken"));
+    }
+}
+
+#[test]
+fn exit_codes_say_why() {
+    let head = "import exec from 'loadr/execution';
+        import { sleep } from 'loadr';
+        export const options = { iterations: 1, teardownTimeout: '200ms', setupTimeout: '200ms',
+            thresholds: { iterations: ['count > 1'] } };";
+    let body = "export default function () {}";
+    let cases = [
+        (99, ""),
+        (100, "export function setup() { sleep(9); }"),
+        (101, "export function teardown() { sleep(9); }"),
+        (107, "export function setup() { throw new Error('no'); }"),
+        (107, "export function teardown() { throw new Error('no'); }"),
+        (107, "import './none.js';"),
+        (
+            108,
+            "export function setup() { exec.test.abort('enough'); }",
+        ),
+        (
+            108,
+            "export function teardown() { exec.test.abort('enough'); }",
+        ),
+        (110, "export function teardown() { exec.test.fail('bad'); }"),
+    ];
+    let runs = |code: i32, script: String, says: &str| {
+        let dir = tempfile::tempdir().expect("tmp");
+        let (got, text) = run(&script, dir.path(), &["--quiet"]);
+        assert_eq!(got, Some(code), "{script}\n{text}");
+        assert!(text.contains(says), "{text}");
+    };
+    std::thread::scope(|scope| {
+        for (code, extra) in cases {
+            scope.spawn(move || runs(code, format!("{head}\n{extra}\n{body}"), ""));
+        }
+        let abort = "export default () => { exec.test.fail('bad'); exec.test.abort('enough'); }";
+        scope.spawn(move || runs(108, format!("{head}\n{abort}"), "run aborted: enough"));
+        for (options, says) in [
+            (
+                "{ thresholds: { iterationz: ['count > 1'] } }",
+                "iterationz",
+            ),
+            (
+                "{ thresholds: { iterations: ['count >'] } }",
+                "thresholds.iterations",
+            ),
+            (
+                "{ scenarios: { a: { executor: 'shared-iterations', exec: 'b' } } }",
+                "`b`",
+            ),
+        ] {
+            let script = format!("export const options = {options};\n{body}");
+            scope.spawn(move || runs(104, script, says));
+        }
+    });
+}
+
+/// As containers and build servers do it.
+#[cfg(unix)]
+#[test]
+fn a_signal_ends_the_run_with_a_summary() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let script = "import { sleep } from 'loadr';
+        export const options = { duration: '1h' };
+        export default () => { console.log('iterating'); sleep(0.1); }";
+    std::fs::write(dir.path().join("test.js"), script).expect("write script");
+    for signal in ["TERM", "INT"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_loadr"))
+            .current_dir(dir.path())
+            .args(["run", "--summary-export", "out.json", "test.js"])
+            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("run loadr");
+        let log = std::io::BufReader::new(child.stderr.take().expect("stderr"));
+        let mut lines = std::io::BufRead::lines(log).map_while(Result::ok);
+        assert!(lines.any(|line| line.contains("iterating")));
+        let pid = child.id().to_string();
+        let sent = Command::new("kill").args(["-s", signal, &pid]).status();
+        assert!(sent.expect("kill").success());
+        // Until it ends, or it could not write.
+        lines.for_each(drop);
+        assert_eq!(child.wait().expect("wait").code(), Some(105), "{signal}");
+        let summary = std::fs::read(dir.path().join("out.json")).expect("summary");
+        let summary: serde_json::Value = serde_json::from_slice(&summary).expect("json");
+        assert_eq!(summary["cause"], "stopped");
+        std::fs::remove_file(dir.path().join("out.json")).expect("remove");
     }
 }

@@ -5,8 +5,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use loadr_config::{CustomMetric, Dur, JsConfig, Loaded, MetricKindSpec};
+use loadr_core::Cause;
 use serde_json::{Map, Value};
 
+use crate::because;
 use crate::load_flags::put_over;
 
 /// Longest a single iteration may take, sleeps and requests included.
@@ -26,6 +28,11 @@ pub struct ScriptTest {
     pub options: Map<String, Value>,
 }
 
+fn base_dir(path: &Path) -> &Path {
+    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+    dir.unwrap_or(Path::new("."))
+}
+
 /// Build the plan for the script at `path`. `below` are options that the script
 /// can override, those in `above` replace its own.
 pub fn load(
@@ -34,20 +41,27 @@ pub fn load(
     above: Map<String, Value>,
     opts: &loadr_config::LoadOptions,
 ) -> anyhow::Result<ScriptTest> {
-    let base_dir = path
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
     let file = path.file_name().context("not a file")?;
-    let mut config = JsConfig {
+    std::fs::metadata(path).with_context(|| path.display().to_string())?;
+    let config = JsConfig {
         file: Some(PathBuf::from(file)),
         timeout: Some(Dur::from_secs(ITERATION_TIMEOUT_SECS)),
         standalone: true,
         ..Default::default()
     };
-    let script = loadr_js::JsEngine::new(&config, base_dir)
-        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
+    let script = loadr_js::JsEngine::new(&config, base_dir(path))
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+        .map_err(because(Cause::Script))?;
+    settings(path, script, config, (below, above), opts).map_err(because(Cause::Config))
+}
 
+fn settings(
+    path: &Path,
+    script: loadr_js::JsEngine,
+    mut config: JsConfig,
+    (below, above): (Map<String, Value>, Map<String, Value>),
+    opts: &loadr_config::LoadOptions,
+) -> anyhow::Result<ScriptTest> {
     let own = match script.options() {
         Value::Null => Map::new(),
         Value::Object(options) => options.clone(),
@@ -92,7 +106,12 @@ pub fn load(
     plan.js = Some(config);
 
     let yaml = serde_yaml::to_string(&plan)?;
-    let mut loaded = loadr_config::load_str_with_base(&yaml, base_dir, opts)?;
+    let mut loaded = loadr_config::load_str_with_base(&yaml, base_dir(path), opts)?;
+    // All metrics of a script are known by now, so a rule about another one is a mistake.
+    let mut problems = loaded.diagnostics.iter();
+    if let Some(wrong) = problems.find(|d| d.path.starts_with("thresholds.")) {
+        anyhow::bail!("{wrong}");
+    }
     // Not in the text, which may be stored.
     loaded.plan.defaults.http.tls.identities = plan.defaults.http.tls.identities;
     Ok(ScriptTest {

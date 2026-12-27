@@ -12,7 +12,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::aggregate::{Aggregator, Snapshot};
-use crate::error::EngineError;
+use crate::error::{Cause, EngineError, ScriptError};
 use crate::executor::{partition_spec, run_scenario, ExecEnv, Partition, ScenarioRunSpec};
 use crate::flow::{FlowRunner, Goal, ScenarioProgram, Throttle};
 use crate::metrics::{BuiltinMetrics, Emission, MetricRegistry, MetricsBus, Sample, Tags};
@@ -105,7 +105,7 @@ pub struct RunHandle {
     soft_stop: CancellationToken,
     hard_stop: CancellationToken,
     pause: Arc<watch::Sender<bool>>,
-    stop_reason: Arc<parking_lot::Mutex<Option<String>>>,
+    stop_reason: Arc<parking_lot::Mutex<Option<(Cause, String)>>>,
     scale: Arc<parking_lot::Mutex<HashMap<String, watch::Sender<u64>>>>,
 }
 
@@ -132,13 +132,13 @@ impl RunHandle {
 
     /// Graceful stop: no new iterations; in-flight ones get their grace period.
     pub fn stop(&self, reason: impl Into<String>) {
-        *self.stop_reason.lock() = Some(reason.into());
+        *self.stop_reason.lock() = Some((Cause::Stopped, reason.into()));
         self.soft_stop.cancel();
     }
 
     /// Immediate abort.
     pub fn kill(&self, reason: impl Into<String>) {
-        *self.stop_reason.lock() = Some(reason.into());
+        *self.stop_reason.lock() = Some((Cause::Stopped, reason.into()));
         self.soft_stop.cancel();
         self.hard_stop.cancel();
     }
@@ -410,7 +410,7 @@ impl Engine {
         let _ = self.status_tx.send(RunStatus::Running);
 
         // Abort channel: threshold failures, abort_test assertions.
-        let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<String>();
+        let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<(Cause, String)>();
 
         // Start outputs.
         let mut outputs = std::mem::take(&mut self.outputs);
@@ -488,11 +488,17 @@ impl Engine {
                     *self.run_ctx.setup_data.write() = data;
                 }
                 Err(e) => {
-                    self.handle.kill(format!("setup() failed: {e}"));
+                    let text = format!("setup() failed: {e}");
+                    let error = match (vu.abort.take(), e) {
+                        (Some(reason), _) => EngineError::Aborted(reason),
+                        (None, ScriptError::Timeout(_)) => EngineError::SetupTimeout(text),
+                        (None, _) => EngineError::Script(text),
+                    };
+                    self.handle.kill(error.to_string());
                     // The aggregator ends once nothing can send samples any more.
                     drop((bus, lifecycle_runner, vu));
                     let _ = agg_task.await;
-                    return Err(EngineError::Script(format!("setup() failed: {e}")));
+                    return Err(error);
                 }
             }
         }
@@ -584,14 +590,14 @@ impl Engine {
         let _ = start_tx.send(Some(now));
 
         // Wait for completion or abort.
-        let mut aborted: Option<String> = None;
+        let mut aborted: Option<(Cause, String)> = None;
         let all_done = futures::future::join_all(scenario_tasks);
         tokio::pin!(all_done);
         tokio::select! {
             _ = &mut all_done => {}
             reason = abort_rx.recv() => {
                 if let Some(reason) = reason {
-                    tracing::warn!(reason = %reason, "aborting run");
+                    tracing::warn!(reason = %reason.1, "aborting run");
                     aborted = Some(reason.clone());
                     *self.handle.stop_reason.lock() = Some(reason);
                     let _ = self.status_tx.send(RunStatus::Stopping);
@@ -620,11 +626,6 @@ impl Engine {
             let reason = abort_rx.try_recv().ok();
             aborted = reason.or_else(|| self.handle.stop_reason.lock().clone());
         }
-        if aborted.is_none() {
-            let failed = self.run_ctx.counts.failed.lock();
-            aborted = failed.as_ref().map(|why| format!("{MARKED_FAILED}{why}"));
-        }
-
         // teardown()
         if let Some(script) = self.script.as_ref().filter(|_| !self.no_teardown) {
             let mut vu = VuContext::new(
@@ -641,8 +642,23 @@ impl Engine {
             });
             if let Err(e) = result {
                 tracing::error!(error = %e, "teardown() failed");
+                let text = self
+                    .run_ctx
+                    .redact(&format!("teardown() failed: {e}"))
+                    .into_owned();
+                aborted = aborted.or(Some(match (vu.abort.take(), e) {
+                    (Some(reason), _) => (Cause::Aborted, reason),
+                    (None, ScriptError::Timeout(_)) => (Cause::TeardownTimeout, text),
+                    (None, _) => (Cause::Script, text),
+                }));
             }
         }
+        if aborted.is_none() {
+            let failed = self.run_ctx.counts.failed.lock();
+            let failed = failed.as_ref();
+            aborted = failed.map(|why| (Cause::MarkedFailed, format!("{MARKED_FAILED}{why}")));
+        }
+        let (cause, aborted) = aborted.unzip();
 
         // Stop gauge reporter, close the bus, finish aggregation.
         gauge_task.1.cancel();
@@ -663,6 +679,7 @@ impl Engine {
             timeline,
             &self.summary_trend_stats,
         );
+        summary.cause = cause;
         summary.time_unit = self.summary_time_unit;
         summary.numbers = self.numbers;
         if self.summary_sections {
@@ -824,7 +841,7 @@ async fn aggregator_loop(
     thresholds: Vec<CompiledThreshold>,
     snapshots_tx: watch::Sender<Arc<Snapshot>>,
     thresholds_tx: watch::Sender<Arc<Vec<ThresholdStatus>>>,
-    abort_tx: mpsc::UnboundedSender<String>,
+    abort_tx: mpsc::UnboundedSender<(Cause, String)>,
     interval: Duration,
 ) -> (
     Aggregator,
@@ -879,7 +896,8 @@ async fn aggregator_loop(
                 let _ = thresholds_tx.send(Arc::new(statuses));
                 if abort && !abort_sent {
                     abort_sent = true;
-                    let _ = abort_tx.send("threshold crossed (abort_on_fail)".to_string());
+                    let reason = "threshold crossed (abort_on_fail)".to_string();
+                    let _ = abort_tx.send((Cause::Thresholds, reason));
                 }
             }
         }

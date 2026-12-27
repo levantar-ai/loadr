@@ -27,6 +27,7 @@ fn summary(run_id: &str, ts: u64, p99: f64) -> Summary {
         thresholds: vec![],
         thresholds_passed: true,
         aborted: None,
+        cause: None,
         snapshot: Snapshot::default(),
         timeline: vec![],
         trend_stats: Default::default(),

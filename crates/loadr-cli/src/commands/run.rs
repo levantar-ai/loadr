@@ -7,9 +7,10 @@ use std::sync::Arc;
 use crate::color::Colorize as _;
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use clap::Args;
-use loadr_core::EngineOptions;
+use loadr_core::{Cause, EngineOptions};
 use serde_json::{Map, Value};
 
+use crate::because;
 use crate::commands::archive::Layers;
 use crate::load_flags::{put_over, LoadFlags};
 use crate::script_test::{self, ScriptTest};
@@ -265,7 +266,8 @@ pub fn build_engine(
     Vec<Box<dyn loadr_plugin_api::ServicePlugin>>,
 )> {
     let mut protocols = loadr_protocols::builtin_registry(&plan.defaults.http, &base_dir)
-        .map_err(|e| anyhow::anyhow!("protocol setup failed: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("protocol setup failed: {e}"))
+        .map_err(because(Cause::Config))?;
 
     // Browser protocol lives in its own crate (pulls in headless Chrome via CDP).
     // The handler is lazy — Chrome only launches on first `protocol: browser` use.
@@ -303,7 +305,8 @@ pub fn build_engine(
     // Built-in outputs from the plan.
     outputs.extend(
         loadr_outputs::build_outputs(&plan.outputs, &base_dir)
-            .map_err(|e| anyhow::anyhow!("output setup failed: {e}"))?,
+            .map_err(|e| anyhow::anyhow!("output setup failed: {e}"))
+            .map_err(because(Cause::Config))?,
     );
 
     // JS engine when needed.
@@ -321,7 +324,8 @@ pub fn build_engine(
             cfg.engine = Some(loadr_config::JsRuntime::V8);
         }
         let mut engine = loadr_js::JsEngine::new(&cfg, &base_dir)
-            .map_err(|e| anyhow::anyhow!("JS setup failed: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("JS setup failed: {e}"))
+            .map_err(because(Cause::Script))?;
         if let Some(devtools) = devtools {
             engine = engine.with_devtools(devtools);
         }
@@ -346,27 +350,6 @@ pub fn build_engine(
         },
     )?;
     Ok((engine, services))
-}
-
-/// Load a YAML test, printing what is wrong with it.
-pub fn load_yaml(
-    path: &Path,
-    opts: &loadr_config::LoadOptions,
-) -> anyhow::Result<loadr_config::Loaded> {
-    match loadr_config::load_file(path, opts) {
-        Ok(loaded) => Ok(loaded),
-        Err(loadr_config::ConfigError::Invalid(diags)) => {
-            for d in &diags {
-                eprintln!("{}", d.to_string().red());
-            }
-            anyhow::bail!("test definition is invalid");
-        }
-        Err(loadr_config::ConfigError::Deserialize(d)) => {
-            eprintln!("{}", d.to_string().red());
-            anyhow::bail!("test definition failed to parse");
-        }
-        Err(e) => Err(e.into()),
-    }
 }
 
 /// Load the script to run, with the options of `--config` below its own and
@@ -426,7 +409,8 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         (test.loaded, test.yaml, test.options)
     } else {
         let yaml = std::fs::read_to_string(&args.source.test).unwrap_or_default();
-        (load_yaml(&args.source.test, &opts)?, yaml, Map::new())
+        let loaded = loadr_config::load_file(&args.source.test, &opts)?;
+        (loaded, yaml, Map::new())
     };
     for d in &loaded.diagnostics {
         if d.severity == loadr_config::Severity::Warning && !quiet {
@@ -575,7 +559,9 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
     // Capture observe (system-metric correlation) config + thresholds before the
     // plan is moved into the engine; collection happens post-run against the
     // summary, and observe-metric thresholds are evaluated then too.
-    loadr_core::engine::resolve_settings(&mut plan).map_err(|e| anyhow::anyhow!(e))?;
+    loadr_core::engine::resolve_settings(&mut plan)
+        .map_err(anyhow::Error::msg)
+        .map_err(because(Cause::Config))?;
     let observe_cfg = plan.observe.clone();
     let plan_thresholds = plan.thresholds.clone();
 
@@ -629,17 +615,17 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         ui_handle = Some((served, backend));
     }
 
-    // Ctrl-C: first = graceful stop, second = kill.
+    // Ctrl-C or SIGTERM: first = graceful stop, second = kill.
     {
         let handle = handle.clone();
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
+            if asked_to_stop().await {
                 eprintln!(
                     "\n{} stopping gracefully (Ctrl-C again to abort)",
                     "!".yellow()
                 );
                 handle.stop("interrupted by user");
-                if tokio::signal::ctrl_c().await.is_ok() {
+                if asked_to_stop().await {
                     handle.kill("interrupted twice");
                     std::process::exit(130);
                 }
@@ -741,22 +727,29 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
             "→".cyan(),
             served.addr
         );
-        let _ = tokio::signal::ctrl_c().await;
+        asked_to_stop().await;
         served.shutdown().await;
     }
     for service in &mut services {
         service.stop();
     }
 
-    Ok(exit_code(&result))
+    Ok(result.summary.exit_code())
 }
 
-fn exit_code(result: &loadr_core::RunResult) -> i32 {
-    if result.passed && result.aborted.is_none() {
-        0
-    } else {
-        loadr_core::EXIT_THRESHOLD_FAILED
+/// Wait for Ctrl-C or, where there is one, the signal that containers are stopped with.
+async fn asked_to_stop() -> bool {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            return tokio::select! {
+                asked = tokio::signal::ctrl_c() => asked.is_ok(),
+                asked = terminate.recv() => asked.is_some(),
+            };
+        }
     }
+    tokio::signal::ctrl_c().await.is_ok()
 }
 
 fn colorize_summary(text: &str) -> String {
@@ -893,7 +886,7 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
             .or_else(|| info["state"].as_str())
             .unwrap_or("unknown");
         match state {
-            "finished" | "failed" => {
+            "finished" | "aborted" | "failed" => {
                 let summary = crate::commands::controller::http_json(
                     &client,
                     http::Method::GET,
@@ -909,11 +902,9 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
                     if let Some(path) = &args.junit {
                         std::fs::write(path, summary.render_junit())?;
                     }
-                    let passed = summary.thresholds_passed && summary.aborted.is_none();
-                    return Ok(if passed && state == "finished" {
-                        0
-                    } else {
-                        loadr_core::EXIT_THRESHOLD_FAILED
+                    return Ok(match summary.exit_code() {
+                        0 if state == "failed" => 1,
+                        code => code,
                     });
                 }
                 return Ok(if state == "finished" { 0 } else { 1 });

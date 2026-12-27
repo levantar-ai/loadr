@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::commands::controller::collect_files;
-use crate::commands::run::{load_script, load_yaml, TestArgs};
+use crate::commands::run::{load_script, TestArgs};
 use crate::script_test::{self, ScriptTest};
 
 /// Describes the test in an archive, next to the directory [`FILES`].
@@ -93,7 +93,7 @@ fn open(args: &TestArgs) -> anyhow::Result<Opened> {
         "{} is not a script: give flags that change the load when it runs",
         path.display()
     );
-    let loaded = load_yaml(path, &opts)?;
+    let loaded = loadr_config::load_file(path, &opts)?;
     let base = loaded.base_dir.canonicalize()?;
     if let Some(js) = &loaded.plan.js {
         // Reads what the script opens.
@@ -307,7 +307,11 @@ pub fn deps(mut args: DepsArgs) -> anyhow::Result<i32> {
     let root = unpacked.and_then(|unpacked| unpacked.files().canonicalize().ok());
     let shown = |file: &PathBuf| {
         let inside = root.as_ref().and_then(|root| file.strip_prefix(root).ok());
-        inside.unwrap_or(file).display().to_string()
+        let parts = inside.map(|inside| inside.iter().map(|part| part.to_string_lossy()));
+        parts.map_or_else(
+            || file.display().to_string(),
+            |parts| parts.collect::<Vec<_>>().join("/"),
+        )
     };
     let files: Vec<_> = test.files.iter().map(shown).collect();
     if args.json {

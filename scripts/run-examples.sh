@@ -190,7 +190,7 @@ for i in "${!NAMES[@]}"; do
   c="${EXITS[$i]}"
   case "$c" in
     0)  tag="PASS "; pass=$((pass+1)) ;;
-    99) tag="RAN* "; ran=$((ran+1)) ;;
+    99|108|110) tag="RAN* "; ran=$((ran+1)) ;;
     *)  tag="ERR($c)"; err=$((err+1)) ;;
   esac
   printf "  %-6s %-32s %s\n" "$tag" "${NAMES[$i]}" "${NOTE[$i]}"

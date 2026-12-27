@@ -616,6 +616,7 @@ mod tests {
             thresholds: Vec::new(),
             thresholds_passed: true,
             aborted: None,
+            cause: None,
             snapshot: Snapshot::default(),
             timeline: Vec::new(),
             trend_stats: Default::default(),

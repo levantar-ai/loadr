@@ -28,7 +28,7 @@ pub mod vu;
 
 pub use aggregate::{AggValues, Aggregator, MetricsDelta, SeriesSnapshot, Snapshot};
 pub use engine::{Engine, EngineOptions, RunHandle, RunResult, RunStatus};
-pub use error::{EngineError, ProtocolError, ScriptError};
+pub use error::{Cause, EngineError, ProtocolError, ScriptError};
 pub use executor::{partition_spec, Partition};
 pub use flow::{FlowRunner, IterationOutcome, ScenarioProgram};
 pub use metrics::{MetricKind, MetricRegistry, MetricsBus, Sample, Tags};
@@ -44,4 +44,4 @@ pub use thresholds::ThresholdStatus;
 pub use vu::{RunContext, VuContext};
 
 /// Exit code when thresholds fail.
-pub const EXIT_THRESHOLD_FAILED: i32 = 99;
+pub const EXIT_THRESHOLD_FAILED: i32 = Cause::Thresholds as i32;

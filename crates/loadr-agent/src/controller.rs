@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use futures::Stream;
 use loadr_core::thresholds::{compile_thresholds, evaluate_all, evaluate_final, CompiledThreshold};
-use loadr_core::{Aggregator, MetricsDelta, Snapshot, Summary, ThresholdStatus, TimelinePoint};
+use loadr_core::{
+    Aggregator, Cause, MetricsDelta, Snapshot, Summary, ThresholdStatus, TimelinePoint,
+};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, watch};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
@@ -192,7 +194,7 @@ struct ControllerRun {
     /// Per-agent summaries as reported.
     summaries: Mutex<Vec<Summary>>,
     threshold_statuses: Mutex<Vec<ThresholdStatus>>,
-    abort_reason: Mutex<Option<String>>,
+    abort_reason: Mutex<Option<(Option<Cause>, String)>>,
     snapshot_tx: watch::Sender<Arc<Snapshot>>,
     snapshot_rx: watch::Receiver<Arc<Snapshot>>,
     last_recompute: Mutex<Instant>,
@@ -288,15 +290,17 @@ impl Inner {
                 tracing::info!(run_id = %ev.run_id, agent = %agent_id, "agent started run");
             }
             "finished" | "aborted" | "failed" => {
+                let mut cause = serde_json::from_value(ev.cause.as_str().into()).ok();
                 if !ev.summary_json.is_empty() {
                     if let Ok(summary) = serde_json::from_slice::<Summary>(&ev.summary_json) {
+                        cause = summary.cause;
                         run.summaries.lock().push(summary);
                     }
                 }
                 if (ev.kind == "aborted" || ev.kind == "failed") && !ev.detail.is_empty() {
                     let mut reason = run.abort_reason.lock();
                     if reason.is_none() {
-                        *reason = Some(ev.detail.clone());
+                        *reason = Some((cause, ev.detail.clone()));
                     }
                 }
                 if ev.kind == "failed" {
@@ -456,7 +460,8 @@ impl Inner {
                     {
                         let mut reason = run.abort_reason.lock();
                         if reason.is_none() {
-                            *reason = Some(format!("agent(s) lost: {}", newly.join(", ")));
+                            let lost = format!("agent(s) lost: {}", newly.join(", "));
+                            *reason = Some((None, lost));
                         }
                     }
                     let targets = self.run_senders(&run);
@@ -934,7 +939,7 @@ impl ControllerHandle {
             return None;
         }
         let thresholds = run.threshold_statuses.lock().clone();
-        let aborted = run.abort_reason.lock().clone();
+        let (cause, aborted) = run.abort_reason.lock().clone().unzip();
         let timeline = run.timeline.lock().clone();
         let mut agg = run.agg.lock();
         let mut summary = Summary::build(
@@ -948,6 +953,7 @@ impl ControllerHandle {
             timeline,
             &run.summary_trend_stats,
         );
+        summary.cause = cause.flatten();
         summary.numbers = run.numbers.clone();
         Some(summary)
     }

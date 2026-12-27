@@ -13,6 +13,8 @@ mod script_test;
 mod secrets;
 
 use clap::{Parser, Subcommand};
+use loadr_config::ConfigError;
+use loadr_core::Cause;
 
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
 #[global_allocator]
@@ -113,6 +115,38 @@ enum Command {
     Version,
 }
 
+/// An error with a cause that has its own exit code.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+struct Failed {
+    cause: Cause,
+    message: String,
+}
+
+/// For `map_err`: the same error, for `cause`.
+pub fn because<E: Into<anyhow::Error>>(cause: Cause) -> impl Fn(E) -> anyhow::Error {
+    move |e| {
+        let e = e.into();
+        // Has more to say than its text.
+        if e.is::<ConfigError>() {
+            return e;
+        }
+        let message = format!("{e:#}");
+        Failed { cause, message }.into()
+    }
+}
+
+fn exit_code(error: &anyhow::Error) -> i32 {
+    let own = error.downcast_ref::<Failed>().map(|failed| failed.cause);
+    let engine = error.downcast_ref::<loadr_core::EngineError>();
+    let config = error.downcast_ref::<ConfigError>();
+    let config = config.filter(|e| !matches!(e, ConfigError::Io { .. }));
+    let cause = own
+        .or_else(|| engine?.cause())
+        .or(config.map(|_| Cause::Config));
+    cause.map_or(1, |cause| cause as i32)
+}
+
 fn main() {
     let cli = Cli::parse();
     let color = !cli.no_color && std::env::var_os("NO_COLOR").is_none();
@@ -134,8 +168,13 @@ fn main() {
     let code = match run(cli) {
         Ok(code) => code,
         Err(e) => {
+            if let Some(ConfigError::Invalid(problems)) = e.downcast_ref() {
+                for problem in problems {
+                    eprintln!("{}", color::Colorize::red(&problem.to_string()));
+                }
+            }
             eprintln!("error: {e:#}");
-            1
+            exit_code(&e)
         }
     };
     logging::finish();

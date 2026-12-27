@@ -41,7 +41,7 @@ otherwise) and, in `assert:` blocks, `on_failure`:
 | `continue` (default) | record the failure, keep going |
 | `abort_iteration` | skip the rest of this iteration |
 | `abort_scenario` | stop this scenario |
-| `abort_test` | stop the whole run (exit code reflects failure) |
+| `abort_test` | stop the whole run (exit code 108) |
 
 ## JS conditions
 

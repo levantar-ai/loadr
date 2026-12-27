@@ -2,6 +2,24 @@
 
 use thiserror::Error;
 
+/// Why a run did not pass. The numbers are the exit codes of `loadr run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    Thresholds = 99,
+    SetupTimeout = 100,
+    TeardownTimeout = 101,
+    /// The test's settings are wrong.
+    Config = 104,
+    /// By Ctrl-C, a signal, the web UI or the controller.
+    Stopped = 105,
+    /// The script does not load, or its `setup()` or `teardown()` failed.
+    Script = 107,
+    /// By the test itself.
+    Aborted = 108,
+    MarkedFailed = 110,
+}
+
 /// Fatal engine errors (a failing request is NOT an error — it's a sample).
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -14,6 +32,8 @@ pub enum EngineError {
     },
     #[error("script error: {0}")]
     Script(String),
+    #[error("script error: {0}")]
+    SetupTimeout(String),
     #[error("protocol `{protocol}` is not registered{hint}")]
     UnknownProtocol { protocol: String, hint: String },
     #[error("template error: {0}")]
@@ -28,6 +48,21 @@ pub enum EngineError {
     Aborted(String),
     #[error("{0}")]
     Other(String),
+}
+
+impl EngineError {
+    pub fn cause(&self) -> Option<Cause> {
+        match self {
+            EngineError::Config(_)
+            | EngineError::Data { .. }
+            | EngineError::UnknownProtocol { .. }
+            | EngineError::Template(_) => Some(Cause::Config),
+            EngineError::Script(_) => Some(Cause::Script),
+            EngineError::SetupTimeout(_) => Some(Cause::SetupTimeout),
+            EngineError::Aborted(_) => Some(Cause::Aborted),
+            EngineError::Io { .. } | EngineError::Other(_) => None,
+        }
+    }
 }
 
 /// Errors from a protocol handler executing one request.

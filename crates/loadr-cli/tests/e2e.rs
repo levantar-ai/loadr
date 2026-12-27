@@ -584,6 +584,37 @@ thresholds:
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
+
+    // How it ended on the agents is how it ends here.
+    for (script, code) in [
+        ("exec.test.abort('enough')", 108),
+        ("exec.test.fail('bad')", 110),
+    ] {
+        let script = format!(
+            "import exec from 'loadr/execution';
+            export const options = {{ iterations: 2, vus: 2 }};
+            export default () => {script};"
+        );
+        let test = write_test(&load, "ends.js", &script);
+        let mut run = Command::new(BIN)
+            .args(["run", "--quiet", "--controller", &ui_addr])
+            .arg(&test)
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("remote run");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = run.try_wait().expect("wait") {
+                break status.code();
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = run.kill();
+                panic!("{script} never ended");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(status, Some(code), "{script}");
+    }
 }
 
 #[test]
@@ -722,7 +753,7 @@ export function handleSummary(data) {
         .output()
         .expect("run loadr");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(output.status.code(), Some(99), "stdout: {stdout}");
+    assert_eq!(output.status.code(), Some(108), "stdout: {stdout}");
     assert!(stdout.contains("enough"), "stdout: {stdout}");
     assert!(!stdout.contains('\x1b'), "stdout: {stdout}");
 

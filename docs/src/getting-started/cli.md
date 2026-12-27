@@ -41,9 +41,13 @@ loadr run --controller host:6464 test.yaml  # submit via the controller's API po
 | Exit code | Meaning |
 |---|---|
 | 0 | run finished, all thresholds passed |
-| 1 | error (invalid test, I/O, ...) |
+| 1 | error (I/O, controller, ...) |
 | 99 | run finished but thresholds failed |
-| 130 | interrupted (Ctrl-C twice; first Ctrl-C stops gracefully) |
+| 104, 107 | the test is invalid, or its script has an error |
+| 105 | stopped with Ctrl-C or `SIGTERM`, with a summary |
+| 108, 110 | the test aborted itself, or marked itself as failed |
+
+[All exit codes](../reference/exit-codes.md)
 
 ### Changing a test from the command line
 

@@ -53,7 +53,7 @@ a crash; only a timeout aborts the step.
 | Field | Meaning |
 |---|---|
 | `protocol: browser` | Required. The browser protocol has no URL-scheme alias, so it must be named explicitly and listed under `plugins:`. |
-| `url` | Absolute URL to navigate to (`http://` or `https://`), passed verbatim to the page. Supports `${...}`. |
+| `url` | Absolute URL to navigate to (`http://` or `https://`), passed verbatim to the page. `file://` and `chrome://` addresses are refused. Supports `${...}`. |
 | `timeout` | Navigation timeout; falls back to `defaults.http.timeout`, then 30s. |
 | `checks` / `assert` | Run against the navigation: `status` (the real HTTP status of the main document), `body_contains` / `body_matches` (the rendered HTML), `duration`, etc. |
 

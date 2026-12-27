@@ -95,14 +95,21 @@ fn allowed(command: &Value) -> Result<(), String> {
         return Err(format!("`{method}` is not available to scripts"));
     }
     if let Some(url) = command["params"]["url"].as_str() {
-        let scheme = url.split(':').next().unwrap_or_default();
-        let allowed = ["http", "https", "about", "data", "blob"];
-        if !allowed
-            .iter()
-            .any(|a| scheme.trim().eq_ignore_ascii_case(a))
-        {
-            return Err(format!("pages cannot be opened from {scheme}: addresses"));
-        }
+        openable(url)?;
+    }
+    Ok(())
+}
+
+/// Whether a test may open this address. Files of this machine are off limits, since a
+/// test may have come from someone else, for example to an agent.
+pub(crate) fn openable(url: &str) -> Result<(), String> {
+    let scheme = url.split(':').next().unwrap_or_default();
+    let allowed = ["http", "https", "about", "data", "blob"];
+    if !allowed
+        .iter()
+        .any(|a| scheme.trim().eq_ignore_ascii_case(a))
+    {
+        return Err(format!("pages cannot be opened from {scheme}: addresses"));
     }
     Ok(())
 }

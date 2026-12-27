@@ -347,6 +347,9 @@ impl ProtocolHandler for BrowserHandler {
                 "browser request requires a url".to_string(),
             ));
         }
+        chrome::openable(&request.url)
+            .inspect_err(|err| warn!(url = %request.url, error = %err, "browser step refused"))
+            .map_err(ProtocolError::InvalidRequest)?;
 
         let timeout = if request.timeout.is_zero() {
             self.default_timeout

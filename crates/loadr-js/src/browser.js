@@ -1288,16 +1288,18 @@ class Frame {
   async goto(url, { waitUntil, referer, ...options } = {}) {
     const deadline = this.#page.deadline(options, true);
     const target = this.#page.absolute(url);
+    const what = `goto(${publicPart(target)})`;
+    this.#page.context().opens(target);
     const { loaderId, errorText } = await this.#page.within(
       this.#page.send("Page.navigate", { url: target, referrer: referer, frameId: this.id }),
       deadline,
-      `goto(${target})`
+      what
     );
-    if (errorText) throw new Error(`goto(${target}): ${errorText}`);
+    if (errorText) throw new Error(`${what}: ${errorText}`);
     // Else it only moved within the document.
     if (!loaderId) return null;
     const there = () => this.document === loaderId && this.#arrived(waitUntil);
-    await this.#page.until(there, deadline, `goto(${target})`);
+    await this.#page.until(there, deadline, what);
     return this.#page.documentResponse(loaderId);
   }
   // Resolves after the next navigation of this frame.
@@ -1322,7 +1324,7 @@ class Frame {
     await this.#page.until(
       () => matches(this.url()) && this.#arrived(waitUntil),
       deadline,
-      `waitForURL(${url})`
+      `waitForURL(${typeof url === "string" ? publicPart(url) : url})`
     );
   }
   static {
@@ -1770,12 +1772,17 @@ class Page {
       this.#finished(request, timestamp, 0, !canceled);
     },
     "Fetch.requestPaused": (event) => this.#paused(event),
-    "Fetch.authRequired": ({ requestId, authChallenge }) => {
+    "Fetch.authRequired": ({ requestId, request, authChallenge }) => {
       const { username, password, origin } = this.#context.options.httpCredentials ?? {};
       const asked = this.#asked.has(requestId);
       this.#asked.add(requestId);
-      const known = username !== undefined && !asked && (!origin || origin === authChallenge.origin);
-      const authChallengeResponse = known
+      // Without an `origin`, the login is for the sites that the script opens, not for
+      // others that these use or lead to.
+      const wanted = origin
+        ? origin === authChallenge.origin
+        : this.#context.opened.has(new URL(request.url).origin);
+      const trusted = wanted && authChallenge.source !== "Proxy";
+      const authChallengeResponse = username !== undefined && !asked && trusted
         ? { response: "ProvideCredentials", username, password }
         : { response: "CancelAuth" };
       quietly(this.send("Fetch.continueWithAuth", { requestId, authChallengeResponse }));
@@ -2142,6 +2149,15 @@ class BrowserContext {
     this.timeouts = {};
     this.scripts = [];
     this.routes = [];
+    this.opened = new Set();
+  }
+  // Remember the site of an address that the script opens.
+  opens(address) {
+    if (!URL.canParse(address)) return;
+    const { origin, protocol, port } = new URL(address);
+    this.opened.add(origin);
+    // It may well redirect to its secure version.
+    if (protocol === "http:" && !port) this.opened.add(origin.replace("http:", "https:"));
   }
   static async create(chrome, options = {}) {
     const { browserContextId } = await chrome.send("Target.createBrowserContext", {

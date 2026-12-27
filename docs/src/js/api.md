@@ -264,7 +264,8 @@ the page returns a promise:
   `closeContext()`, `version()`. A context has its own cookies and takes `viewport`,
   `userAgent`, `locale`, `timezoneId`, `geolocation`, `permissions`, `colorScheme`,
   `extraHTTPHeaders`, `httpCredentials`, `ignoreHTTPSErrors`, `isMobile`, `hasTouch`
-  and `offline`. Contexts close when the iteration ends.
+  and `offline`. Contexts close when the iteration ends. The login in `httpCredentials`
+  only goes to sites you open with `goto`, or to `httpCredentials.origin` if you set it.
 - Find elements with `locator(selector)`, `getByRole`, `getByLabel`, `getByText`,
   `getByPlaceholder`, `getByAltText`, `getByTitle`, `getByTestId` and
   `frameLocator`. Selectors are CSS, `//xpath` or `text=...`, joined with `>>`.

@@ -331,17 +331,26 @@ async fn launch() -> Result<Chrome, String> {
     if cfg!(not(unix)) {
         return Err("browser pages in scripts need Linux or macOS".to_string());
     }
-    let program = crate::chrome_executable()?;
-    match start(&program, false).await {
-        Ok(chrome) => Ok(chrome),
-        Err(first) => {
-            let chrome = start(&program, true).await.map_err(|second| {
-                format!("cannot start {}: {first}; {second}", program.display())
-            })?;
+    launch_program(&crate::chrome_executable()?).await
+}
+
+async fn launch_program(program: &Path) -> Result<Chrome, String> {
+    let failed = |problem| format!("cannot start {}: {problem}", program.display());
+    match start(program, false).await {
+        Err(first) if is_about_sandbox(&first) => {
+            let second = start(program, true).await;
+            let chrome = second.map_err(|second| failed(format!("{first}; {second}")))?;
             tracing::warn!("Chrome's sandbox does not work here, so it runs without");
             Ok(chrome)
         }
+        started => started.map_err(failed),
     }
+}
+
+/// Such as "No usable sandbox!", "Running as root without --no-sandbox is not supported"
+/// and "Failed to move to new namespace".
+fn is_about_sandbox(line: &str) -> bool {
+    line.contains("sandbox") || line.contains("namespace")
 }
 
 /// Chrome reads commands from descriptor 3 and answers on descriptor 4: move the pipes
@@ -424,12 +433,14 @@ async fn start(program: &Path, unprotected: bool) -> Result<Chrome, String> {
     // Chrome blocks when nobody reads what it says.
     let said = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
-        let mut last = String::new();
+        let mut problem = String::new();
         while let Ok(Some(line)) = lines.next_line().await {
             tracing::debug!(target: "loadr::chrome", "{line}");
-            last = line;
+            if !is_about_sandbox(&problem) {
+                problem = line;
+            }
         }
-        last
+        problem
     });
     let problem = match tokio::time::timeout(Duration::from_secs(20), pipe.join()).await {
         Ok(Ok(_)) => {
@@ -597,6 +608,30 @@ mod tests {
             "{answer}"
         );
         assert!(tokio_tungstenite::connect_async(&address).await.is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_broken_sandbox_is_turned_off() {
+        use std::fs::Permissions;
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::unique_user_data_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("chrome");
+        for (says, starts) in [
+            ("[1:FATAL:zygote.cc] No usable sandbox! If you", 2),
+            ("Running as root without --no-sandbox is not supported.", 2),
+            ("error while loading shared libraries: libnss3.so", 1),
+        ] {
+            let script = format!("#!/bin/sh\necho start >> \"$0.log\"\necho '{says}' >&2\necho '#0 0x1' >&2\nexit 1\n");
+            std::fs::write(&program, script).unwrap();
+            std::fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
+            assert!(launch_program(&program).await.is_err());
+            let log = std::fs::read_to_string(dir.join("chrome.log")).unwrap();
+            assert_eq!(log.lines().count(), starts, "{says}");
+            std::fs::remove_file(dir.join("chrome.log")).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

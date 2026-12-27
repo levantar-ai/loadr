@@ -3,6 +3,10 @@
 
 use std::path::Path;
 use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
 
 /// Run `script` in `dir` with `args`; panics with its output unless it passes.
 fn passes(script: &str, dir: &Path, args: &[&str]) -> Output {
@@ -79,6 +83,63 @@ async fn script_options_take_effect() {
         ],
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "count,p(99.9)\n");
+}
+
+/// Asks everyone for a login. Returns its address and the logins it was given.
+async fn spawn_login_server(page: String) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("address").to_string();
+    let logins = Arc::new(Mutex::new(Vec::new()));
+    let given = logins.clone();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let mut request = vec![0; 8192];
+            let read = tcp.read(&mut request).await.unwrap_or_default();
+            let request = String::from_utf8_lossy(&request[..read]).to_string();
+            let login = request
+                .lines()
+                .find_map(|line| line.strip_prefix("Authorization: "));
+            let status = match login {
+                Some(login) => {
+                    given.lock().expect("lock").push(login.to_string());
+                    "200 OK"
+                }
+                None => "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"",
+            };
+            let answer = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                page.len()
+            );
+            let _ = tcp.write_all(answer.as_bytes()).await;
+        }
+    });
+    (address, logins)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_login_stays_with_its_site() {
+    let (other, leaked) = spawn_login_server("hello".to_string()).await;
+    let page = format!("<title>In</title><img src='http://{other}/x'><iframe src='http://{other}/'></iframe><img src='/own'>");
+    let (site, logins) = spawn_login_server(page).await;
+    let dir = tempfile::tempdir().expect("tmp");
+    let script = r#"
+        import { browser } from 'loadr/browser';
+        export default async function () {
+          const httpCredentials = { username: 'ada', password: 'pw' };
+          const page = await browser.newPage({ httpCredentials });
+          await page.goto(`http://${__ENV.SITE}/`);
+          if (await page.title() !== 'In') throw new Error('not logged in');
+          // The page itself leads to the other site.
+          const away = page.waitForNavigation();
+          await page.evaluate((url) => { location = url; }, `http://${__ENV.OTHER}/`);
+          await away;
+          const failed = await page.goto('http://ada:t0ken@127.0.0.1:1/?key=t0ken').catch(String);
+          if (/t0ken/.test(failed) || !/127.0.0.1:1/.test(failed)) throw new Error('bad message');
+        }"#;
+    let (site, other) = (format!("SITE={site}"), format!("OTHER={other}"));
+    passes(script, dir.path(), &["-e", &site, "-e", &other]);
+    assert!(logins.lock().expect("lock").len() >= 2, "page and image");
+    assert_eq!(*leaked.lock().expect("lock"), Vec::<String>::new());
 }
 
 /// Like the tests of `loadr-browser`, this fails where Chrome does not start.

@@ -21,11 +21,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::cdp::browser_protocol::network::{
+    EventResponseReceived, ResourceType, Response,
+};
 use chromiumoxide::error::CdpError;
 use chromiumoxide::handler::{Handler, HandlerConfig};
 use chromiumoxide::page::Page;
 use futures::future::BoxFuture;
-use futures::StreamExt;
+use futures::{FutureExt as _, StreamExt};
 use serde::Deserialize;
 use tokio::sync::{Mutex, OnceCell};
 use tracing::{debug, warn};
@@ -424,16 +427,10 @@ async fn navigate_and_measure(page: &Page, url: &str) -> Result<NavOutcome, Stri
         debug!(error = %e, "failed to arm LCP observer (continuing)");
     }
 
+    let responses = page.event_listener::<EventResponseReceived>().await;
+    let mut responses = responses.map_err(|e| e.to_string())?;
     let started = Instant::now();
     page.goto(url).await.map_err(|e| e.to_string())?;
-
-    // The navigation response carries the real HTTP status / headers.
-    let (status, status_text, headers) = match page.wait_for_navigation_response().await {
-        Ok(Some(req)) => response_meta(&req),
-        Ok(None) => (200, "OK".to_string(), Vec::new()),
-        Err(e) => return Err(e.to_string()),
-    };
-
     page.wait_for_navigation()
         .await
         .map_err(|e| e.to_string())?;
@@ -441,6 +438,18 @@ async fn navigate_and_measure(page: &Page, url: &str) -> Result<NavOutcome, Stri
     // Give async vitals (LCP) a brief moment to flush.
     tokio::time::sleep(VITALS_SETTLE).await;
     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    // `wait_for_navigation_response` gives the request that finished last, which may be
+    // the page's icon or data that it loads.
+    let main_frame = page.mainframe().await.map_err(|e| e.to_string())?;
+    let mut document = None;
+    while let Some(Some(event)) = responses.next().now_or_never() {
+        if event.r#type == ResourceType::Document && event.frame_id == main_frame {
+            document = Some(event);
+        }
+    }
+    let (status, status_text, headers) =
+        response_meta(document.as_ref().map(|event| &event.response));
 
     let metrics = collect_metrics(page).await?;
     let body = page
@@ -460,10 +469,8 @@ async fn navigate_and_measure(page: &Page, url: &str) -> Result<NavOutcome, Stri
 }
 
 /// Extract status, status text and headers from the navigation response.
-fn response_meta(
-    req: &chromiumoxide::handler::http::HttpRequest,
-) -> (i64, String, Vec<(String, String)>) {
-    match &req.response {
+fn response_meta(response: Option<&Response>) -> (i64, String, Vec<(String, String)>) {
+    match response {
         Some(resp) => {
             let status = resp.status;
             let status_text = if resp.status_text.is_empty() {

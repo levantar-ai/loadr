@@ -776,6 +776,8 @@ async fn run_arrival_rate(
         }
     }
     drop(idle_tx);
+    // Idle workers wait for a start signal in here, and end without it.
+    drop(idle_rx);
     // Allow in-flight iterations their graceful stop, then cancel.
     for h in worker_handles {
         let _ = h.await;

@@ -299,12 +299,17 @@ async fn connect_tls(
     config: Arc<rustls::ClientConfig>,
     server_name: Option<&str>,
 ) -> std::io::Result<hyper_util::rt::TokioIo<Box<dyn IoStream>>> {
-    let (url, tcp) = dial(network, user, uri).await?;
-    let name = crate::tls::server_name(server_name, &url).map_err(std::io::Error::other)?;
-    let stream = tokio_rustls::TlsConnector::from(config)
-        .connect(name, tcp)
-        .await?;
-    Ok(hyper_util::rt::TokioIo::new(Box::new(stream)))
+    let connector = tokio_rustls::TlsConnector::from(config);
+    loop {
+        let known = crate::certs::known_issuers();
+        let (url, tcp) = dial(network, user, uri).await?;
+        let name = crate::tls::server_name(server_name, &url).map_err(std::io::Error::other)?;
+        match connector.connect(name, tcp).await {
+            Ok(stream) => return Ok(hyper_util::rt::TokioIo::new(Box::new(stream))),
+            Err(_) if crate::certs::found_issuers(known, network, user).await => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// How a call ended.

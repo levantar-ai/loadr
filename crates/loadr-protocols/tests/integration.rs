@@ -10,8 +10,8 @@ use loadr_config::{HttpDefaults, HttpVersionPref, TlsConfig};
 use loadr_core::data::DataFeeds;
 use loadr_core::metrics::{MetricRegistry, MetricsBus, Tags};
 use loadr_core::protocol::{
-    GrpcRequest, PreparedRequest, ProtocolHandler, RequestOptions, SocketRequest, WsFrame,
-    WsRequest,
+    GrpcRequest, LastConnection, PreparedRequest, ProtocolHandler, RequestOptions, SocketRequest,
+    WsFrame, WsRequest,
 };
 use loadr_core::vu::{RunContext, VuContext};
 use loadr_protocols::{
@@ -340,6 +340,115 @@ async fn tls_with_ca_file_negotiates_http2() {
         "tls handshake should be timed"
     );
     assert!(response.timings.blocked_ms > 0.0);
+}
+
+/// A server that leaves out the issuer of its certificate, which says where that is,
+/// and that sends "try later" as the certificate's status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_fetches_a_missing_issuer_and_reads_the_status() {
+    use rcgen::{BasicConstraints, CertificateParams, CustomExtension, IsCa, Issuer, KeyPair};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let authority = |name: &str| {
+        let mut params = CertificateParams::new([]).expect("params");
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        (params, KeyPair::generate().expect("key"))
+    };
+    let (root, root_key) = authority("root");
+    let root_cert = root.self_signed(&root_key).expect("root");
+    let (middle, middle_key) = authority("middle");
+    let root = Issuer::new(root, root_key);
+    let middle_cert = middle.signed_by(&middle_key, &root).expect("middle");
+
+    let files = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/ca", files.local_addr().expect("address"));
+    let fetched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (count, file) = (Arc::clone(&fetched), middle_cert.der().to_vec());
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = files.accept().await {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stream.read(&mut [0; 1024]).await;
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", file.len());
+            let _ = stream.write_all(&[head.as_bytes(), &file].concat()).await;
+        }
+    });
+
+    let mut leaf = CertificateParams::new(["localhost".to_string()]).expect("params");
+    let length = url.len() as u8;
+    let mut access = vec![0x30, length + 14, 0x30, length + 12];
+    access.extend([6, 8, 0x2b, 6, 1, 5, 5, 7, 0x30, 2, 0x86, length]);
+    access.extend(url.bytes());
+    let id = [1, 3, 6, 1, 5, 5, 7, 1, 1];
+    let access = CustomExtension::from_oid_content(&id, access);
+    leaf.custom_extensions.push(access);
+    let leaf_key = KeyPair::generate().expect("key");
+    let leaf = leaf.signed_by(&leaf_key, &Issuer::new(middle, middle_key));
+    let leaf = leaf.expect("leaf").der().clone();
+
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert_with_ocsp(vec![leaf], key.into(), vec![0x30, 3, 10, 1, 3])
+        .expect("server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = server.local_addr().expect("address").port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = server.accept().await {
+            let Ok(mut stream) = acceptor.accept(stream).await else {
+                continue;
+            };
+            let _ = stream.read(&mut [0; 1024]).await;
+            let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let _ = stream.write_all(answer).await;
+        }
+    });
+
+    let mut ca = tempfile::NamedTempFile::new().expect("temp ca file");
+    ca.write_all(root_cert.pem().as_bytes()).expect("write ca");
+    let mut defaults = HttpDefaults {
+        tls: TlsConfig {
+            ca_file: Some(ca.path().to_path_buf()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let request = req(&format!("https://localhost:{port}/"), "http");
+    let mut vu = vu();
+    let mut get = async |defaults: &HttpDefaults| {
+        let handler = HttpHandler::new(defaults, Path::new(".")).expect("handler");
+        let response = handler.execute(&mut vu, &request).await.expect("response");
+        let about = vu.extensions.get::<LastConnection>();
+        let about = about.and_then(|last| last.0.clone()).unwrap_or_default();
+        let status = about.split('\n').nth(4).unwrap_or_default().to_string();
+        (response.status, response.error.unwrap_or_default(), status)
+    };
+    let (status, error, _) = get(&defaults).await;
+    assert_eq!(status, 0);
+    assert!(error.contains("UnknownIssuer"), "{error}");
+
+    defaults.tls.fetch_issuers = true;
+    let fine = (200, String::new(), "server_failed".to_string());
+    assert_eq!(get(&defaults).await, fine);
+    assert_eq!(get(&defaults).await, fine);
+    assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Knowing the issuer does not make its authority a trusted one.
+    defaults.tls.ca_file = None;
+    let (status, error, _) = get(&defaults).await;
+    assert_eq!(status, 0);
+    assert!(error.contains("UnknownIssuer"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

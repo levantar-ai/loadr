@@ -120,7 +120,8 @@ pub struct Defaults {
     /// The built-in tags that samples carry, besides `check`, instead of the usual
     /// ones: `error_kind`, `expected_response`, `group`, `method`, `name`, `proto`,
     /// `scenario` and `status`. Others are `error`, `error_code`, `ip`, `iter`,
-    /// `tls_version`, `url` and `vu`. Tags that a threshold names are always there.
+    /// `ocsp_status`, `tls_version`, `url` and `vu`. Tags that a threshold names are
+    /// always there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_tags: Option<Vec<String>>,
 }

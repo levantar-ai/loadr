@@ -71,7 +71,11 @@ impl ScriptHost for MockHost {
             error: None,
             url,
             protocol_version: "HTTP/1.1".to_string(),
-            connection: Some("10.0.0.7\n443\ntls1.3\nTLS_AES_128_GCM_SHA256".into()),
+            connection: Some(
+                "10.0.0.7\n443\ntls1.3\nTLS_AES_128_GCM_SHA256\nrevoked\n\
+                 {\"status\":\"revoked\",\"revocation_reason\":\"superseded\",\"revoked_at\":7}"
+                    .into(),
+            ),
         }
     }
 

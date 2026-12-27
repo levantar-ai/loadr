@@ -22,6 +22,8 @@
 //! Use [`builtin_registry`] to build a [`ProtocolRegistry`] with everything
 //! registered under its YAML name plus scheme aliases.
 
+mod certs;
+mod deflate;
 mod graphql;
 mod grpc;
 mod http;

@@ -2,11 +2,12 @@
 //! [`loadr_config::TlsConfig`].
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use loadr_config::TlsConfig;
 use loadr_core::error::ProtocolError;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::WebPkiServerVerifier;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 
@@ -214,10 +215,20 @@ fn cipher_suites(names: &[String]) -> Result<rustls::crypto::CryptoProvider, Pro
     Ok(provider)
 }
 
+/// The authorities that this machine trusts, for example a company's own, or those in
+/// `SSL_CERT_FILE` and `SSL_CERT_DIR`.
+static SYSTEM_ROOTS: LazyLock<Vec<CertificateDer<'static>>> = LazyLock::new(|| {
+    let found = rustls_native_certs::load_native_certs();
+    for e in &found.errors {
+        tracing::debug!("cannot read a certificate of this machine: {e}");
+    }
+    found.certs
+});
+
 /// Build a rustls [`rustls::ClientConfig`] from loadr TLS settings and what a
 /// script adds to them.
 ///
-/// Roots default to the bundled webpki roots; `ca_file` adds extra roots,
+/// Roots are the bundled webpki roots and this machine's; `ca_file` adds extra roots,
 /// `cert_file`/`key_file` enable client auth and `insecure_skip_verify`
 /// installs a verifier that accepts any certificate.
 pub(crate) fn client_config_for(
@@ -228,6 +239,7 @@ pub(crate) fn client_config_for(
 ) -> Result<rustls::ClientConfig, ProtocolError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots.add_parsable_certificates(SYSTEM_ROOTS.iter().cloned());
     if let Some(ca) = &tls.ca_file {
         let path = resolve_path(base_dir, ca);
         for cert in read_pem_certs(&path)? {
@@ -279,10 +291,25 @@ pub(crate) fn client_config_for(
         [] => rustls::crypto::ring::default_provider(),
         names => cipher_suites(names)?,
     };
-    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+    let provider = Arc::new(provider);
+    let insecure = tls.insecure_skip_verify || script.insecure;
+    let inner: Arc<dyn ServerCertVerifier> = if insecure {
+        tracing::warn!("TLS certificate verification is disabled (insecure_skip_verify)");
+        Arc::new(NoVerify::new())
+    } else {
+        WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(&provider))
+            .build()
+            .map_err(|e| ProtocolError::Tls(e.to_string()))?
+    };
+    let verifier = crate::certs::Watching {
+        inner,
+        fetch_issuers: tls.fetch_issuers,
+    };
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&versions)
         .map_err(|e| ProtocolError::Tls(format!("no cipher for these TLS versions: {e}")))?
-        .with_root_certificates(roots);
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier));
     let given = tls.identities.iter().find(|it| it.domains.is_empty());
     let given = given.filter(|_| script.cert.is_none() && script.key.is_none());
     let cert = script.cert.as_ref().or(given.map(|it| &it.cert));
@@ -317,12 +344,6 @@ pub(crate) fn client_config_for(
         None => builder.with_no_client_auth(),
     };
 
-    if tls.insecure_skip_verify || script.insecure {
-        tracing::warn!("TLS certificate verification is disabled (insecure_skip_verify)");
-        config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(NoVerify::new()));
-    }
     config.alpn_protocols = alpn;
     Ok(config)
 }
@@ -344,5 +365,33 @@ pub(crate) fn server_name(
         None => Err(ProtocolError::InvalidRequest(format!(
             "url `{url}` has no host"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripts_may_give_an_encrypted_key() {
+        let key = include_str!("../tests/keys/p8.pem");
+        let open = pem_key(key.as_bytes(), Some("secret"), "`key`").expect("key");
+        let pair = rcgen::KeyPair::try_from(&open).expect("pair");
+        let params = rcgen::CertificateParams::new(["client.test".to_string()]).expect("params");
+        let config = |password: Option<&str>| {
+            let script = ScriptTls {
+                cert: Some(params.self_signed(&pair).expect("certificate").pem()),
+                key: Some(key.to_string()),
+                password: password.map(str::to_string),
+                ..Default::default()
+            };
+            client_config_for(&TlsConfig::default(), &script, Path::new("."), vec![])
+        };
+        assert!(config(Some("secret"))
+            .expect("config")
+            .client_auth_cert_resolver
+            .has_certs());
+        assert!(config(Some("wrong")).is_err());
+        assert!(config(None).is_err());
     }
 }

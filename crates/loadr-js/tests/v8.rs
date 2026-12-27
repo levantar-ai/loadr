@@ -809,7 +809,7 @@ export default async function () {
             "cookies": [true, "/x", "2, 3"],
             "timing": true,
             "size": true,
-            "json": "body,cookies,duration_ms,error,error_code,headers,protocol,remote_ip,\
+            "json": "body,cookies,duration_ms,error,error_code,headers,ocsp,protocol,remote_ip,\
                      remote_port,request,status,status_text,timings,tls_cipher_suite,\
                      tls_version,url",
             "changed": { "a": 1 },
@@ -1139,12 +1139,23 @@ export default function () {
   let unknown;
   try { http.post('http://t/', 'x', { compression: 'lzma' }); } catch (e) { unknown = e.message; }
   return [r.remote_ip, r.remote_port, r.tls_version === http.TLS_1_3, r.tls_cipher_suite,
-    JSON.parse(JSON.stringify(r)).remote_port, /lzma/.test(unknown)];
+    JSON.parse(JSON.stringify(r)).remote_port, /lzma/.test(unknown),
+    r.ocsp.status === http.OCSP_STATUS_REVOKED, r.ocsp.revocation_reason, r.ocsp.revoked_at];
 }
 "#,
         &mut host,
     );
-    let expected = json!(["10.0.0.7", 443, true, "TLS_AES_128_GCM_SHA256", 443, true]);
+    let expected = json!([
+        "10.0.0.7",
+        443,
+        true,
+        "TLS_AES_128_GCM_SHA256",
+        443,
+        true,
+        true,
+        "superseded",
+        7
+    ]);
     assert_eq!(result, expected);
     let [request] = host.requests.as_slice() else {
         panic!("{} requests", host.requests.len());

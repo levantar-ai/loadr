@@ -97,6 +97,29 @@ fn run(script: &str, dir: &Path, args: &[&str]) -> (Option<i32>, String) {
     (output.status.code(), String::from_utf8_lossy(&text).into())
 }
 
+/// As a company's own authority is, installed on its machines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authorities_that_the_machine_trusts() {
+    let server = loadr_testserver::HttpTestServer::spawn_tls().await;
+    let server = server.expect("https");
+    let dir = tempfile::tempdir().expect("tmp");
+    let file = dir.path().join("authority.pem");
+    std::fs::write(&file, server.cert_pem().expect("pem")).expect("write");
+    let script = "import http from 'loadr/http'; import { check } from 'loadr';
+        export const options = { thresholds: { checks: ['rate==1'] } };
+        export default () => check(http.get(__ENV.URL), { ok: (r) => r.status === 200 });";
+    std::fs::write(dir.path().join("test.js"), script).expect("write");
+    let url = format!("URL={}", server.url("/json"));
+    for (file, code) in [(file, 0), (dir.path().join("none.pem"), 99)] {
+        let status = Command::new(env!("CARGO_BIN_EXE_loadr"))
+            .current_dir(dir.path())
+            .args(["run", "--quiet", "-e", &url, "test.js"])
+            .env("SSL_CERT_FILE", file)
+            .status();
+        assert_eq!(status.expect("run loadr").code(), Some(code));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn network_options() {
     let server = loadr_testserver::HttpTestServer::spawn().await;

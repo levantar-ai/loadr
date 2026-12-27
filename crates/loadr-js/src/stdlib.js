@@ -291,6 +291,17 @@ const makeHttp = (alias) => {
     get tls_cipher_suite() {
       return this.#connection(3) ?? "";
     }
+    // What the server sent about its certificate. Times are in seconds since 1970.
+    get ocsp() {
+      const nothing = {
+        produced_at: 0, this_update: 0, next_update: 0, revoked_at: 0, revocation_reason: "",
+        status: this.#connection(4) ?? "",
+      };
+      return this.#keep("ocsp", JSON.parse(this.#connection(5) ?? "null") ?? nothing);
+    }
+    set ocsp(value) {
+      this.#keep("ocsp", value);
+    }
     get cookies() {
       const cookies = {};
       for (const [name, value] of headerPairs(this.#raw)) {
@@ -311,8 +322,8 @@ const makeHttp = (alias) => {
     }
     toJSON() {
       const { headers, timings, cookies, request } = this;
-      const { remote_ip, remote_port, tls_version, tls_cipher_suite } = this;
-      const connection = { remote_ip, remote_port, tls_version, tls_cipher_suite };
+      const { remote_ip, remote_port, tls_version, tls_cipher_suite, ocsp } = this;
+      const connection = { remote_ip, remote_port, tls_version, tls_cipher_suite, ocsp };
       return { ...this, headers, timings, cookies, request, ...connection };
     }
     json(selector) {
@@ -535,6 +546,14 @@ const makeHttp = (alias) => {
     TLS_1_1: "tls1.1",
     TLS_1_2: "tls1.2",
     TLS_1_3: "tls1.3",
+    ...Object.fromEntries(
+      ["status_good", "status_revoked", "status_unknown", "status_server_failed",
+        "reason_unspecified", "reason_key_compromise", "reason_ca_compromise",
+        "reason_affiliation_changed", "reason_superseded", "reason_cessation_of_operation",
+        "reason_certificate_hold", "reason_remove_from_crl", "reason_privilege_withdrawn",
+        "reason_aa_compromise",
+      ].map((name) => [`OCSP_${name.toUpperCase()}`, name.replace(/^(status|reason)_/, "")]),
+    ),
     url: (strings, ...values) => ({
       url: String.raw({ raw: strings }, ...values),
       name: strings.join("${}"),
@@ -1339,8 +1358,9 @@ const listed = (pairs) => {
 const ws = (blobs) => {
   const { connect, nextOf } = connections();
   const openSocket = (url, protocols, params, handler) => {
-    if (params?.compression) {
-      throw new Error("WebSocket: the `compression` parameter is not supported");
+    const compression = params?.compression;
+    if (compression && compression !== "deflate") {
+      throw new Error(`WebSocket: \`compression\` can only be "deflate", not "${compression}"`);
     }
     const { name = publicPart(url), ...tags } = params?.tags ?? {};
     const options = {
@@ -1348,6 +1368,7 @@ const ws = (blobs) => {
       protocols,
       headers: textPairs(params?.headers),
       timeout_ms: milliseconds(params?.timeout),
+      compression: !!compression,
     };
     return connect("ws", options, { ...tags, name, method: "GET" }, true, handler);
   };
@@ -1400,8 +1421,9 @@ const ws = (blobs) => {
     #on(kind, value) {
       switch (kind) {
         case "open": {
-          const protocol = value.headers.find(([name]) => name === "sec-websocket-protocol");
-          this.protocol = protocol?.[1] ?? "";
+          const header = (wanted) => value.headers.find(([name]) => name === wanted)?.[1] ?? "";
+          this.protocol = header("sec-websocket-protocol");
+          this.extensions = header("sec-websocket-extensions");
           // Closed by the script while it was connecting.
           if (this.readyState !== CONNECTING) return;
           this.readyState = OPEN;
@@ -1606,7 +1628,6 @@ const grpc = (alias) => {
         throw new Error(`connect(): "${scheme}://" is not a gRPC address`);
       }
       const { cacerts, cert, key, password, insecureSkipVerify } = params.tls ?? {};
-      if (password) throw new Error("connect(): encrypted keys are not supported");
       this.#run({
         op: "connect",
         address: host,
@@ -1614,7 +1635,7 @@ const grpc = (alias) => {
         timeout_ms: milliseconds(params.timeout),
         reflect: !!params.reflect,
         metadata: metadataPairs(params.reflectMetadata),
-        tls: { ca: [cacerts ?? []].flat(), cert, key, insecure: !!insecureSkipVerify },
+        tls: { ca: [cacerts ?? []].flat(), cert, key, password, insecure: !!insecureSkipVerify },
         authority: params.authority,
         max_receive: params.maxReceiveSize,
         max_send: params.maxSendSize,

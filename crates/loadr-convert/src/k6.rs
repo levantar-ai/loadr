@@ -350,7 +350,7 @@ impl K6Converter {
                 },
                 "systemTags" => {
                     let known = |name: String| match name.as_str() {
-                        "subproto" | "service" | "ocsp_status" => None,
+                        "subproto" | "service" => None,
                         _ => Some(name),
                     };
                     let tags = texts(value).into_iter().filter_map(known);

@@ -2222,7 +2222,7 @@ fn optional_tags(
         return Vec::new();
     };
     let mut parts = connection.unwrap_or_default().split('\n');
-    let (ip, tls) = (parts.next(), parts.nth(1));
+    let (ip, tls, ocsp) = (parts.next(), parts.nth(1), parts.nth(1));
     let text = |text: Option<&str>| text.unwrap_or_default().to_string();
     let error = response.error.as_deref();
     let code = match crate::protocol::error_code(response.status, error) {
@@ -2234,6 +2234,7 @@ fn optional_tags(
         ("error_code", code),
         ("ip", text(ip)),
         ("tls_version", text(tls)),
+        ("ocsp_status", text(ocsp)),
         ("url", response.url.clone()),
     ];
     tags.retain(|(name, value)| system.has(name) && !value.is_empty());

@@ -279,10 +279,26 @@ impl HttpHandler {
         })
     }
 
+    /// [`Self::connect_once`], and again if the server left out an issuer that is known now.
+    async fn connect(
+        &self,
+        url: &Url,
+        user: u64,
+        timings: &mut Timings,
+    ) -> Result<(PooledSender, Arc<str>), String> {
+        loop {
+            let known = crate::certs::known_issuers();
+            let connected = self.connect_once(url, user, timings).await;
+            if connected.is_ok() || !crate::certs::found_issuers(known, &self.network, user).await {
+                return connected;
+            }
+        }
+    }
+
     /// Establish a new connection: DNS → TCP → (CONNECT tunnel) → (TLS) →
     /// hyper handshake. Fills `timings` phase-by-phase. Errors are transport
     /// failures reported as strings (they become `ProtocolResponse::error`).
-    async fn connect(
+    async fn connect_once(
         &self,
         url: &Url,
         user: u64,
@@ -342,6 +358,9 @@ impl HttpHandler {
             let suite = session.negotiated_cipher_suite().map(|suite| suite.suite());
             let suite = suite.and_then(|suite| suite.as_str()).unwrap_or_default();
             about.push_str(&format!("\n{version}\n{}", suite.replace("TLS13_", "TLS_")));
+            let stapled = crate::certs::stapled(session.peer_certificates());
+            about.push('\n');
+            about.push_str(stapled.as_deref().unwrap_or("unknown"));
             Box::new(tls)
         } else {
             // Plaintext: HTTP/2 only with prior knowledge (and never to a proxy,

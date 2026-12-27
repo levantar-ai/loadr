@@ -125,6 +125,8 @@ struct ScriptOptions {
     headers: Vec<(String, String)>,
     protocols: Vec<String>,
     timeout_ms: f64,
+    #[serde(default)]
+    compression: bool,
 }
 
 /// How long the server may take to confirm that the connection closes.
@@ -155,12 +157,34 @@ fn transport_error(message: String, timings: Timings) -> SessionError {
 }
 
 impl WsHandler {
-    /// Connect and upgrade, measuring each phase.
+    /// [`Self::connect_once`], and again if the server left out an issuer that is known now.
     async fn connect(
         &self,
         url: &Url,
         headers: &[(String, String)],
         subprotocols: &[String],
+        compression: bool,
+        deadline: tokio::time::Instant,
+        user: u64,
+    ) -> Result<(Stream, UpgradeResponse, Timings), SessionError> {
+        loop {
+            let known = crate::certs::known_issuers();
+            let connecting =
+                self.connect_once(url, headers, subprotocols, compression, deadline, user);
+            let connected = connecting.await;
+            if connected.is_ok() || !crate::certs::found_issuers(known, &self.network, user).await {
+                return connected;
+            }
+        }
+    }
+
+    /// Connect and upgrade, measuring each phase.
+    async fn connect_once(
+        &self,
+        url: &Url,
+        headers: &[(String, String)],
+        subprotocols: &[String],
+        compression: bool,
         deadline: tokio::time::Instant,
         user: u64,
     ) -> Result<(Stream, UpgradeResponse, Timings), SessionError> {
@@ -194,6 +218,10 @@ impl WsHandler {
         } else {
             Box::new(tcp)
         };
+        let stream = match compression {
+            true => crate::deflate::wrap(stream),
+            false => stream,
+        };
         timings.blocked_ms = timings.dns_ms + timings.connect_ms + timings.tls_ms;
 
         // --- Upgrade handshake (counted as waiting) ---
@@ -212,6 +240,12 @@ impl WsHandler {
             hs_request
                 .headers_mut()
                 .insert("Sec-WebSocket-Protocol", value);
+        }
+        if compression {
+            let offer = http::HeaderValue::from_static(crate::deflate::OFFER);
+            hs_request
+                .headers_mut()
+                .insert("Sec-WebSocket-Extensions", offer);
         }
         for (name, value) in headers {
             let name: http::HeaderName = name.parse().map_err(|e| {
@@ -256,7 +290,14 @@ impl WsHandler {
     ) -> Result<ProtocolResponse, SessionError> {
         let transport = transport_error;
         let (mut ws, hs_response, mut timings) = self
-            .connect(url, &request.headers, &ws_opts.subprotocols, deadline, user)
+            .connect(
+                url,
+                &request.headers,
+                &ws_opts.subprotocols,
+                false,
+                deadline,
+                user,
+            )
             .await?;
 
         // --- Send frames ---
@@ -412,7 +453,14 @@ impl WsHandler {
         let started = Instant::now();
         let timeout = Duration::from_secs_f64((options.timeout_ms / 1000.0).clamp(0.0, 86_400.0));
         let deadline = tokio::time::Instant::now() + timeout;
-        let connecting = self.connect(&url, &options.headers, &options.protocols, deadline, user);
+        let connecting = self.connect(
+            &url,
+            &options.headers,
+            &options.protocols,
+            options.compression,
+            deadline,
+            user,
+        );
         let connected = tokio::select! {
             connected = connecting => connected,
             () = let_go(&mut commands) => Err(transport_error(

@@ -117,12 +117,13 @@ impl SystemTags {
         "status",
     ];
     /// They cost memory: many of their values differ from request to request.
-    const OTHERS: [&'static str; 7] = [
+    const OTHERS: [&'static str; 8] = [
         "error",
         "error_code",
         "ip",
         "iter",
         "tls_version",
+        "ocsp_status",
         "url",
         "vu",
     ];

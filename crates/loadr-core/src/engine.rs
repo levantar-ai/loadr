@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::aggregate::{Aggregator, Snapshot};
 use crate::error::EngineError;
-use crate::executor::{partition_spec, run_scenario, ExecEnv, ScenarioRunSpec};
+use crate::executor::{partition_spec, run_scenario, ExecEnv, Partition, ScenarioRunSpec};
 use crate::flow::{FlowRunner, Goal, ScenarioProgram, Throttle};
 use crate::metrics::{BuiltinMetrics, Emission, MetricRegistry, MetricsBus, Sample, Tags};
 use crate::output::Output;
@@ -21,7 +21,7 @@ use crate::protocol::ProtocolRegistry;
 use crate::script::ScriptEngine;
 use crate::summary::{Summary, TimelinePoint, MARKED_FAILED};
 use crate::thresholds::{compile_thresholds, evaluate_all, CompiledThreshold, ThresholdStatus};
-use crate::vu::{RunContext, VuContext};
+use crate::vu::{RunContext, SystemTags, VuContext};
 
 /// Run status for live consumers.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -39,8 +39,15 @@ pub struct EngineOptions {
     pub protocols: ProtocolRegistry,
     pub script: Option<Arc<dyn ScriptEngine>>,
     pub outputs: Vec<Box<dyn Output>>,
-    /// Distributed partition: (index, count). None = the whole load.
-    pub partition: Option<(u64, u64)>,
+    /// The part of the load to run. None = the whole load.
+    pub partition: Option<Partition>,
+    /// Leave out the script's `setup()` or `teardown()`.
+    pub no_setup: bool,
+    pub no_teardown: bool,
+    /// Wait for [`RunHandle::pause`]`(false)` before starting the load.
+    pub paused: bool,
+    /// Add the figures of each group and scenario to the summary.
+    pub summary_sections: bool,
     /// Extra tags on every sample (e.g. `instance` in distributed mode).
     pub extra_tags: Tags,
     pub snapshot_interval: Duration,
@@ -54,6 +61,10 @@ impl Default for EngineOptions {
             script: None,
             outputs: Vec::new(),
             partition: None,
+            no_setup: false,
+            no_teardown: false,
+            paused: false,
+            summary_sections: false,
             extra_tags: Tags::new(),
             snapshot_interval: Duration::from_secs(1),
         }
@@ -67,7 +78,7 @@ pub struct RunResult {
     /// All thresholds passed.
     pub passed: bool,
     pub aborted: Option<String>,
-    /// Text returned by the JS `handleSummary(data)` hook, if exported (k6).
+    /// Text returned by the JS `handleSummary(data)` hook, if exported.
     pub custom_summary: Option<String>,
     /// Files returned by `handleSummary()`: (path, content).
     pub summary_files: Vec<(String, String)>,
@@ -169,6 +180,10 @@ pub struct Engine {
     http_defaults: Arc<loadr_config::HttpDefaults>,
     standalone: bool,
     summary_trend_stats: Vec<String>,
+    summary_time_unit: Option<loadr_config::TimeUnit>,
+    summary_sections: bool,
+    no_setup: bool,
+    no_teardown: bool,
     // Handle plumbing.
     handle: RunHandle,
     snapshots_tx: watch::Sender<Arc<Snapshot>>,
@@ -202,7 +217,9 @@ impl Engine {
         // Secrets.
         let mut secrets = HashMap::new();
         for (name, source) in &plan.secrets {
-            let value = if let Some(var) = &source.env {
+            let value = if let Some(value) = &source.value {
+                value.clone()
+            } else if let Some(var) = &source.env {
                 env.get(var).cloned().ok_or_else(|| {
                     EngineError::Config(format!(
                         "secret `{name}`: environment variable `{var}` is not set"
@@ -258,6 +275,13 @@ impl Engine {
         // Thresholds.
         let thresholds = compile_thresholds(&plan.thresholds).map_err(EngineError::Config)?;
 
+        let needed = thresholds.iter().flat_map(|t| t.selector.tags.iter());
+        let needed: Vec<&str> = needed.map(|(name, _)| name.as_str()).collect();
+        let system_tags = plan.defaults.system_tags.as_deref();
+        if let Some(system_tags) = SystemTags::choose(system_tags, &needed) {
+            let _ = run_ctx.counts.system_tags.set(system_tags);
+        }
+
         // Scenarios.
         let mut scenarios = Vec::new();
         let mut external_targets = HashMap::new();
@@ -265,14 +289,17 @@ impl Engine {
         let scale = Arc::new(parking_lot::Mutex::new(scale_map));
         let test_throttle = plan.defaults.http.requests_per_second;
         // Every agent sends its share.
-        let agents = opts.partition.map_or(1, |(_, count)| count) as f64;
-        let test_throttle = test_throttle.map(|rate| Arc::new(Throttle::new(rate / agents)));
+        let part = opts.partition.map_or(1.0, Partition::fraction);
+        let test_throttle = test_throttle.map(|rate| Arc::new(Throttle::new(rate * part)));
+        if let Some(partition) = opts.partition {
+            let _ = run_ctx.counts.partition.set(partition);
+        }
         for (name, scenario) in &plan.scenarios {
             let mut spec = scenario
                 .executor_spec()
                 .map_err(|e| EngineError::Config(format!("scenario `{name}`: {e}")))?;
-            if let Some((index, count)) = opts.partition {
-                spec = partition_spec(&spec, index, count);
+            if let Some(partition) = opts.partition {
+                spec = partition_spec(&spec, partition);
             }
             if let loadr_config::ExecutorSpec::ExternallyControlled { .. } = &spec {
                 let (tx, rx) = watch::channel(0u64);
@@ -312,7 +339,7 @@ impl Engine {
         let (snapshots_tx, snapshots_rx) = watch::channel(Arc::new(Snapshot::default()));
         let (thresholds_tx, thresholds_rx) = watch::channel(Arc::new(Vec::new()));
         let (status_tx, status_rx) = watch::channel(RunStatus::Pending);
-        let (pause_tx, _pause_rx) = watch::channel(false);
+        let (pause_tx, _pause_rx) = watch::channel(opts.paused);
         let handle = RunHandle {
             run_id: run_id.clone(),
             snapshots: snapshots_rx,
@@ -339,6 +366,10 @@ impl Engine {
             http_defaults: Arc::new(plan.defaults.http.clone()),
             standalone: plan.js.as_ref().is_some_and(|js| js.standalone),
             summary_trend_stats: plan.summary_trend_stats.clone(),
+            summary_time_unit: plan.summary_time_unit,
+            summary_sections: opts.summary_sections,
+            no_setup: opts.no_setup,
+            no_teardown: opts.no_teardown,
             handle,
             snapshots_tx,
             thresholds_tx,
@@ -420,7 +451,7 @@ impl Engine {
         });
 
         // setup()
-        if let Some(script) = &self.script {
+        if let Some(script) = self.script.as_ref().filter(|_| !self.no_setup) {
             let mut vu = VuContext::new(
                 0,
                 Arc::from("setup"),
@@ -437,6 +468,8 @@ impl Engine {
                 }
                 Err(e) => {
                     self.handle.kill(format!("setup() failed: {e}"));
+                    // The aggregator ends once nothing can send samples any more.
+                    drop((bus, lifecycle_runner, vu));
                     let _ = agg_task.await;
                     return Err(EngineError::Script(format!("setup() failed: {e}")));
                 }
@@ -519,6 +552,11 @@ impl Engine {
         // loaded its script.
         drop(loading);
         let _ = loaded.recv().await;
+        let mut paused = self.handle.pause.subscribe();
+        tokio::select! {
+            _ = paused.wait_for(|paused| !paused) => {}
+            () = self.handle.soft_stop.cancelled() => {}
+        }
         let now = std::time::Instant::now();
         *self.run_ctx.started.write() = now;
         bus.start_clock();
@@ -567,7 +605,7 @@ impl Engine {
         }
 
         // teardown()
-        if let Some(script) = &self.script {
+        if let Some(script) = self.script.as_ref().filter(|_| !self.no_teardown) {
             let mut vu = VuContext::new(
                 0,
                 Arc::from("teardown"),
@@ -593,7 +631,7 @@ impl Engine {
             .await
             .map_err(|e| EngineError::Other(format!("aggregator task panicked: {e}")))?;
 
-        let summary = Summary::build(
+        let mut summary = Summary::build(
             self.plan_name.clone(),
             self.run_id.to_string(),
             started_ms,
@@ -604,16 +642,20 @@ impl Engine {
             timeline,
             &self.summary_trend_stats,
         );
+        summary.time_unit = self.summary_time_unit;
+        if self.summary_sections {
+            summary.add_sections(&mut aggregator);
+        }
         for output in &mut outputs {
             output.finish(&summary).await;
         }
 
-        // handleSummary(data): let JS produce a custom end-of-run report (k6).
+        // handleSummary(data): let JS produce a custom end-of-run report.
         let mut custom_summary = None;
         let mut summary_files = Vec::new();
         if let Some(script) = &self.script {
             if script.has_function("handleSummary") {
-                match script.instantiate() {
+                match script.instantiate_summary() {
                     Ok(mut vu_script) => {
                         // Detached bus: the summary VU's samples are discarded. Keep the
                         // receiver alive so sends don't fail, but never read from it.
@@ -708,7 +750,8 @@ fn script_options(plan: &TestPlan) -> serde_json::Value {
         .iter()
         .map(|(name, it)| (name.clone(), scenario(it).into()))
         .collect();
-    let mut options = serde_json::json!({ "scenarios": scenarios });
+    let throw = plan.defaults.http.throw_errors;
+    let mut options = serde_json::json!({ "scenarios": scenarios, "throw": throw });
     if !plan.thresholds.is_empty() {
         options["thresholds"] = serde_json::json!(plan.thresholds);
     }

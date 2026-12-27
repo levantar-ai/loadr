@@ -30,6 +30,8 @@ fn summary(run_id: &str, ts: u64, p99: f64) -> Summary {
         snapshot: Snapshot::default(),
         timeline: vec![],
         trend_stats: Default::default(),
+        time_unit: None,
+        sections: Vec::new(),
     }
 }
 

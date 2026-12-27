@@ -584,6 +584,8 @@ mod tests {
             snapshot: Snapshot::default(),
             timeline: Vec::new(),
             trend_stats: Default::default(),
+            time_unit: None,
+            sections: Vec::new(),
         }
     }
 

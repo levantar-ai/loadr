@@ -30,7 +30,7 @@ use tonic_reflection::pb::v1::server_reflection_request::MessageRequest;
 use tonic_reflection::pb::v1::server_reflection_response::MessageResponse;
 use tonic_reflection::pb::v1::{ServerReflectionRequest, ServerReflectionResponse};
 
-use crate::net::ms_since;
+use crate::net::{ms_since, Network};
 
 #[path = "grpc_script.rs"]
 mod script;
@@ -142,6 +142,7 @@ pub struct GrpcHandler {
     base_dir: PathBuf,
     /// For connections made by scripts.
     script_tls: Arc<loadr_config::TlsConfig>,
+    network: Arc<Network>,
 }
 
 impl GrpcHandler {
@@ -175,6 +176,7 @@ impl GrpcHandler {
             tls,
             base_dir: base_dir.to_path_buf(),
             script_tls: Arc::new(tls_cfg.clone()),
+            network: Arc::new(Network::new(defaults)?),
         })
     }
 
@@ -225,7 +227,14 @@ impl GrpcHandler {
                 .tls_config(config)
                 .map_err(|e| ProtocolError::Tls(format!("grpc tls config error: {e}")))?;
         }
-        let channel = ep.connect_lazy();
+        let (network, user) = (self.network.clone(), ctx.vu_id);
+        let channel = ep.connect_with_connector_lazy(tower::service_fn(move |uri: http::Uri| {
+            let network = network.clone();
+            async move {
+                let (_, tcp) = script::dial(&network, user, &uri).await?;
+                std::io::Result::Ok(hyper_util::rt::TokioIo::new(tcp))
+            }
+        }));
         let channels = ctx.extensions.get_or_insert_with(GrpcChannels::default);
         channels
             .channels

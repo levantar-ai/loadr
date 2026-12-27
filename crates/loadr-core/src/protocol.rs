@@ -2,12 +2,13 @@
 //! return responses with detailed phase timings.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 use crate::error::ProtocolError;
 use crate::vu::VuContext;
@@ -34,9 +35,43 @@ impl Drop for PrivatePort {
     }
 }
 
-/// Connect to what a test names.
-pub async fn connect(addr: impl tokio::net::ToSocketAddrs) -> std::io::Result<TcpStream> {
-    let tcp = TcpStream::connect(addr).await?;
+/// A number for the kind of failure: 1000 and up for errors on the way, 1400 and
+/// up for what a server answered, 0 if there was none.
+pub fn error_code(status: i64, error: Option<&str>) -> i64 {
+    let Some(error) = error.filter(|error| !error.is_empty()) else {
+        return if status >= 400 { 1000 + status } else { 0 };
+    };
+    let error = error.to_ascii_lowercase();
+    let has = |texts: &[&str]| texts.iter().any(|text| error.contains(text));
+    match () {
+        () if error.starts_with("the address ") && has(&["is blocked by"]) => 1110,
+        () if error.starts_with("the hostname ") && has(&["is blocked by"]) => 1111,
+        () if has(&["unknownissuer", "unknown issuer"]) => 1310,
+        () if has(&["notvalidforname", "not valid for name"]) => 1311,
+        () if has(&["timed out", "timeout", "time out", "deadline"]) => 1050,
+        () if has(&["dns", "resolve", "lookup", "name or service"]) => 1101,
+        () if has(&["refused"]) => 1212,
+        () if has(&["reset by peer"]) => 1220,
+        () if has(&["broken pipe"]) => 1201,
+        () if has(&["tls", "certificate"]) => 1300,
+        () if has(&["url", "uri"]) => 1020,
+        () => 1000,
+    }
+}
+
+/// Connect to what a test names. `from` is the address of this machine to use.
+pub async fn connect(addr: SocketAddr, from: Option<IpAddr>) -> std::io::Result<TcpStream> {
+    let tcp = match from {
+        None => TcpStream::connect(addr).await?,
+        Some(from) => {
+            let socket = match from {
+                IpAddr::V4(_) => TcpSocket::new_v4()?,
+                IpAddr::V6(_) => TcpSocket::new_v6()?,
+            };
+            socket.bind(SocketAddr::new(from, 0))?;
+            socket.connect(addr).await?
+        }
+    };
     let peer = tcp.peer_addr()?;
     if peer.ip().to_canonical().is_loopback() && PRIVATE_PORTS.lock().contains(&peer.port()) {
         return Err(std::io::Error::new(
@@ -382,8 +417,9 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let private = PrivatePort::new(port);
-        for host in ["127.0.0.1", "localhost", "::ffff:127.0.0.1"] {
-            let refusal = connect((host, port)).await.unwrap_err().kind();
+        for host in ["127.0.0.1", "::ffff:127.0.0.1"] {
+            let address = SocketAddr::new(host.parse().unwrap(), port);
+            let refusal = connect(address, None).await.unwrap_err().kind();
             // Windows cannot connect to an IPv4 address in this form at all.
             let impossible = cfg!(windows) && host.starts_with("::");
             assert!(
@@ -392,7 +428,10 @@ mod tests {
             );
         }
         drop(private);
-        assert!(connect(("127.0.0.1", port)).await.is_ok());
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(connect(address, None).await.is_ok());
+        let from = connect(address, address.ip().into()).await.unwrap();
+        assert_eq!(from.local_addr().unwrap().ip(), address.ip());
     }
 
     #[test]

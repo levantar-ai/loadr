@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
 use loadr_config::{
-    Body, BodySpec, Condition, CustomMetric, Dur, ExecutorKind, GroupStep, JsConfig,
+    Body, BodySpec, Condition, CustomMetric, Dur, ExecutorKind, GroupStep, Identity, JsConfig,
     MetricKindSpec, RequestStep, Scenario, Stage, Step, TestPlan, ThinkTimeSpec, ThresholdEntry,
     ThresholdList,
 };
@@ -32,6 +32,35 @@ pub fn convert_k6(js: &str) -> Result<Conversion, ConvertError> {
         plan: cv.plan,
         warnings: cv.warnings,
     })
+}
+
+/// Options that are about one run, not about the test.
+pub const RUN_OPTIONS: [&str; 10] = [
+    "consoleOutput",
+    "executionSegment",
+    "executionSegmentSequence",
+    "httpDebug",
+    "linger",
+    "noSetup",
+    "noSummary",
+    "noTeardown",
+    "noThresholds",
+    "paused",
+];
+
+/// Apply script `options`, but for the load and the thresholds, to `plan`.
+/// Returns what could not be carried over.
+pub fn apply_options(
+    plan: &mut TestPlan,
+    options: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<ConversionWarning> {
+    let mut cv = K6Converter {
+        plan: std::mem::take(plan),
+        ..Default::default()
+    };
+    cv.map_settings(options);
+    *plan = cv.plan;
+    cv.warnings
 }
 
 /// Test plan for the `options` a script exports (`None`: no such export), and
@@ -214,14 +243,29 @@ impl K6Converter {
             }
             self.plan.scenarios.insert("default".into(), scenario);
         }
+        self.map_settings(obj);
+    }
 
+    /// Everything but the load and the thresholds.
+    fn map_settings(&mut self, obj: &serde_json::Map<String, serde_json::Value>) {
         for (key, value) in obj {
             let http = &mut self.plan.defaults.http;
             let limit = value.as_u64().map(|n| u32::try_from(n).unwrap_or(u32::MAX));
             match key.as_str() {
                 "vus" | "duration" | "iterations" | "stages" | "scenarios" | "thresholds" => {}
                 // Only about services, time limits and reports that loadr does not have.
-                "cloud" | "ext" | "setupTimeout" | "teardownTimeout" | "noUsageReport" => {}
+                "cloud" | "ext" | "noUsageReport" => {}
+                // About one run: `loadr run` looks at them itself.
+                name if RUN_OPTIONS.contains(&name) => {}
+                "setupTimeout" | "teardownTimeout" | "handleSummaryTimeout" => {
+                    let limit = self.dur_field(&format!("options.{key}"), value);
+                    let js = self.plan.js.get_or_insert_default();
+                    match key.as_str() {
+                        "setupTimeout" => js.setup_timeout = limit,
+                        "teardownTimeout" => js.teardown_timeout = limit,
+                        _ => js.summary_timeout = limit,
+                    }
+                }
                 _ if value.is_null() || value == false => {}
                 "tags" => {
                     for (name, tag) in value.as_object().into_iter().flatten() {
@@ -246,7 +290,38 @@ impl K6Converter {
                 }
                 "insecureSkipTLSVerify" => http.tls.insecure_skip_verify = value == true,
                 "discardResponseBodies" => http.discard_response_bodies = value == true,
-                "noConnectionReuse" | "noVUConnectionReuse" => http.keep_alive = value != true,
+                "noConnectionReuse" => http.keep_alive = value != true,
+                "noVUConnectionReuse" => http.reconnect_each_iteration = value == true,
+                "blockHostnames" => http.block_hosts = texts(value),
+                "blacklistIPs" => http.block_ips = texts(value),
+                "localIPs" => http.local_ips = texts(value),
+                "tlsCipherSuites" => http.tls.cipher_suites = texts(value),
+                "tlsAIAFetch" => http.tls.fetch_issuers = value == true,
+                "dns" => {
+                    let text = |name: &str| value.get(name).map(json_to_plain_string);
+                    // A number is a time in milliseconds.
+                    let ttl = text("ttl").map(|ttl| match ttl.parse::<f64>() {
+                        Ok(ms) => format!("{ms}ms"),
+                        Err(_) => ttl,
+                    });
+                    let select = text("select").map(|name| match name.as_str() {
+                        "roundRobin" => "round_robin".to_string(),
+                        _ => name,
+                    });
+                    let policy = text("policy").map(|name| match name.split_once("IPv") {
+                        Some((how, version)) => format!("{how}_ipv{version}"),
+                        None => name,
+                    });
+                    let mut dns = serde_json::Map::new();
+                    for (name, value) in [("ttl", ttl), ("select", select), ("policy", policy)] {
+                        dns.extend(value.map(|value| (name.to_string(), value.into())));
+                    }
+                    match serde_json::from_value(dns.into()) {
+                        Ok(dns) => http.dns = Some(dns),
+                        Err(e) => self.warn("options.dns", e.to_string()),
+                    }
+                }
+                "throw" => http.throw_errors = value == true,
                 "noCookiesReset" => http.keep_cookies = value == true,
                 "rps" if value.as_f64().is_some_and(|rate| rate > 0.0) => {
                     http.requests_per_second = value.as_f64();
@@ -269,6 +344,18 @@ impl K6Converter {
                         }
                     }
                 }
+                "summaryTimeUnit" => match serde_json::from_value(value.clone()) {
+                    Ok(unit) => self.plan.summary_time_unit = Some(unit),
+                    Err(e) => self.warn("options.summaryTimeUnit", e.to_string()),
+                },
+                "systemTags" => {
+                    let known = |name: String| match name.as_str() {
+                        "subproto" | "service" | "ocsp_status" => None,
+                        _ => Some(name),
+                    };
+                    let tags = texts(value).into_iter().filter_map(known);
+                    self.plan.defaults.system_tags = Some(tags.collect());
+                }
                 "tlsVersion" => {
                     let version = |value: &serde_json::Value| {
                         let version = value.as_str()?.strip_prefix("tls")?;
@@ -279,17 +366,25 @@ impl K6Converter {
                     let bound = |name| version(value.get(name).unwrap_or(value));
                     http.tls.min_version = bound("min");
                     http.tls.max_version = bound("max");
+                    let highest = value.get("max").unwrap_or(value);
+                    if highest.is_string() && http.tls.max_version.is_none() {
+                        self.warn("options.tlsVersion", "loadr speaks TLS 1.2 and 1.3 only");
+                    }
                 }
                 "tlsAuth" => {
                     let entries = value.as_array().map(Vec::as_slice).unwrap_or_default();
-                    let text = |name: &str| Some(entries.first()?.get(name)?.as_str()?.to_string());
-                    http.tls.identity = text("cert").zip(text("key"));
-                    if entries.len() > 1 {
-                        self.warn("options.tlsAuth", "only the first certificate is used");
-                    } else if http.tls.identity.is_none() {
-                        self.warn("options.tlsAuth", "needs `cert` and `key`");
-                    } else if text("password").is_some_and(|password| !password.is_empty()) {
-                        self.warn("options.tlsAuth", "encrypted keys are not supported");
+                    for entry in entries {
+                        let text = |name: &str| Some(entry.get(name)?.as_str()?.to_string());
+                        let Some((cert, key)) = text("cert").zip(text("key")) else {
+                            self.warn("options.tlsAuth", "needs `cert` and `key`");
+                            continue;
+                        };
+                        self.plan.defaults.http.tls.identities.push(Identity {
+                            domains: entry.get("domains").map(texts).unwrap_or_default(),
+                            cert,
+                            key,
+                            password: text("password"),
+                        });
                     }
                 }
                 other => self.warn(
@@ -1103,6 +1198,7 @@ impl K6Converter {
                 memory_limit_mb: None,
                 engine: None,
                 standalone: false,
+                ..Default::default()
             });
         }
     }
@@ -1367,6 +1463,15 @@ fn url_path(url: &str) -> String {
         "/".to_string()
     } else {
         path.to_string()
+    }
+}
+
+/// A list of texts, or one text with commas.
+fn texts(value: &serde_json::Value) -> Vec<String> {
+    match value {
+        serde_json::Value::Array(items) => items.iter().map(json_to_plain_string).collect(),
+        serde_json::Value::String(text) => text.split(',').map(|t| t.trim().to_string()).collect(),
+        _ => Vec::new(),
     }
 }
 

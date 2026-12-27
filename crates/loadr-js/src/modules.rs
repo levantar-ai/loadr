@@ -5,17 +5,15 @@
 //! simply re-export the globals installed by the prelude, so the import style
 //! and the global style behave identically.
 //!
-//! The `k6/*` names resolve to the very same shims, purely as a compatibility
-//! alias so scripts migrated from k6 (see the migration guide, or `loadr
-//! convert`) run unchanged. `loadr/*` is the canonical API; the alias is
-//! intentionally undocumented in loadr's own examples.
+//! [`ALIAS_MODULES`] are other names for the same shims, so that migrated scripts
+//! run unchanged. `loadr/*` is the API; the aliases are not documented.
 
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::{Ctx, Error, Module};
 
 // The shim sources, one per logical module. Registered under the loadr-native
-// names below, and again under the k6 alias names.
+// names below, and again under [`ALIAS_MODULES`].
 // The base `loadr` module is a one-stop specifier: it re-exports the whole
 // standard library — the http client and metric classes as well as the
 // check/sleep/group/fail helpers — so a script can `import { http, check,
@@ -71,8 +69,7 @@ pub const BUILTIN_MODULES: &[(&str, &str)] = &[
     ("loadr/encoding", M_ENCODING),
 ];
 
-/// k6 module names, resolved to the same shims as a migration-compatibility
-/// alias. Not part of loadr's advertised API.
+/// Names in migrated scripts for the same shims. Not part of loadr's API.
 pub const ALIAS_MODULES: &[(&str, &str)] = &[
     ("k6", M_BASE),
     ("k6/http", M_HTTP),
@@ -90,7 +87,7 @@ pub(crate) fn builtin_source(name: &str) -> Option<&'static str> {
 }
 
 fn known_modules_hint() -> String {
-    // Point users at the loadr-native names only; the k6 aliases stay quiet.
+    // Point users at the loadr-native names only; the aliases stay quiet.
     let names: Vec<&str> = BUILTIN_MODULES.iter().map(|(n, _)| *n).collect();
     format!(
         "unknown module; loadr's built-in modules are: {} \
@@ -99,7 +96,7 @@ fn known_modules_hint() -> String {
     )
 }
 
-/// Resolves loadr's built-in module names (and the k6 compat aliases) and
+/// Resolves loadr's built-in module names (and their aliases) and
 /// rejects everything else with a clear message.
 pub struct ModuleResolver;
 
@@ -157,11 +154,11 @@ mod tests {
                     .expect("native module resolves");
                 assert_eq!(&resolved, name);
             }
-            // k6 aliases still resolve, for migrated scripts.
+            // So do the aliases, for migrated scripts.
             for (name, _) in ALIAS_MODULES {
                 resolver
                     .resolve(&ctx, "test.js", name, None)
-                    .expect("k6 alias resolves");
+                    .expect("alias resolves");
             }
             // The base `loadr` module re-exports the whole stdlib in one specifier.
             let base = builtin_source("loadr").expect("loadr base module");

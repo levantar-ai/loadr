@@ -8,6 +8,15 @@ pre-commit:
     clippy:
       glob: "*.rs"
       run: cargo clippy --workspace --all-targets -- -D warnings
+    # loadr is its own product. Another tool's name only belongs in the converter and
+    # where its scripts are loaded, besides guides and comparisons.
+    names:
+      run: |
+        ! git grep -nIiw k6 -- crates plugins deploy packaging testsupport ARCHITECTURE.md \
+          ':!crates/loadr-convert' ':!crates/loadr-cli/src/commands/convert.rs' \
+          ':!crates/loadr-cli/tests/e2e.rs' ':!crates/loadr-js/src/modules.rs' \
+          ':!crates/loadr-js/src/node_modules.js' ':!crates/loadr-js/tests' \
+          ':!*.pem' || { echo "✗ name loadr's own things, see lefthook.yml"; exit 1; }
 pre-push:
   commands:
     test:

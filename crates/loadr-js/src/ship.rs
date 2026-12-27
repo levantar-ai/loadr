@@ -139,6 +139,7 @@ mod tests {
             memory_limit_mb: None,
             engine: Some(JsRuntime::V8),
             standalone: false,
+            ..Default::default()
         }
     }
 

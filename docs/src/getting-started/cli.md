@@ -6,7 +6,7 @@ loadr <COMMAND>
 Commands:
   run          Run a test (standalone, or submit to a controller)
   validate     Validate test files and print diagnostics
-  convert      Convert JMeter .jmx or k6 .js files to loadr YAML
+  convert      Convert tests of other tools, HAR and access-log files to loadr YAML
   controller   Run the distributed-mode controller
   agent        Run a load-generating agent
   plugin       List, install, enable, disable and inspect plugins

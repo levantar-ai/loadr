@@ -64,7 +64,7 @@ fn effective_agg(agg: &Agg) -> Agg {
 }
 
 /// Evaluate one threshold against the aggregator.
-/// A threshold with no samples yet passes (matching k6).
+/// A threshold with no samples yet passes.
 pub fn evaluate(threshold: &CompiledThreshold, agg: &Aggregator) -> ThresholdStatus {
     let metric = &threshold.selector.metric;
     // SLO objectives are evaluated as the percentile-at-N of the trend.

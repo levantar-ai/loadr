@@ -407,9 +407,13 @@ fn handle_assignment(
             protocols,
             script,
             outputs: vec![Box::new(output)],
-            partition: Some((a.partition_index, a.partition_count)),
+            partition: Some(loadr_core::Partition::one(
+                a.partition_index,
+                a.partition_count,
+            )),
             extra_tags,
             snapshot_interval: Duration::from_millis(500),
+            ..Default::default()
         },
     )
     .map_err(|e| format!("engine setup failed: {e}"))?;

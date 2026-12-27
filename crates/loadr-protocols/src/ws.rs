@@ -20,23 +20,26 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Message};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest as _};
 use url::Url;
 
-use crate::net::{host_port, ms_since, resolve, IoStream};
+use crate::net::{host_port, ms_since, IoStream, Network};
+use crate::tls::Tls;
 
 /// WebSocket protocol handler.
 #[derive(Clone)]
 pub struct WsHandler {
-    tls: Arc<rustls::ClientConfig>,
+    tls: Arc<Tls>,
     server_name: Option<String>,
+    network: Arc<Network>,
 }
 
 impl WsHandler {
     /// Build the handler; the rustls config (no ALPN — WebSocket runs over
     /// HTTP/1.1) is built once. `base_dir` resolves relative TLS file paths.
     pub fn new(defaults: &HttpDefaults, base_dir: &std::path::Path) -> Result<Self, ProtocolError> {
-        let tls = crate::tls::client_config(&defaults.tls, base_dir, Vec::new())?;
+        let tls = Tls::new(&defaults.tls, base_dir, &[])?;
         Ok(WsHandler {
             tls: Arc::new(tls),
             server_name: defaults.tls.server_name.clone(),
+            network: Arc::new(Network::new(defaults)?),
         })
     }
 }
@@ -49,7 +52,7 @@ impl ProtocolHandler for WsHandler {
 
     async fn execute(
         &self,
-        _ctx: &mut VuContext,
+        ctx: &mut VuContext,
         request: &PreparedRequest,
     ) -> Result<ProtocolResponse, ProtocolError> {
         let url = Url::parse(&request.url).map_err(|e| {
@@ -65,7 +68,7 @@ impl ProtocolHandler for WsHandler {
 
         let start = Instant::now();
         let deadline = tokio::time::Instant::now() + request.timeout;
-        match self.run(request, &url, &ws_opts, deadline).await {
+        match self.run(request, &url, &ws_opts, deadline, ctx.vu_id).await {
             Ok(response) => Ok(response),
             Err(SessionError::Transport {
                 message, timings, ..
@@ -93,7 +96,7 @@ impl ProtocolHandler for WsHandler {
 
     fn session(
         &self,
-        _ctx: &mut VuContext,
+        ctx: &mut VuContext,
         options: serde_json::Value,
         io: SessionIo,
     ) -> Result<BoxFuture<'static, ()>, ProtocolError> {
@@ -101,6 +104,7 @@ impl ProtocolHandler for WsHandler {
             .map_err(|e| ProtocolError::InvalidRequest(e.to_string()))?;
         let url = Url::parse(&options.url)
             .map_err(|e| ProtocolError::InvalidRequest(format!("`{}`: {e}", options.url)))?;
+        let user = ctx.vu_id;
         if !matches!(url.scheme(), "ws" | "wss") {
             return Err(ProtocolError::InvalidRequest(format!(
                 "a WebSocket URL starts with ws:// or wss://, not {}://",
@@ -109,7 +113,7 @@ impl ProtocolHandler for WsHandler {
         }
         let handler = self.clone();
         Ok(Box::pin(async move {
-            handler.script_session(url, options, io).await;
+            handler.script_session(url, options, user, io).await;
         }))
     }
 }
@@ -158,33 +162,22 @@ impl WsHandler {
         headers: &[(String, String)],
         subprotocols: &[String],
         deadline: tokio::time::Instant,
+        user: u64,
     ) -> Result<(Stream, UpgradeResponse, Timings), SessionError> {
         let mut timings = Timings::default();
         let transport = transport_error;
 
         // --- Connect: DNS → TCP → (TLS) ---
         let (host, port) = host_port(url).map_err(|e| transport(e, timings))?;
-        let url_host = url.host().ok_or_else(|| {
-            SessionError::Invalid(ProtocolError::InvalidRequest(format!(
-                "url `{url}` has no host"
-            )))
-        })?;
-        let addr = tokio::time::timeout_at(deadline, resolve(&url_host, port, &mut timings))
+        let dialing = self.network.dial(url, user, &mut timings);
+        let (tcp, _) = tokio::time::timeout_at(deadline, dialing)
             .await
             .map_err(|_| SessionError::Timeout { timings })?
             .map_err(|e| transport(e, timings))?;
 
-        let connect_start = Instant::now();
-        let tcp = tokio::time::timeout_at(deadline, loadr_core::protocol::connect(addr))
-            .await
-            .map_err(|_| SessionError::Timeout { timings })?
-            .map_err(|e| transport(format!("connection to {addr} failed: {e}"), timings))?;
-        let _ = tcp.set_nodelay(true);
-        timings.connect_ms = ms_since(connect_start);
-
         let stream: Box<dyn IoStream> = if url.scheme() == "wss" {
             let tls_start = Instant::now();
-            let connector = tokio_rustls::TlsConnector::from(self.tls.clone());
+            let connector = tokio_rustls::TlsConnector::from(self.tls.for_url(url));
             let sni = crate::tls::server_name(self.server_name.as_deref(), url)
                 .map_err(SessionError::Invalid)?;
             let tls = tokio::time::timeout_at(deadline, connector.connect(sni, tcp))
@@ -259,10 +252,11 @@ impl WsHandler {
         url: &Url,
         ws_opts: &WsRequest,
         deadline: tokio::time::Instant,
+        user: u64,
     ) -> Result<ProtocolResponse, SessionError> {
         let transport = transport_error;
         let (mut ws, hs_response, mut timings) = self
-            .connect(url, &request.headers, &ws_opts.subprotocols, deadline)
+            .connect(url, &request.headers, &ws_opts.subprotocols, deadline, user)
             .await?;
 
         // --- Send frames ---
@@ -409,7 +403,7 @@ impl WsHandler {
         })
     }
     /// Run a connection for a script until either side closes it.
-    async fn script_session(&self, url: Url, options: ScriptOptions, io: SessionIo) {
+    async fn script_session(&self, url: Url, options: ScriptOptions, user: u64, io: SessionIo) {
         let SessionIo {
             mut commands,
             events,
@@ -418,7 +412,7 @@ impl WsHandler {
         let started = Instant::now();
         let timeout = Duration::from_secs_f64((options.timeout_ms / 1000.0).clamp(0.0, 86_400.0));
         let deadline = tokio::time::Instant::now() + timeout;
-        let connecting = self.connect(&url, &options.headers, &options.protocols, deadline);
+        let connecting = self.connect(&url, &options.headers, &options.protocols, deadline, user);
         let connected = tokio::select! {
             connected = connecting => connected,
             () = let_go(&mut commands) => Err(transport_error(

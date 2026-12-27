@@ -12,7 +12,7 @@ use crate::protocol::ProtocolResponse;
 /// Sorted tag set attached to samples.
 pub type Tags = BTreeMap<String, String>;
 
-/// The four metric kinds, matching k6.
+/// The four metric kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetricKind {
@@ -98,6 +98,8 @@ pub const BUILTIN_METRIC_DEFS: &[(&str, MetricKind, bool)] = &[
     ("tcp_req_duration", MetricKind::Trend, true),
     ("udp_reqs", MetricKind::Counter, false),
     ("udp_req_duration", MetricKind::Trend, true),
+    ("redis_reqs", MetricKind::Counter, false),
+    ("redis_req_duration", MetricKind::Trend, true),
     ("graphql_reqs", MetricKind::Counter, false),
     ("graphql_req_duration", MetricKind::Trend, true),
     ("browser_web_vital_ttfb", MetricKind::Trend, true),

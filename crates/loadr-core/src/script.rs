@@ -1,4 +1,4 @@
-//! Script engine abstraction. `loadr-js` implements these traits with QuickJS;
+//! Script engine abstraction. `loadr-js` implements these traits with V8 and QuickJS;
 //! the engine only sees trait objects, keeping the runtime swappable.
 
 use crate::error::ScriptError;
@@ -19,6 +19,11 @@ pub trait ScriptEngine: Send + Sync {
 
     /// Create an isolated runtime for one VU.
     fn instantiate(&self) -> Result<Box<dyn VuScript>, ScriptError>;
+
+    /// [`ScriptEngine::instantiate`] for `handleSummary()`.
+    fn instantiate_summary(&self) -> Result<Box<dyn VuScript>, ScriptError> {
+        self.instantiate()
+    }
 
     /// True when the module exports the named function.
     fn has_function(&self, name: &str) -> bool;

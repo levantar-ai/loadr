@@ -342,7 +342,7 @@ mod tests {
         let (addr, mut rx) = spawn_capture_server().await;
         let mut out = InfluxdbOutput::new(
             format!("http://{addr}/"),
-            "k6 db".to_string(),
+            "my db".to_string(),
             None,
             None,
             Duration::from_millis(50),
@@ -354,7 +354,7 @@ mod tests {
             .await
             .expect("push within timeout")
             .expect("captured request");
-        assert_eq!(captured.path_and_query, "/write?db=k6%20db");
+        assert_eq!(captured.path_and_query, "/write?db=my%20db");
         assert!(captured.headers.get("authorization").is_none());
 
         out.finish(&fixture_summary()).await;
@@ -364,6 +364,6 @@ mod tests {
     fn escaping() {
         assert_eq!(escape_measurement("a b,c"), "a\\ b\\,c");
         assert_eq!(escape_tag("a=b c"), "a\\=b\\ c");
-        assert_eq!(query_encode("k6 db"), "k6%20db");
+        assert_eq!(query_encode("my db"), "my%20db");
     }
 }

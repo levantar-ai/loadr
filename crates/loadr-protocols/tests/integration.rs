@@ -540,7 +540,7 @@ async fn grpc_unary_via_reflection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcp_echo_round_trip() {
     let server = TcpEchoServer::spawn().await.expect("tcp server");
-    let handler = TcpHandler::new();
+    let handler = TcpHandler::new(&HttpDefaults::default()).expect("handler");
     let mut vu = vu();
 
     let mut request = req(&format!("tcp://{}", server.addr), "tcp");
@@ -560,7 +560,7 @@ async fn tcp_echo_round_trip() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_echo_round_trip() {
     let server = UdpEchoServer::spawn().await.expect("udp server");
-    let handler = UdpHandler::new();
+    let handler = UdpHandler::new(&HttpDefaults::default()).expect("handler");
     let mut vu = vu();
 
     let mut request = req(&format!("udp://{}", server.addr), "udp");

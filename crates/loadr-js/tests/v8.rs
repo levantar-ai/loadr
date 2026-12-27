@@ -12,6 +12,7 @@ fn engine_with(script: &str, timeout_ms: u64, memory_mb: u64) -> JsEngine {
         memory_limit_mb: Some(memory_mb),
         engine: Some(ENGINE),
         standalone: false,
+        ..Default::default()
     };
     JsEngine::new(&config, Path::new(".")).expect("engine")
 }
@@ -454,6 +455,7 @@ fn node_buffer_can_be_imported_and_required() {
         timeout: None,
         memory_limit_mb: None,
         engine: Some(ENGINE),
+        ..Default::default()
     };
     let engine = JsEngine::new(&config, dir.path()).expect("engine");
     let mut vu = engine.instantiate().expect("instantiate");
@@ -489,6 +491,7 @@ fn typescript_runs_and_imports_typescript() {
         memory_limit_mb: None,
         engine: Some(ENGINE),
         standalone: false,
+        ..Default::default()
     };
     let engine = JsEngine::new(&config, dir.path()).expect("engine");
     let mut vu = engine.instantiate().expect("instantiate");
@@ -539,6 +542,7 @@ fn node_modules_can_be_imported_and_required() {
         timeout: None,
         memory_limit_mb: None,
         engine: Some(ENGINE),
+        ..Default::default()
     };
     let engine = JsEngine::new(&config, dir.path()).expect("engine");
     let mut vu = engine.instantiate().expect("instantiate");
@@ -558,6 +562,7 @@ fn devtools_engine(script: &str, devtools: loadr_js::DevTools) -> JsEngine {
         memory_limit_mb: None,
         engine: Some(ENGINE),
         standalone: false,
+        ..Default::default()
     };
     JsEngine::new(&config, std::path::Path::new("."))
         .expect("engine")

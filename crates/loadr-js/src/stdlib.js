@@ -185,17 +185,6 @@ const headerPairs = (raw) => {
   return pairs;
 };
 
-const errorCode = (response) => {
-  const error = response.error;
-  if (!error) return response.status >= 400 ? 1000 + response.status : 0;
-  if (/time(d)? ?out|deadline/i.test(error)) return 1050;
-  if (/dns|resolve|lookup|name or service/i.test(error)) return 1101;
-  if (/refused/i.test(error)) return 1212;
-  if (/tls|certificate/i.test(error)) return 1300;
-  if (/url|uri/i.test(error)) return 1020;
-  return 1000;
-};
-
 let lastJar = 0;
 class CookieJar {
   #id;
@@ -237,6 +226,8 @@ class CookieJar {
 
 // What the script set for this VU with `setResponseCallback`.
 let expected;
+// Whether the test's requests throw.
+let throws;
 
 const makeHttp = (alias) => {
   class Response {
@@ -252,7 +243,7 @@ const makeHttp = (alias) => {
       this.url = raw[5];
       this.protocol = raw[6];
       this.duration_ms = raw[13];
-      this.error_code = errorCode(this);
+      this.error_code = this.error || this.status >= 400 ? __loadr_error_code(this.status, this.error) : 0;
       if (alias) {
         this.error ??= "";
         this.proto = this.protocol === "HTTP/2" ? "HTTP/2.0" : this.protocol;
@@ -436,7 +427,7 @@ const makeHttp = (alias) => {
       method, url, body: isBytes(body) ? "" : (body ?? ""), cookies: p.cookies ?? {},
       headers: Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, [v]])),
     });
-    const fail = p.throw ?? globalThis.__loadr_script?.options?.throw;
+    const fail = p.throw ?? (throws ??= __loadr_test_options().throw === true);
     return {
       alone: auth === "ntlm",
       call() {
@@ -1149,7 +1140,7 @@ const execution = once(() => {
   );
   const vu = {
     get idInTest() {
-      return g.__VU;
+      return __loadr_execution().vu_in_test;
     },
     get idInInstance() {
       return g.__VU;
@@ -1178,10 +1169,8 @@ const execution = once(() => {
     get progress() {
       return __loadr_execution().progress;
     },
-    // shortcut: counted per agent, needs a shared counter to be unique across
-    // the agents of a distributed run.
     get iterationInTest() {
-      return __loadr_execution().scenario_iteration;
+      return __loadr_execution().scenario_iteration_in_test;
     },
     get iterationInInstance() {
       return __loadr_execution().scenario_iteration;
@@ -1756,6 +1745,152 @@ const http = { true: once(() => makeHttp(true)), false: once(() => makeHttp(fals
 const core = { check: g.check, sleep: g.sleep, group: g.group, fail, randomSeed };
 const { setTimeout, clearTimeout, setInterval, clearInterval } = g;
 
+const redis = (alias) => {
+  const known = (given, names, where) => {
+    for (const name of Object.keys(given)) {
+      if (!names.includes(name)) throw new TypeError(`redis: there is no ${where} "${name}"`);
+    }
+    return given;
+  };
+  const address = ({ host = "127.0.0.1", port = 6379 }) =>
+    `${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${port}`;
+  const text = (pem) => (isBytes(pem) ? new TextDecoder().decode(pem) : pem);
+  const tlsFrom = ({ ca, cert, key, password, insecureSkipVerify } = {}) => ({
+    ca: [ca ?? []].flat().map(text),
+    cert: text(cert),
+    key: text(key),
+    password,
+    insecure: !!insecureSkipVerify,
+  });
+  const fromUrl = (given) => {
+    const [, tls, login, host, database] =
+      /^redis(s?):\/\/(?:([^@/]*)@)?([^/?#]*)(?:\/(\d*))?$/.exec(given) ?? [];
+    if (!defined(host)) {
+      throw new TypeError("redis: the address must be like redis://user:password@host:6379/0");
+    }
+    const [username, ...password] = (login ?? "").split(":").map(decodeURIComponent);
+    return {
+      nodes: [/:\d+$/.test(host) ? host : `${host || "127.0.0.1"}:6379`],
+      username,
+      password: password.join(":"),
+      database: Number(database || 0),
+      tls: tls ? tlsFrom() : undefined,
+    };
+  };
+  // Accepted for what they mean elsewhere: connections are only opened when needed.
+  const pooling = ["minIdleConns", "maxConnAge", "poolTimeout", "idleTimeout", "idleCheckFrequency"];
+  const retries = ["maxRetries", "minRetryBackoff", "maxRetryBackoff"];
+  const fromSocket = (given = {}) => {
+    const names = ["host", "port", "tls", "dialTimeout", "readTimeout", "writeTimeout", "poolSize"];
+    const { tls, ...socket } = known(given, [...names, ...pooling], "socket option");
+    return {
+      nodes: [address(socket)],
+      tls: tls && tlsFrom(tls),
+      dial_timeout_ms: milliseconds(socket.dialTimeout, "dialTimeout"),
+      read_timeout_ms: milliseconds(socket.readTimeout, "readTimeout"),
+      write_timeout_ms: milliseconds(socket.writeTimeout, "writeTimeout"),
+      pool_size: socket.poolSize,
+    };
+  };
+  const fromObject = (given) => {
+    const names = ["socket", "username", "password", "clientName", "database", "masterName"];
+    names.push("sentinelUsername", "sentinelPassword", "cluster", ...retries);
+    const options = known(given ?? {}, names, "option");
+    return {
+      ...fromSocket(options.socket),
+      username: options.username,
+      password: options.password,
+      client_name: options.clientName,
+      database: options.database,
+      master_name: options.masterName,
+      sentinel_username: options.sentinelUsername,
+      sentinel_password: options.sentinelPassword,
+    };
+  };
+  const from = (given) => (typeof given === "string" ? fromUrl(given) : fromObject(given));
+  const fromCluster = ({ cluster, ...rest }) => {
+    const names = ["nodes", "maxRedirects", "readOnly", "routeByLatency", "routeRandomly"];
+    const { nodes, maxRedirects = 3, ...reads } = known(cluster, names, "cluster option");
+    if (!Array.isArray(nodes) || !nodes.length) throw new TypeError("redis: a cluster needs `nodes`");
+    const each = nodes.map(from);
+    // Logins and the like are those of the first node.
+    const shared = Object.entries({ ...from(rest) }).filter(([, value]) => defined(value));
+    return {
+      ...Object.fromEntries(shared),
+      ...Object.fromEntries(Object.entries(each[0]).filter(([, value]) => defined(value))),
+      nodes: each.flatMap((node) => node.nodes),
+      cluster: true,
+      max_redirects: maxRedirects,
+      read_only: !!(reads.readOnly || reads.routeByLatency || reads.routeRandomly),
+    };
+  };
+  const timeouts = { dial_timeout_ms: 5000, read_timeout_ms: 3000, write_timeout_ms: 3000 };
+  const flag = (reply) => reply === 1;
+  const paired = (items) => {
+    const object = {};
+    for (let i = 0; i < items.length; i += 2) object[items[i]] = items[i + 1];
+    return object;
+  };
+
+  class Client {
+    #options;
+    #connected = false;
+    constructor(given) {
+      const options = given?.cluster ? fromCluster(given) : from(given);
+      this.#options = { ...timeouts, pool_size: 10 };
+      for (const [name, value] of Object.entries(options)) {
+        if (defined(value)) this.#options[name] = value;
+      }
+    }
+    isConnected() {
+      return this.#connected;
+    }
+    sendCommand(command, ...args) {
+      return new Promise((resolve, reject) => {
+        const wrong = args.findIndex((arg) => !/^(string|number|boolean)$/.test(typeof arg));
+        if (wrong >= 0) {
+          throw new TypeError(
+            `redis: argument ${wrong + 1} of ${command} is not a string, a number or a boolean`
+          );
+        }
+        const words = args.map((arg) => String(typeof arg === "boolean" ? Number(arg) : arg));
+        const call = { options: this.#options, args: [String(command), ...words] };
+        const labels = { name: String(command).toUpperCase() };
+        connections().connect("redis-client", call, labels, true, (kind, value) => {
+          if (kind !== "lost") this.#connected = kind !== "broken";
+          if (kind !== "reply") reject(new Error(value ?? "redis: the test has ended"));
+          // Scripts from other tools expect a missing value to be an error.
+          else if (value === null && alias) reject(new Error("redis: nil"));
+          else resolve(value);
+        });
+      });
+    }
+    set(key, value, seconds = 0) {
+      return this.sendCommand("SET", key, value, ...(seconds > 0 ? ["EX", seconds] : []));
+    }
+  }
+  const commands = {
+    get: "GET", getSet: "GETSET", getDel: "GETDEL", del: "DEL", exists: "EXISTS", incr: "INCR",
+    incrBy: "INCRBY", decr: "DECR", decrBy: "DECRBY", randomKey: "RANDOMKEY", mget: "MGET",
+    expire: ["EXPIRE", flag], ttl: "TTL", persist: ["PERSIST", flag], lpush: "LPUSH",
+    rpush: "RPUSH", lpop: "LPOP", rpop: "RPOP", lrange: "LRANGE", lindex: "LINDEX", lset: "LSET",
+    lrem: "LREM", llen: "LLEN", hset: "HSET", hsetnx: ["HSETNX", flag], hget: "HGET",
+    hdel: "HDEL", hgetall: ["HGETALL", paired], hkeys: "HKEYS", hvals: "HVALS", hlen: "HLEN",
+    hincrby: "HINCRBY", sadd: "SADD", srem: "SREM", sismember: ["SISMEMBER", flag],
+    smembers: "SMEMBERS", srandmember: "SRANDMEMBER", spop: "SPOP",
+  };
+  for (const [name, entry] of Object.entries(commands)) {
+    const [command, read] = [entry].flat();
+    const method = function (...args) {
+      const reply = this.sendCommand(command, ...args);
+      return read ? reply.then(read) : reply;
+    };
+    Object.defineProperty(Client.prototype, name, { value: method, writable: true, configurable: true });
+  }
+  return { Client };
+};
+const redisClients = { true: once(() => redis(true)), false: once(() => redis(false)) };
+
 const modules = {
   __proto__: null,
   "": (alias) => (alias ? core : { http: http.false(), ...core, ...metrics() }),
@@ -1774,6 +1909,7 @@ const modules = {
     __loadr_bundle("browser", { connect: connections().connect, milliseconds, publicPart }, undefined, module);
     return module.exports;
   }),
+  "/redis": (alias) => redisClients[alias](),
   "/fs": files,
   "/csv": csv,
   "/streams": () => {
@@ -1783,7 +1919,9 @@ const modules = {
   "/timers": () => ({ setTimeout, clearTimeout, setInterval, clearInterval }),
   "/secrets": () => ({
     get: async (name) => secretFrom(name),
-    source: async () => ({ get: async (name) => secretFrom(name) }),
+    source: async (source) => ({
+      get: async (name) => __loadr_secret(`${source}:${name}`) ?? secretFrom(name),
+    }),
   }),
 };
 
@@ -1800,6 +1938,8 @@ module.exports = (name) => {
     "/experimental/websockets": "/ws",
     "/net/grpc": "/grpc",
     "/experimental/grpc": "/grpc",
+    "/experimental/redis": "/redis",
+    "/x/redis": "/redis",
   };
   const build = modules[(tool !== "loadr" && others[path]) || path];
   if (build) return build(tool !== "loadr");

@@ -29,7 +29,8 @@ use tokio::net::TcpStream;
 use tokio::runtime::RuntimeFlavor;
 use url::Url;
 
-use crate::net::{host_port, ms_since, resolve, IoStream};
+use crate::net::{host_port, ms_since, IoStream, Network};
+use crate::tls::Tls;
 
 /// Default User-Agent header.
 pub const DEFAULT_USER_AGENT: &str = "loadr/0.1";
@@ -141,6 +142,7 @@ impl PooledSender {
 /// was last used, and what [`LastConnection`] says of it.
 #[derive(Default)]
 struct HttpPool {
+    iteration: u64,
     conns: HashMap<PoolKey, (PooledSender, Instant, Arc<str>)>,
 }
 
@@ -228,30 +230,31 @@ pub struct HttpHandler {
     compression: bool,
     keep_alive: bool,
     proxy: Option<Url>,
-    tls: Arc<rustls::ClientConfig>,
+    tls: Tls,
     server_name: Option<String>,
     /// Drop response bodies after reading (keep byte counts).
     discard_bodies: bool,
     /// Inject a W3C `traceparent` header on every request.
     tracing: bool,
-    /// Hostname → address overrides (`host`/`host:port` → `ip`/`ip:port`).
-    hosts: std::collections::HashMap<String, String>,
+    network: Network,
+    /// Connections do not outlive the iteration that opened them.
+    reconnect: bool,
     /// Simulate a per-VU HTTP cache (JMeter HTTP Cache Manager).
     cache: bool,
-    /// Dump full requests/responses (set by `--http-debug`).
-    http_debug: bool,
+    /// Log requests and responses (set by `--http-debug`), `true` with bodies.
+    http_debug: Option<bool>,
 }
 
 impl HttpHandler {
     /// Build the handler (and its rustls config) once from the test defaults.
     /// `base_dir` resolves relative TLS file paths.
     pub fn new(defaults: &HttpDefaults, base_dir: &std::path::Path) -> Result<Self, ProtocolError> {
-        let alpn: Vec<Vec<u8>> = match defaults.version {
-            HttpVersionPref::Auto => vec![b"h2".to_vec(), b"http/1.1".to_vec()],
-            HttpVersionPref::Http1 => vec![b"http/1.1".to_vec()],
-            HttpVersionPref::Http2 | HttpVersionPref::Http2PriorKnowledge => vec![b"h2".to_vec()],
+        let alpn: &[&[u8]] = match defaults.version {
+            HttpVersionPref::Auto => &[b"h2", b"http/1.1"],
+            HttpVersionPref::Http1 => &[b"http/1.1"],
+            HttpVersionPref::Http2 | HttpVersionPref::Http2PriorKnowledge => &[b"h2"],
         };
-        let tls = crate::tls::client_config(&defaults.tls, base_dir, alpn)?;
+        let tls = Tls::new(&defaults.tls, base_dir, alpn)?;
         let proxy = match &defaults.proxy {
             Some(p) => Some(Url::parse(p).map_err(|e| {
                 ProtocolError::InvalidRequest(format!("invalid proxy url `{p}`: {e}"))
@@ -263,39 +266,14 @@ impl HttpHandler {
             compression: defaults.compression,
             keep_alive: defaults.keep_alive,
             proxy,
-            tls: Arc::new(tls),
+            tls,
             server_name: defaults.tls.server_name.clone(),
             discard_bodies: defaults.discard_response_bodies,
             tracing: defaults.tracing,
-            hosts: defaults
-                .hosts
-                .iter()
-                .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
-                .collect(),
+            network: Network::new(defaults)?,
+            reconnect: defaults.reconnect_each_iteration,
             cache: defaults.cache,
-            http_debug: std::env::var_os("LOADR_HTTP_DEBUG").is_some(),
-        })
-    }
-
-    /// Apply a `hosts` override to a (host, port), returning the address to dial.
-    fn override_host(&self, host: &str, port: u16) -> Option<String> {
-        if self.hosts.is_empty() {
-            return None;
-        }
-        let hp = format!("{}:{port}", host.to_ascii_lowercase());
-        if let Some(mapped) = self.hosts.get(&hp) {
-            return Some(if mapped.contains(':') {
-                mapped.clone()
-            } else {
-                format!("{mapped}:{port}")
-            });
-        }
-        self.hosts.get(&host.to_ascii_lowercase()).map(|mapped| {
-            if mapped.contains(':') {
-                mapped.clone()
-            } else {
-                format!("{mapped}:{port}")
-            }
+            http_debug: std::env::var_os("LOADR_HTTP_DEBUG").map(|what| what != "headers"),
         })
     }
 
@@ -305,6 +283,7 @@ impl HttpHandler {
     async fn connect(
         &self,
         url: &Url,
+        user: u64,
         timings: &mut Timings,
     ) -> Result<(PooledSender, Arc<str>), String> {
         let https = url.scheme() == "https";
@@ -316,34 +295,7 @@ impl HttpHandler {
             Some(p) => p.clone(),
             None => url.clone(),
         };
-        let dial_host = dial_url
-            .host()
-            .ok_or_else(|| format!("url `{dial_url}` has no host"))?;
-        let dial_port = dial_url
-            .port_or_known_default()
-            .ok_or_else(|| format!("url `{dial_url}` has no port"))?;
-
-        // `hosts` override: resolve to a fixed address, bypassing DNS.
-        let addr = match self.override_host(&dial_host.to_string(), dial_port) {
-            Some(mapped) => {
-                let start = Instant::now();
-                let addr = tokio::net::lookup_host(&mapped)
-                    .await
-                    .map_err(|e| format!("hosts override `{mapped}` is invalid: {e}"))?
-                    .next()
-                    .ok_or_else(|| format!("hosts override `{mapped}` resolved to nothing"))?;
-                timings.dns_ms = ms_since(start);
-                addr
-            }
-            None => resolve(&dial_host, dial_port, timings).await?,
-        };
-
-        let start = Instant::now();
-        let mut tcp = loadr_core::protocol::connect(addr)
-            .await
-            .map_err(|e| format!("connection to {addr} failed: {e}"))?;
-        let _ = tcp.set_nodelay(true);
-        timings.connect_ms = ms_since(start);
+        let (mut tcp, addr) = self.network.dial(&dial_url, user, timings).await?;
 
         if via_proxy && https {
             let start = Instant::now();
@@ -355,7 +307,7 @@ impl HttpHandler {
         let mut about = format!("{}\n{}", addr.ip(), addr.port());
         let stream: Box<dyn IoStream> = if https {
             let start = Instant::now();
-            let connector = tokio_rustls::TlsConnector::from(self.tls.clone());
+            let connector = tokio_rustls::TlsConnector::from(self.tls.for_url(url));
             let sni = crate::tls::server_name(self.server_name.as_deref(), url)
                 .map_err(|e| e.to_string())?;
             let tls = connector.connect(sni, tcp).await.map_err(|e| {
@@ -434,6 +386,7 @@ impl HttpHandler {
         };
 
         let body_len = body.len();
+        let logged = self.http_debug.map(|full| debug_body(&body, full));
         let (timed_body, sent_at) = TimedBody::new(body);
         let mut builder = http::Request::builder().method(method.clone()).uri(uri);
         let headers = builder.headers_mut().ok_or_else(|| {
@@ -485,7 +438,7 @@ impl HttpHandler {
                 }
             }
         }
-        // W3C trace context propagation (like k6's tracing).
+        // W3C trace context propagation.
         if self.tracing && !headers.contains_key("traceparent") {
             let mut seed = ctx.vu_id;
             let traceparent = make_traceparent(&mut seed);
@@ -495,11 +448,15 @@ impl HttpHandler {
                 }
             }
         }
-        if self.http_debug {
+        if let Some(body) = logged {
+            let pairs = headers.iter();
+            let pairs = pairs.map(|(k, v)| (k.as_str(), String::from_utf8_lossy(v.as_bytes())));
             tracing::info!(
                 target: "loadr::http_debug",
-                "→ {method} {url}\n{}",
-                debug_headers(headers)
+                "→ {method} {}\n{}\n{}",
+                without_login(url),
+                debug_headers(pairs),
+                body
             );
         }
 
@@ -528,6 +485,10 @@ impl HttpHandler {
         // Try to reuse a pooled connection for this VU.
         let pooled = {
             let pool = ctx.extensions.get_or_insert_with(HttpPool::default);
+            if self.reconnect && pool.iteration != ctx.iteration {
+                pool.conns.clear();
+            }
+            pool.iteration = ctx.iteration;
             pool.conns.remove(&key)
         };
         let pooled = match pooled {
@@ -556,7 +517,7 @@ impl HttpHandler {
         last.0 = None;
         let (mut sender, about) = match sender.take() {
             Some(s) => s,
-            None => match self.connect(url, &mut timings).await {
+            None => match self.connect(url, ctx.vu_id, &mut timings).await {
                 Ok(s) => s,
                 Err(msg) => {
                     return Ok(transport_error_response(msg, timings, url));
@@ -667,16 +628,14 @@ impl HttpHandler {
             })
             .collect();
 
-        if self.http_debug {
-            let preview = String::from_utf8_lossy(&body_bytes);
-            let preview = preview.chars().take(2000).collect::<String>();
+        if let Some(full) = self.http_debug {
             tracing::info!(
                 target: "loadr::http_debug",
                 "← {} {}\n{}\n{}",
                 parts.status.as_u16(),
-                url,
-                headers.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\n"),
-                preview
+                without_login(url),
+                debug_headers(headers.iter().map(|(k, v)| (k.as_str(), v.into()))),
+                debug_body(&body_bytes, full)
             );
         }
 
@@ -939,12 +898,40 @@ fn make_traceparent(seed: &mut u64) -> String {
 }
 
 /// Render request headers for `--http-debug` output.
-fn debug_headers(headers: &http::HeaderMap) -> String {
-    headers
-        .iter()
-        .map(|(k, v)| format!("{}: {}", k, String::from_utf8_lossy(v.as_bytes())))
-        .collect::<Vec<_>>()
-        .join("\n")
+fn debug_headers<'a>(
+    headers: impl Iterator<Item = (&'a str, std::borrow::Cow<'a, str>)>,
+) -> String {
+    const SECRET: [&str; 6] = [
+        "authorization",
+        "cookie",
+        "proxy-authorization",
+        "set-cookie",
+        "x-amz-security-token",
+        "x-api-key",
+    ];
+    let line = |(name, value): (&str, std::borrow::Cow<str>)| {
+        let secret = SECRET.contains(&name.to_ascii_lowercase().as_str());
+        let value = if secret { "***" } else { &value };
+        format!("{name}: {value}")
+    };
+    headers.map(line).collect::<Vec<_>>().join("\n")
+}
+
+/// The beginning of a body, if it is text.
+fn debug_body(body: &[u8], full: bool) -> String {
+    match full {
+        true => String::from_utf8_lossy(body).chars().take(2000).collect(),
+        false => String::new(),
+    }
+}
+
+fn without_login(url: &Url) -> Url {
+    let mut url = url.clone();
+    if !url.username().is_empty() || url.password().is_some() {
+        let _ = url.set_username("***");
+        let _ = url.set_password(None);
+    }
+    url
 }
 
 pub(crate) fn parse_method(method: &str) -> Result<http::Method, ProtocolError> {

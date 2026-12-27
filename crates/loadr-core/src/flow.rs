@@ -976,7 +976,7 @@ impl FlowRunner {
         }
     }
 
-    /// Run branches concurrently within one iteration (k6 `http.batch`).
+    /// Run branches concurrently within one iteration.
     /// Each branch gets its own child context (fresh connection pool, copied
     /// cookies and vars); extracted variables merge back afterwards.
     async fn run_parallel(
@@ -1379,6 +1379,10 @@ impl FlowRunner {
         if !error_kind.is_empty() {
             tag_pairs.push(("error_kind", error_kind));
         }
+        let connection = vu.extensions.get::<LastConnection>();
+        let connection = connection.and_then(|last| last.0.clone());
+        let more = optional_tags(vu, response, connection.as_deref());
+        tag_pairs.extend(more.iter().map(|(name, value)| (*name, value.as_str())));
         let tags = vu.sample_tags(&tag_pairs);
         let m = &vu.metrics;
         let t = &response.timings;
@@ -2207,6 +2211,35 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+/// The tags that samples only carry if the test asks for them. `connection` is
+/// what [`LastConnection`] says of it.
+fn optional_tags(
+    vu: &VuContext,
+    response: &ProtocolResponse,
+    connection: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let Some(system) = vu.run.counts.system_tags.get() else {
+        return Vec::new();
+    };
+    let mut parts = connection.unwrap_or_default().split('\n');
+    let (ip, tls) = (parts.next(), parts.nth(1));
+    let text = |text: Option<&str>| text.unwrap_or_default().to_string();
+    let error = response.error.as_deref();
+    let code = match crate::protocol::error_code(response.status, error) {
+        0 => String::new(),
+        code => code.to_string(),
+    };
+    let mut tags = vec![
+        ("error", text(error)),
+        ("error_code", code),
+        ("ip", text(ip)),
+        ("tls_version", text(tls)),
+        ("url", response.url.clone()),
+    ];
+    tags.retain(|(name, value)| system.has(name) && !value.is_empty());
+    tags
+}
+
 /// The `ScriptHost` implementation backing JS stdlib calls.
 struct HostBridge<'a> {
     vu: &'a mut VuContext,
@@ -2330,6 +2363,7 @@ impl HostBridge<'_> {
         req: &HostHttpRequest,
         request: &PreparedRequest,
         response: &ProtocolResponse,
+        connection: Option<&str>,
     ) {
         let status = response.status.to_string();
         let mut extra: Vec<(&str, &str)> = req
@@ -2357,6 +2391,8 @@ impl HostBridge<'_> {
         if let (Some(expected), true) = (&expected, self.program.standalone) {
             extra.push(("expected_response", expected));
         }
+        let more = optional_tags(self.vu, response, connection);
+        extra.extend(more.iter().map(|(name, value)| (*name, value.as_str())));
         let tags = self.vu.sample_tags(&extra);
         self.vu
             .metrics
@@ -2412,7 +2448,7 @@ impl HostBridge<'_> {
         response: ProtocolResponse,
         connection: Option<Arc<str>>,
     ) -> HostHttpResponse {
-        self.emit_http_metrics(req, prepared, &response);
+        self.emit_http_metrics(req, prepared, &response, connection.as_deref());
         let discard = req
             .discard_body
             .unwrap_or(self.program.standalone && self.program.http.discard_response_bodies);
@@ -2655,13 +2691,16 @@ impl ScriptHost for HostBridge<'_> {
         let iteration = self.vu.iteration.saturating_sub(1);
         let elapsed = self.vu.run.started.read().elapsed();
         let counts = &self.vu.run.counts;
+        let in_test = |n: u64| counts.partition.get().map_or(n, |part| part.in_test(n));
         let count = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::Relaxed);
         serde_json::json!({
             "vu": self.vu.vu_id,
+            "vu_in_test": self.vu.vu_id.checked_sub(1).map_or(0, |id| in_test(id) + 1),
             "iteration": iteration,
             "scenario": self.vu.scenario.as_ref(),
             "executor": self.program.executor,
             "scenario_iteration": self.vu.scenario_iteration,
+            "scenario_iteration_in_test": in_test(self.vu.scenario_iteration),
             "scenario_start_ms": self.program.start_time.as_secs_f64() * 1000.0,
             "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
             "progress": self.program.goal.progress(
@@ -2870,6 +2909,12 @@ impl ScriptHost for HostBridge<'_> {
     }
 
     fn log(&mut self, level: ScriptLogLevel, message: &str) {
+        let mut message = std::borrow::Cow::from(message);
+        for secret in self.vu.run.secrets.values() {
+            if !secret.is_empty() && message.contains(secret.as_str()) {
+                message = message.replace(secret.as_str(), "***").into();
+            }
+        }
         match level {
             ScriptLogLevel::Debug => {
                 tracing::debug!(target: "loadr::js", vu = self.vu.vu_id, "{message}")

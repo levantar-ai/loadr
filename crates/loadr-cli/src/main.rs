@@ -3,6 +3,8 @@
 mod commands;
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
 mod glibc;
+mod load_flags;
+mod logging;
 mod output_flag;
 mod progress;
 mod report_html;
@@ -18,7 +20,7 @@ static ALLOCATOR: glibc::Malloc = glibc::Malloc;
 #[command(
     name = "loadr",
     version,
-    about = "A modern load testing platform: k6 + JMeter in one binary",
+    about = "A modern load testing platform in one binary",
     long_about = "loadr runs declarative YAML load tests with embedded JavaScript, six built-in \
                   protocols, plugins, distributed agents and a live web UI.\n\
                   Docs: https://loadr.io/docs/",
@@ -34,6 +36,23 @@ struct Cli {
     /// Disable colored output
     #[arg(long, global = true)]
     no_color: bool,
+    /// Where log lines go: `stderr`, `stdout`, `none`, `file=PATH` or
+    /// `loki=URL`. A file and Loki take `,level=LEVEL`, Loki `,label.NAME=VALUE`
+    #[arg(
+        long,
+        global = true,
+        env = "LOADR_LOG_OUTPUT",
+        default_value = "stderr"
+    )]
+    log_output: String,
+    #[arg(
+        long,
+        global = true,
+        env = "LOADR_LOG_FORMAT",
+        value_enum,
+        default_value = "text"
+    )]
+    log_format: logging::LogFormat,
     #[command(subcommand)]
     command: Command,
 }
@@ -41,10 +60,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run a test (standalone, or submit to a controller)
-    Run(commands::run::RunArgs),
+    Run(Box<commands::run::RunArgs>),
     /// Validate test files and print diagnostics
     Validate(commands::validate::ValidateArgs),
-    /// Convert JMeter .jmx, k6 .js, HAR or access-log files to loadr YAML
+    /// Convert tests of other tools, HAR and access-log files to loadr YAML
     Convert(commands::convert::ConvertArgs),
     /// Compare two run summaries and flag regressions
     Compare(commands::compare::CompareArgs),
@@ -86,9 +105,19 @@ enum Command {
 
 fn main() {
     let cli = Cli::parse();
-    init_tracing(cli.quiet, cli.verbose);
-    if cli.no_color || std::env::var_os("NO_COLOR").is_some() {
+    let color = !cli.no_color && std::env::var_os("NO_COLOR").is_none();
+    if !color {
         owo_colors::set_override(false);
+    }
+    let filter = match (cli.quiet, cli.verbose) {
+        (q, _) if q > 0 => "error",
+        (_, 0) => "warn,loadr=info",
+        (_, 1) => "info,loadr=debug",
+        _ => "debug,loadr=trace",
+    };
+    if let Err(e) = logging::init(filter, &cli.log_output, cli.log_format, color) {
+        eprintln!("error: {e:#}");
+        std::process::exit(1);
     }
 
     #[cfg(unix)]
@@ -101,6 +130,7 @@ fn main() {
             1
         }
     };
+    logging::finish();
     std::process::exit(code);
 }
 
@@ -123,7 +153,7 @@ fn raise_open_file_limit() {
 
 fn run(cli: Cli) -> anyhow::Result<i32> {
     match cli.command {
-        Command::Run(args) => commands::run::execute(args, cli.quiet > 0),
+        Command::Run(args) => commands::run::execute(*args, cli.quiet > 0),
         Command::Validate(args) => commands::validate::execute(args),
         Command::Convert(args) => commands::convert::execute(args),
         Command::Compare(args) => commands::compare::execute(args),
@@ -155,24 +185,9 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
             println!(
                 "  protocols: http/1.1, http/2, websocket, sse, grpc, graphql, tcp, udp, browser"
             );
-            println!("  js engine: QuickJS (rquickjs)");
+            println!("  js engines: V8 (default), QuickJS");
             println!("  arch: {}", std::env::consts::ARCH);
             Ok(0)
         }
     }
-}
-
-fn init_tracing(quiet: u8, verbose: u8) {
-    use tracing_subscriber::EnvFilter;
-    let default = match (quiet, verbose) {
-        (q, _) if q > 0 => "error",
-        (_, 0) => "warn,loadr=info",
-        (_, 1) => "info,loadr=debug",
-        _ => "debug,loadr=trace",
-    };
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(default));
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
 }

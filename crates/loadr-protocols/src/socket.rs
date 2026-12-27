@@ -3,11 +3,12 @@
 //! For sockets `status` is always 0; failures are reported via
 //! `ProtocolResponse::error` and byte counts are exact.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use loadr_config::HttpDefaults;
 use loadr_core::error::ProtocolError;
 use loadr_core::protocol::{
     PreparedRequest, ProtocolHandler, ProtocolResponse, SocketRequest, Timings,
@@ -17,7 +18,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpStream, UdpSocket};
 use url::Url;
 
-use crate::net::{ms_since, resolve};
+use crate::net::{ms_since, Network};
 
 fn parse_target(raw: &str, scheme: &str) -> Result<Url, ProtocolError> {
     let url = Url::parse(raw)
@@ -82,12 +83,11 @@ impl ReadMode {
 // ---------------------------------------------------------------------------
 
 /// Raw TCP handler: connect, write payload, read per [`SocketRequest`].
-#[derive(Default)]
-pub struct TcpHandler;
+pub struct TcpHandler(Network);
 
 impl TcpHandler {
-    pub fn new() -> Self {
-        TcpHandler
+    pub fn new(defaults: &HttpDefaults) -> Result<Self, ProtocolError> {
+        Ok(TcpHandler(Network::new(defaults)?))
     }
 
     async fn run(
@@ -96,22 +96,10 @@ impl TcpHandler {
         opts: &SocketRequest,
         payload: &Bytes,
         read_timeout: Duration,
+        user: u64,
     ) -> Result<ProtocolResponse, String> {
         let mut timings = Timings::default();
-        let host = url
-            .host()
-            .ok_or_else(|| format!("url `{url}` has no host"))?;
-        let port = url
-            .port()
-            .ok_or_else(|| format!("url `{url}` has no port"))?;
-        let addr = resolve(&host, port, &mut timings).await?;
-
-        let connect_start = Instant::now();
-        let mut stream = loadr_core::protocol::connect(addr)
-            .await
-            .map_err(|e| format!("connection to {addr} failed: {e}"))?;
-        let _ = stream.set_nodelay(true);
-        timings.connect_ms = ms_since(connect_start);
+        let (mut stream, _) = self.0.dial(url, user, &mut timings).await?;
         timings.blocked_ms = timings.dns_ms + timings.connect_ms;
 
         let send_start = Instant::now();
@@ -200,7 +188,7 @@ impl ProtocolHandler for TcpHandler {
 
     async fn execute(
         &self,
-        _ctx: &mut VuContext,
+        ctx: &mut VuContext,
         request: &PreparedRequest,
     ) -> Result<ProtocolResponse, ProtocolError> {
         let url = parse_target(&request.url, "tcp")?;
@@ -215,7 +203,7 @@ impl ProtocolHandler for TcpHandler {
         let start = Instant::now();
         match tokio::time::timeout(
             request.timeout,
-            self.run(&url, &opts, &payload, read_timeout),
+            self.run(&url, &opts, &payload, read_timeout, ctx.vu_id),
         )
         .await
         {
@@ -243,12 +231,11 @@ impl ProtocolHandler for TcpHandler {
 
 /// Raw UDP handler: bind an ephemeral socket, send one datagram, receive
 /// one datagram (or loop until `read_bytes`).
-#[derive(Default)]
-pub struct UdpHandler;
+pub struct UdpHandler(Network);
 
 impl UdpHandler {
-    pub fn new() -> Self {
-        UdpHandler
+    pub fn new(defaults: &HttpDefaults) -> Result<Self, ProtocolError> {
+        Ok(UdpHandler(Network::new(defaults)?))
     }
 
     async fn run(
@@ -257,6 +244,7 @@ impl UdpHandler {
         opts: &SocketRequest,
         payload: &Bytes,
         read_timeout: Duration,
+        user: u64,
     ) -> Result<ProtocolResponse, String> {
         let mut timings = Timings::default();
         let host = url
@@ -265,14 +253,15 @@ impl UdpHandler {
         let port = url
             .port()
             .ok_or_else(|| format!("url `{url}` has no port"))?;
-        let addr = resolve(&host, port, &mut timings).await?;
+        let addresses = self.0.resolve(&host, port, user, &mut timings).await?;
+        let addr = *addresses.first().ok_or("no address")?;
         timings.blocked_ms = timings.dns_ms;
 
-        let bind_addr: SocketAddr = if addr.is_ipv4() {
-            "0.0.0.0:0".parse().map_err(|e| format!("bind: {e}"))?
-        } else {
-            "[::]:0".parse().map_err(|e| format!("bind: {e}"))?
+        let any: IpAddr = match addr.is_ipv4() {
+            true => Ipv4Addr::UNSPECIFIED.into(),
+            false => Ipv6Addr::UNSPECIFIED.into(),
         };
+        let bind_addr = SocketAddr::new(self.0.local_ip(user).unwrap_or(any), 0);
         let socket = UdpSocket::bind(bind_addr)
             .await
             .map_err(|e| format!("udp bind failed: {e}"))?;
@@ -342,7 +331,7 @@ impl ProtocolHandler for UdpHandler {
 
     async fn execute(
         &self,
-        _ctx: &mut VuContext,
+        ctx: &mut VuContext,
         request: &PreparedRequest,
     ) -> Result<ProtocolResponse, ProtocolError> {
         let url = parse_target(&request.url, "udp")?;
@@ -357,7 +346,7 @@ impl ProtocolHandler for UdpHandler {
         let start = Instant::now();
         match tokio::time::timeout(
             request.timeout,
-            self.run(&url, &opts, &payload, read_timeout),
+            self.run(&url, &opts, &payload, read_timeout, ctx.vu_id),
         )
         .await
         {

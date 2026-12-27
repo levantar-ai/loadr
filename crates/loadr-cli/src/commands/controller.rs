@@ -1,6 +1,7 @@
 //! `loadr controller` — the distributed-mode control plane: coordination gRPC
 //! server + management web UI + optional Prometheus endpoint.
 
+use base64::Engine as _;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -403,12 +404,18 @@ impl loadr_plugin_webui::UiBackend for ControllerBackend {
 // ---------------------------------------------------------------------------
 
 pub type HttpClient = hyper_util::client::legacy::Client<
-    hyper_util::client::legacy::connect::HttpConnector,
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
     http_body_util::Full<bytes::Bytes>,
 >;
 
 pub fn http_client() -> HttpClient {
-    hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new()).build_http()
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .build();
+    hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+        .build(connector)
 }
 
 pub async fn http_json(
@@ -417,7 +424,16 @@ pub async fn http_json(
     url: &str,
     body: Option<&serde_json::Value>,
 ) -> anyhow::Result<serde_json::Value> {
-    let mut builder = http::Request::builder().method(method).uri(url);
+    let mut url = url::Url::parse(url)?;
+    let mut builder = http::Request::builder().method(method);
+    if !url.username().is_empty() || url.password().is_some() {
+        let login = format!("{}:{}", url.username(), url.password().unwrap_or_default());
+        let login = base64::prelude::BASE64_STANDARD.encode(login);
+        builder = builder.header(http::header::AUTHORIZATION, format!("Basic {login}"));
+        let _ = url.set_username("");
+        let _ = url.set_password(None);
+    }
+    builder = builder.uri(url.as_str());
     if body.is_some() {
         builder = builder.header(http::header::CONTENT_TYPE, "application/json");
     }

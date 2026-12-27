@@ -6,9 +6,12 @@ use std::sync::Arc;
 
 use base64::prelude::{Engine as _, BASE64_STANDARD};
 use clap::Args;
+use loadr_core::EngineOptions;
 use owo_colors::OwoColorize;
+use serde_json::{Map, Value};
 
-use crate::script_test;
+use crate::load_flags::LoadFlags;
+use crate::script_test::{self, ScriptTest};
 
 #[derive(Args)]
 pub struct RunArgs {
@@ -22,12 +25,25 @@ pub struct RunArgs {
     /// to the test. Repeatable.
     #[arg(long, value_name = "DIR")]
     pub allow_read: Vec<PathBuf>,
-    /// Override VU count (single-scenario tests only)
-    #[arg(long)]
-    pub vus: Option<u64>,
-    /// Override duration (single-scenario tests only), e.g. `2m`
-    #[arg(long)]
-    pub duration: Option<String>,
+    #[command(flatten)]
+    pub load: LoadFlags,
+    /// JSON file with options for scripts, which override them
+    #[arg(short, long, env = "LOADR_CONFIG", value_name = "PATH")]
+    pub config: Option<PathBuf>,
+    /// File of secrets for `secrets.get()`, one `NAME=VALUE` per line, or
+    /// `SOURCE:FILE` for `secrets.source("SOURCE")`. Repeatable.
+    #[arg(long, value_name = "FILE")]
+    pub secrets: Vec<String>,
+    /// Wait for a click on Resume in the web UI before starting the load.
+    /// Implies --ui.
+    #[arg(short, long)]
+    pub paused: bool,
+    /// Serve the web UI until Ctrl-C, also after the test. Same as --ui.
+    #[arg(short, long)]
+    pub linger: bool,
+    /// Write what scripts print to a file
+    #[arg(long, env = "LOADR_CONSOLE_OUTPUT", value_name = "PATH")]
+    pub console_output: Option<String>,
     /// Serve the live web UI during the run
     #[arg(long)]
     pub ui: bool,
@@ -57,9 +73,25 @@ pub struct RunArgs {
     /// Skip scenarios that carry any of these tags (comma-separated).
     #[arg(long, value_delimiter = ',')]
     pub exclude_tags: Vec<String>,
-    /// Dump full HTTP requests and responses (verbose; sets LOADR_HTTP_DEBUG).
-    #[arg(long)]
-    pub http_debug: bool,
+    /// Log every HTTP request and response, with bodies or only `headers`.
+    /// Logins and cookies are left out.
+    #[arg(
+        long,
+        value_enum,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "full"
+    )]
+    pub http_debug: Option<HttpDebug>,
+    /// What to print at the end
+    #[arg(
+        long,
+        env = "LOADR_SUMMARY_MODE",
+        value_enum,
+        default_value = "compact",
+        value_name = "MODE"
+    )]
+    pub summary_mode: SummaryMode,
     /// Find slow script lines: profile one VU (on V8) and write a `.cpuprofile`
     /// for Chrome DevTools or VS Code.
     #[arg(long, value_name = "PATH", conflicts_with = "controller")]
@@ -75,6 +107,22 @@ pub struct RunArgs {
         conflicts_with_all = ["controller", "profile"]
     )]
     pub inspect: Option<std::net::SocketAddr>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum HttpDebug {
+    Headers,
+    Full,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum SummaryMode {
+    /// The figures of the whole test
+    Compact,
+    /// Those of each group and scenario too
+    Full,
+    /// Nothing
+    Disabled,
 }
 
 pub fn execute(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
@@ -146,6 +194,7 @@ pub fn build_engine(
     extra_outputs: Vec<Box<dyn loadr_core::Output>>,
     plugins_dir: Option<&Path>,
     devtools: Option<loadr_js::DevTools>,
+    how: EngineOptions,
 ) -> anyhow::Result<(
     loadr_core::Engine,
     Vec<Box<dyn loadr_plugin_api::ServicePlugin>>,
@@ -223,12 +272,12 @@ pub fn build_engine(
     let engine = loadr_core::Engine::new(
         plan,
         base_dir,
-        loadr_core::EngineOptions {
+        EngineOptions {
             run_id,
             protocols,
             script,
             outputs,
-            ..Default::default()
+            ..how
         },
     )?;
     Ok((engine, services))
@@ -255,17 +304,104 @@ fn load_yaml(
     }
 }
 
+/// Load the script to run, with the options of `--config` below its own and
+/// those of the other flags above them.
+fn load_script(args: &RunArgs, opts: &loadr_config::LoadOptions) -> anyhow::Result<ScriptTest> {
+    let below = match &args.config {
+        None => Map::new(),
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("--config {}: {e}", path.display()))?;
+            serde_json::from_str(&text)
+                .map_err(|e| anyhow::anyhow!("--config {}: {e}", path.display()))?
+        }
+    };
+    let mut above = args.load.load()?;
+    above.extend(args.load.settings()?);
+    script_test::load(&args.test, below, above, opts)
+}
+
+/// Add the secrets in `file` (`FILE` or `SOURCE:FILE`) to the plan's.
+fn read_secrets(file: &str, plan: &mut loadr_config::TestPlan) -> anyhow::Result<()> {
+    // `C:` is a drive.
+    let named = file.split_once(':').filter(|(name, _)| name.len() > 1);
+    let (source, path) = named.map_or((None, file), |(name, path)| (Some(name), path));
+    let text =
+        std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("--secrets {path}: {e}"))?;
+    for (number, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            // Without the line, which may be a secret.
+            anyhow::bail!("--secrets {path}: line {} is not NAME=VALUE", number + 1);
+        };
+        let name = match source {
+            Some(source) => format!("{source}:{}", name.trim()),
+            None => name.trim().to_string(),
+        };
+        let secret = loadr_config::SecretSource {
+            value: Some(value.trim().to_string()),
+            ..Default::default()
+        };
+        plan.secrets.insert(name, secret);
+    }
+    Ok(())
+}
+
+/// Change how much load the only scenario of a YAML test runs.
+fn override_load(plan: &mut loadr_config::TestPlan, flags: &LoadFlags) -> anyhow::Result<()> {
+    use loadr_config::ExecutorKind;
+    let options = flags.load()?;
+    if options.is_empty() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        plan.scenarios.len() == 1,
+        "--vus, --duration, --iterations, --stage and --once need a test with one scenario"
+    );
+    let changed = loadr_convert::plan_from_options(Some(&options)).0;
+    let changed = changed.scenarios.into_values().next().unwrap_or_default();
+    let scenario = plan.scenarios.values_mut().next().expect("one scenario");
+    // More users or more time keep the kind of load.
+    if flags.once || flags.iterations.is_some() || !flags.stage.is_empty() {
+        scenario.executor = changed.executor;
+        scenario.stages = changed.stages;
+        scenario.iterations = changed.iterations;
+        scenario.max_duration = changed.max_duration.or(scenario.max_duration);
+        scenario.start_vus = changed.start_vus;
+        let ramps = changed.executor == ExecutorKind::RampingVus;
+        scenario.vus = changed.vus.or(scenario.vus).filter(|_| !ramps);
+        scenario.duration = None;
+        scenario.rate = None;
+        scenario.start_rate = None;
+        scenario.time_unit = None;
+        scenario.pre_allocated_vus = None;
+        scenario.max_vus = None;
+    } else {
+        if let Some(vus) = flags.vus {
+            scenario.vus = Some(vus);
+        }
+        if let Some(duration) = &flags.duration {
+            let duration = loadr_config::Dur::parse(duration).map_err(|e| anyhow::anyhow!(e))?;
+            scenario.duration = Some(duration);
+        }
+    }
+    Ok(())
+}
+
 async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
     let mut opts = loadr_config::LoadOptions::new();
     opts.env = script_test::apply_env(&args.env)?;
     loadr_core::script::allow_reads(&args.allow_read).map_err(anyhow::Error::msg)?;
     opts.check_files = true;
-    let (loaded, yaml) = if script_test::is_script(&args.test) {
-        let duration = args.duration.as_deref();
-        script_test::load(&args.test, args.vus, duration, &opts)?
+    let (loaded, yaml, options) = if script_test::is_script(&args.test) {
+        let test = load_script(&args, &opts)?;
+        (test.loaded, test.yaml, test.options)
     } else {
         let yaml = std::fs::read_to_string(&args.test).unwrap_or_default();
-        (load_yaml(&args.test, &opts)?, yaml)
+        (load_yaml(&args.test, &opts)?, yaml, Map::new())
     };
     for d in &loaded.diagnostics {
         if d.severity == loadr_config::Severity::Warning && !quiet {
@@ -274,9 +410,72 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
     }
     let mut plan = loaded.plan;
 
-    // --http-debug: the HTTP handler reads this env var.
-    if args.http_debug {
-        std::env::set_var("LOADR_HTTP_DEBUG", "1");
+    if !script_test::is_script(&args.test) {
+        let problems = loadr_convert::apply_options(&mut plan, &args.load.settings()?);
+        if let Some(warning) = problems.first() {
+            anyhow::bail!("{}: {}", warning.element, warning.message);
+        }
+    }
+    for file in &args.secrets {
+        read_secrets(file, &mut plan)?;
+    }
+
+    // What a script can ask for too.
+    let asked = |name: &str| options.get(name).is_some_and(|value| *value == true);
+    // The HTTP handler reads this env var.
+    let http_debug = match options.get("httpDebug") {
+        Some(Value::Bool(true)) => Some("headers".to_string()),
+        Some(Value::String(what)) if !what.is_empty() => Some(what.clone()),
+        _ => None,
+    };
+    let http_debug = match args.http_debug {
+        Some(HttpDebug::Headers) => Some("headers".to_string()),
+        Some(HttpDebug::Full) => Some("full".to_string()),
+        None => http_debug,
+    };
+    if let Some(what) = http_debug {
+        std::env::set_var("LOADR_HTTP_DEBUG", what);
+    }
+    let console = options.get("consoleOutput").and_then(Value::as_str);
+    if let Some(path) = args.console_output.as_deref().or(console) {
+        crate::logging::console_to(path)?;
+    }
+    if args.load.no_thresholds || asked("noThresholds") {
+        plan.thresholds.clear();
+    }
+    let segment = options.get("executionSegment").and_then(Value::as_str);
+    let segment = args.load.execution_segment.as_deref().or(segment);
+    let cuts = options.get("executionSegmentSequence");
+    let cuts = cuts.and_then(Value::as_str).filter(|cuts| !cuts.is_empty());
+    let cuts = args.load.execution_segment_sequence.as_deref().or(cuts);
+    let partition = segment.map(|text| {
+        loadr_core::Partition::parse(text, cuts).ok_or_else(|| {
+            let of = cuts.map(|cuts| format!(" of `{cuts}`")).unwrap_or_default();
+            anyhow::anyhow!("`{text}` is not a part{of}, such as `1/4:1/2` or `10%`")
+        })
+    });
+    let how = EngineOptions {
+        partition: partition.transpose()?,
+        no_setup: args.load.no_setup || asked("noSetup"),
+        no_teardown: args.load.no_teardown || asked("noTeardown"),
+        paused: args.paused || asked("paused"),
+        summary_sections: args.summary_mode == SummaryMode::Full,
+        ..Default::default()
+    };
+    let serve_ui = args.ui || args.linger || how.paused || asked("linger");
+
+    // --scenario: keep only the named ones.
+    for name in &args.load.scenario {
+        let known: Vec<_> = plan.scenarios.keys().map(String::as_str).collect();
+        anyhow::ensure!(
+            plan.scenarios.contains_key(name),
+            "there is no scenario `{name}`, only {}",
+            known.join(", ")
+        );
+    }
+    if !args.load.scenario.is_empty() {
+        plan.scenarios
+            .retain(|name, _| args.load.scenario.contains(name));
     }
 
     // --tags / --exclude-tags: keep only scenarios matching the tag filter.
@@ -306,18 +505,8 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         }
     }
 
-    // CLI load overrides.
-    if args.vus.is_some() || args.duration.is_some() {
-        if plan.scenarios.len() != 1 {
-            anyhow::bail!("--vus/--duration require a single-scenario test");
-        }
-        let scenario = plan.scenarios.values_mut().next().expect("one scenario");
-        if let Some(v) = args.vus {
-            scenario.vus = Some(v);
-        }
-        if let Some(d) = &args.duration {
-            scenario.duration = Some(loadr_config::Dur::parse(d).map_err(|e| anyhow::anyhow!(e))?);
-        }
+    if !script_test::is_script(&args.test) {
+        override_load(&mut plan, &args.load)?;
     }
 
     // Ad-hoc outputs.
@@ -361,12 +550,13 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         extra_outputs,
         args.plugins_dir.as_deref(),
         devtools,
+        how,
     )?;
     let handle = engine.handle();
 
     // Optional live web UI for this run.
     let mut ui_handle = None;
-    if args.ui {
+    if serve_ui {
         let backend = Arc::new(SingleRunBackend {
             handle: handle.clone(),
             name: args.test.display().to_string(),
@@ -468,7 +658,7 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         if !custom.ends_with('\n') {
             println!();
         }
-    } else {
+    } else if args.summary_mode != SummaryMode::Disabled {
         print!("{}", colorize_summary(&result.summary.render_console()));
     }
 
@@ -543,17 +733,33 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
         args.allow_read.is_empty(),
         "--allow-read does not work with --controller: agents have only the test's own files"
     );
+    let local = args.paused || !args.secrets.is_empty() || args.console_output.is_some();
+    anyhow::ensure!(
+        !local && args.http_debug.is_none() && args.summary_mode != SummaryMode::Full,
+        "--paused, --secrets, --console-output, --http-debug and --summary-mode=full \
+         do not work with --controller"
+    );
+    let flags = &args.load;
+    let run = flags.no_setup || flags.no_teardown || flags.execution_segment.is_some();
+    anyhow::ensure!(
+        !run && !flags.no_thresholds && flags.scenario.is_empty(),
+        "--no-setup, --no-teardown, --no-thresholds, --execution-segment and --scenario \
+         do not work with --controller"
+    );
     let mut load_opts = loadr_config::LoadOptions::new();
     load_opts.env = script_test::apply_env(&args.env)?;
     let (plan, yaml) = if script_test::is_script(&args.test) {
-        let duration = args.duration.as_deref();
-        let (loaded, yaml) = script_test::load(&args.test, args.vus, duration, &load_opts)?;
+        let ScriptTest { loaded, yaml, .. } = load_script(args, &load_opts)?;
         anyhow::ensure!(
-            loaded.plan.defaults.http.tls.identity.is_none(),
+            loaded.plan.defaults.http.tls.identities.is_empty(),
             "`tlsAuth` keys are not sent to agents; use a YAML test with `defaults.http.tls`"
         );
         (loaded.plan, yaml)
     } else {
+        anyhow::ensure!(
+            flags.load()?.is_empty() && flags.settings()?.is_empty(),
+            "the load and HTTP flags change only scripts with --controller"
+        );
         let yaml = std::fs::read_to_string(&args.test)?;
         (loadr_config::load_str(&yaml, &load_opts)?.plan, yaml)
     };

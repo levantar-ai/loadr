@@ -814,14 +814,94 @@ async fn run_externally_controlled(
     scenario_cancel.cancel();
 }
 
+/// The part of a test's load that this process runs: the shares from `from` up
+/// to `to`, of `of`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Partition {
+    from: u64,
+    to: u64,
+    of: u64,
+}
+
+impl Partition {
+    /// One of `of` equal shares, counted from 0.
+    pub fn one(index: u64, of: u64) -> Self {
+        assert!(index < of, "invalid partition");
+        Partition {
+            from: index,
+            to: index + 1,
+            of,
+        }
+    }
+
+    /// `1/4:1/2`, `1/4` (up to there), `25%:50%` or `0.25:0.5`. Parts of different
+    /// sizes only add up if each knows the `sequence` of all, such as `0,1/4,1`.
+    pub fn parse(text: &str, sequence: Option<&str>) -> Option<Self> {
+        fn divisor(a: u64, b: u64) -> u64 {
+            if b == 0 {
+                a
+            } else {
+                divisor(b, a % b)
+            }
+        }
+        let fraction = |text: &str| -> Option<(u64, u64)> {
+            let text = text.trim();
+            let (above, below) = if let Some((above, below)) = text.split_once('/') {
+                (above.trim().parse().ok()?, below.trim().parse().ok()?)
+            } else {
+                let (text, unit) = match text.strip_suffix('%') {
+                    Some(percent) => (percent, 100),
+                    None => (text, 1),
+                };
+                let (whole, digits) = text.split_once('.').unwrap_or((text, ""));
+                let below = 10u64.checked_pow(digits.len().try_into().ok()?)?;
+                let above: u64 = format!("{whole}{digits}").parse().ok()?;
+                (above, below.checked_mul(unit)?)
+            };
+            let common = divisor(above, below);
+            (below > 0).then(|| (above / common, below / common))
+        };
+        let (from, to) = text.split_once(':').unwrap_or(("0", text));
+        let (from, to) = (fraction(from)?, fraction(to)?);
+        let mut cuts = vec![from, to];
+        for cut in sequence.into_iter().flat_map(|all| all.split(',')) {
+            cuts.push(fraction(cut)?);
+        }
+        if sequence.is_some() && !(cuts[2..].contains(&from) && cuts[2..].contains(&to)) {
+            return None;
+        }
+        let of = cuts.iter().try_fold(1u64, |of, (_, below)| {
+            (of / divisor(of, *below)).checked_mul(*below)
+        })?;
+        let share = |(above, below): (u64, u64)| above.checked_mul(of / below);
+        let (from, to) = (share(from)?, share(to)?);
+        (from < to && to <= of).then_some(Partition { from, to, of })
+    }
+
+    /// How much of `n` indivisible things falls to this part.
+    fn share(self, n: u64) -> u64 {
+        let left = (n % self.of).clamp(self.from, self.to) - self.from;
+        (self.to - self.from) * (n / self.of) + left
+    }
+
+    pub fn fraction(self) -> f64 {
+        (self.to - self.from) as f64 / self.of as f64
+    }
+
+    /// The number in the whole test of what is the `n`th here, both from 0.
+    pub fn in_test(self, n: u64) -> u64 {
+        let width = self.to - self.from;
+        n / width * self.of + self.from + n % width
+    }
+}
+
 /// Split an executor spec across `count` instances for distributed execution.
 /// VU counts and shared iteration budgets split with remainder going to the
 /// lowest indices; rates split fractionally so the global rate is exact.
-pub fn partition_spec(spec: &ExecutorSpec, index: u64, count: u64) -> ExecutorSpec {
-    assert!(count > 0 && index < count, "invalid partition");
-    let split = |n: u64| -> u64 { n / count + u64::from(index < n % count) };
+pub fn partition_spec(spec: &ExecutorSpec, part: Partition) -> ExecutorSpec {
+    let split = |n: u64| part.share(n);
     let split_min1 = |n: u64| -> u64 { split(n).max(u64::from(n > 0)) };
-    let frac = |r: f64| -> f64 { r / count as f64 };
+    let frac = |r: f64| -> f64 { r * part.fraction() };
     match spec {
         ExecutorSpec::ConstantVus { vus, duration } => ExecutorSpec::ConstantVus {
             vus: split(*vus),
@@ -920,7 +1000,7 @@ mod tests {
             duration: Duration::from_secs(60),
         };
         let parts: Vec<u64> = (0..3)
-            .map(|i| match partition_spec(&spec, i, 3) {
+            .map(|i| match partition_spec(&spec, Partition::one(i, 3)) {
                 ExecutorSpec::ConstantVus { vus, .. } => vus,
                 _ => unreachable!(),
             })
@@ -938,12 +1018,39 @@ mod tests {
             max_vus: 20,
         };
         let total: f64 = (0..4)
-            .map(|i| match partition_spec(&spec, i, 4) {
+            .map(|i| match partition_spec(&spec, Partition::one(i, 4)) {
                 ExecutorSpec::ConstantArrivalRate { rate, .. } => rate,
                 _ => unreachable!(),
             })
             .sum();
         assert!((total - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn segments() {
+        let part = |text: &str| Partition::parse(text, None).expect(text);
+        assert_eq!(part("1/4:1/2"), Partition::one(1, 4));
+        assert_eq!(part("25%:50%"), Partition::one(1, 4));
+        assert_eq!(part("0.75:1"), Partition::one(3, 4));
+        assert_eq!(part("1/2"), Partition::one(0, 2));
+        assert_eq!(part("1"), Partition::one(0, 1));
+        for wrong in ["", "1/0", "1/2:1/4", "3/2", "a:b", "1/2:1/2", "-1:1"] {
+            assert_eq!(Partition::parse(wrong, None), None, "{wrong}");
+        }
+        // Uneven parts add up, and never number two things alike.
+        let cuts = Some("0,1/4,5/6,1");
+        assert_eq!(Partition::parse("1/4:1/2", cuts), None);
+        let parts = ["0:1/4", "1/4:5/6", "5/6:1"].map(|text| Partition::parse(text, cuts));
+        let parts = parts.map(Option::unwrap);
+        for n in 0..40 {
+            assert_eq!(parts.iter().map(|part| part.share(n)).sum::<u64>(), n);
+            let numbers = parts
+                .iter()
+                .flat_map(|part| (0..part.share(n)).map(|i| part.in_test(i)));
+            let mut numbers: Vec<_> = numbers.collect();
+            numbers.sort_unstable();
+            assert_eq!(numbers, (0..n).collect::<Vec<_>>());
+        }
     }
 
     #[test]
@@ -954,7 +1061,7 @@ mod tests {
             max_duration: Duration::from_secs(600),
         };
         let total: u64 = (0..4)
-            .map(|i| match partition_spec(&spec, i, 4) {
+            .map(|i| match partition_spec(&spec, Partition::one(i, 4)) {
                 ExecutorSpec::SharedIterations { iterations, .. } => iterations,
                 _ => unreachable!(),
             })
@@ -971,7 +1078,7 @@ mod tests {
             max_vus: 2,
         };
         for i in 0..5 {
-            match partition_spec(&spec, i, 5) {
+            match partition_spec(&spec, Partition::one(i, 5)) {
                 ExecutorSpec::ConstantArrivalRate {
                     pre_allocated_vus,
                     max_vus,

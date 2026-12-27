@@ -445,6 +445,11 @@ impl V8VuScript {
 }
 
 impl V8VuScript {
+    /// Replaces the time that a call may take.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.vu.timeout = timeout;
+    }
+
     /// The module's export `name` as JSON, `Null` if there is none.
     pub fn export(&self, name: &str) -> Result<serde_json::Value, ScriptError> {
         run_guarded(&self.vu, |isolate| {
@@ -612,7 +617,7 @@ fn run_guarded<R>(
     }
     match result {
         Err(_) if out_of_memory => Err(ScriptError::OutOfMemory),
-        Err(_) if expired => Err(ScriptError::Timeout(*timeout)),
+        _ if expired => Err(ScriptError::Timeout(*timeout)),
         result => result,
     }
 }
@@ -1317,6 +1322,7 @@ const NATIVES: &[&str] = &[
     "__loadr_file_open",
     "__loadr_file_read",
     "__loadr_csv_read",
+    "__loadr_error_code",
     "__loadr_fail_test",
     "__loadr_test_options",
     "__loadr_execution",
@@ -1368,7 +1374,21 @@ fn native<'s>(
     match name {
         "__loadr_sleep" => {
             let seconds = args.get(0).number_value(scope).ok_or(Thrown::Pending)?;
-            unlocked(|| cell.with_host(|h| h.sleep(seconds))).map_err(no_host)?;
+            let left = running(|vu| {
+                let at = vu.watch.deadline.lock().at;
+                at.map_or(0.0, |at| {
+                    at.saturating_duration_since(Instant::now()).as_secs_f64()
+                })
+            });
+            let nap = left.map_or(seconds, |left| seconds.min(left));
+            unlocked(|| cell.with_host(|h| h.sleep(nap))).map_err(no_host)?;
+            if nap < seconds {
+                running(|vu| {
+                    vu.watch.deadline.lock().expired = true;
+                    vu.watch.handle.terminate_execution();
+                });
+                return Err(Thrown::Pending);
+            }
         }
         "__loadr_check" => {
             let name = to_string(scope, args.get(0))?;
@@ -1659,6 +1679,13 @@ fn native<'s>(
             let files = &modules()?.files;
             let records = files.records(&path, offset, delimiter as u8, width, count);
             return json_to_js(scope, &records.ok_or_else(not_open)?);
+        }
+        "__loadr_error_code" => {
+            let status = args.get(0).integer_value(scope).unwrap_or(0);
+            let error = args.get(1).to_rust_string_lossy(scope);
+            let error = Some(error).filter(|_| args.get(1).is_string());
+            let code = loadr_core::protocol::error_code(status, error.as_deref());
+            return Ok(v8::Number::new(scope, code as f64).into());
         }
         "__loadr_fail_test" => {
             let reason = to_string(scope, args.get(0))?;

@@ -4119,9 +4119,13 @@ dependencies = [
 name = "loadr-protocols"
 version = "1.0.0"
 dependencies = [
+ "aes 0.8.4",
  "async-trait",
+ "base64 0.22.1",
  "brotli",
  "bytes",
+ "cbc",
+ "des",
  "flate2",
  "futures",
  "http",
@@ -4129,15 +4133,19 @@ dependencies = [
  "hyper",
  "hyper-util",
  "indexmap",
+ "ipnet",
  "loadr-config",
  "loadr-core",
  "loadr-testserver",
+ "md-5 0.10.6",
  "parking_lot",
  "pin-project-lite",
+ "pkcs8",
  "prost",
  "prost-reflect",
  "prost-types",
  "protox",
+ "rand 0.10.1",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -5062,6 +5070,7 @@ dependencies = [
  "aes 0.8.4",
  "cbc",
  "der 0.7.10",
+ "des",
  "pbkdf2",
  "scrypt",
  "sha2 0.10.9",
@@ -5075,6 +5084,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
 dependencies = [
  "der 0.7.10",
+ "pkcs5",
+ "rand_core 0.6.4",
  "spki",
 ]
 

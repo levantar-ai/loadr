@@ -77,8 +77,60 @@ pub struct RunCounts {
     pub failed: parking_lot::Mutex<Option<String>>,
     /// The test's settings, in the names that scripts use.
     pub options: std::sync::OnceLock<serde_json::Value>,
+    /// Set if this is not the whole test.
+    pub partition: std::sync::OnceLock<crate::executor::Partition>,
+    /// Set if samples do not carry the usual tags.
+    pub system_tags: std::sync::OnceLock<SystemTags>,
     /// Running VUs of each scenario.
     pub active: parking_lot::Mutex<Vec<Arc<AtomicU64>>>,
+}
+
+/// Which of the tags that loadr itself gives to samples to leave out or add.
+pub struct SystemTags {
+    without: Vec<&'static str>,
+    with: Vec<&'static str>,
+}
+
+impl SystemTags {
+    const USUAL: [&'static str; 9] = [
+        "check",
+        "error_kind",
+        "expected_response",
+        "group",
+        "method",
+        "name",
+        "proto",
+        "scenario",
+        "status",
+    ];
+    /// They cost memory: many of their values differ from request to request.
+    const OTHERS: [&'static str; 7] = [
+        "error",
+        "error_code",
+        "ip",
+        "iter",
+        "tls_version",
+        "url",
+        "vu",
+    ];
+
+    /// `None` for the usual tags. `needed` are those that thresholds look at.
+    pub fn choose(chosen: Option<&[String]>, needed: &[&str]) -> Option<Self> {
+        let needed = |name: &str| needed.contains(&name);
+        let named = |name: &str| chosen.is_some_and(|tags| tags.iter().any(|tag| tag == name));
+        let mut without = Vec::from(Self::USUAL);
+        // The summary lists checks by their tag.
+        without
+            .retain(|name| chosen.is_some() && *name != "check" && !named(name) && !needed(name));
+        let mut with = Vec::from(Self::OTHERS);
+        with.retain(|name| named(name) || needed(name));
+        let usual = without.is_empty() && with.is_empty();
+        (!usual).then_some(SystemTags { without, with })
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.with.contains(&name)
+    }
 }
 
 /// Everything one virtual user owns.
@@ -172,11 +224,15 @@ impl VuContext {
 
     /// Tags for a sample: base tags + group + extras.
     pub fn sample_tags(&self, extras: &[(&str, &str)]) -> Arc<Tags> {
-        if extras.is_empty() && self.groups.is_empty() {
+        let system = self.run.counts.system_tags.get();
+        if extras.is_empty() && self.groups.is_empty() && system.is_none() {
             return self.base_tags.clone();
         }
         let mut sets = self.tag_sets.lock();
-        if let Some(set) = sets.iter().find(|set| set.is_for(self, extras)) {
+        // The number of the iteration is in the tags, but not in what tells sets apart.
+        let known = !system.is_some_and(|system| system.has("iter"));
+        let set = sets.iter().find(|set| known && set.is_for(self, extras));
+        if let Some(set) = set {
             return Arc::clone(&set.tags);
         }
         let mut tags = (*self.base_tags).clone();
@@ -185,6 +241,18 @@ impl VuContext {
         }
         for (k, v) in extras {
             tags.insert((*k).to_string(), (*v).to_string());
+        }
+        if let Some(system) = system {
+            for name in &system.without {
+                tags.remove(*name);
+            }
+            let own = [
+                ("vu", self.vu_id),
+                ("iter", self.iteration.saturating_sub(1)),
+            ];
+            for (name, value) in own.into_iter().filter(|(name, _)| system.has(name)) {
+                tags.insert(name.to_string(), value.to_string());
+            }
         }
         let tags = Arc::new(tags);
         if sets.len() == TAG_SETS {

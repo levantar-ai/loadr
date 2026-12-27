@@ -88,13 +88,28 @@ fn pem_certs(data: &[u8], source: &str) -> Result<Vec<CertificateDer<'static>>, 
     Ok(certs)
 }
 
-fn read_pem_key(path: &Path) -> Result<PrivateKeyDer<'static>, ProtocolError> {
+fn read_pem_key(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<PrivateKeyDer<'static>, ProtocolError> {
     let data = std::fs::read(path)
         .map_err(|e| ProtocolError::Tls(format!("cannot read key file {}: {e}", path.display())))?;
-    pem_key(&data, &path.display().to_string())
+    pem_key(&data, password, &path.display().to_string())
 }
 
-fn pem_key(data: &[u8], source: &str) -> Result<PrivateKeyDer<'static>, ProtocolError> {
+fn pem_key(
+    data: &[u8],
+    password: Option<&str>,
+    source: &str,
+) -> Result<PrivateKeyDer<'static>, ProtocolError> {
+    let text = String::from_utf8_lossy(data);
+    if text.contains("BEGIN ENCRYPTED PRIVATE KEY") || text.contains("Proc-Type: 4,ENCRYPTED") {
+        let password = password
+            .filter(|password| !password.is_empty())
+            .ok_or_else(|| ProtocolError::Tls(format!("the key in {source} needs a password")))?;
+        return crate::pem::decrypt(&text, password)
+            .map_err(|e| ProtocolError::Tls(format!("cannot decrypt the key in {source}: {e}")));
+    }
     rustls_pemfile::private_key(&mut &data[..])
         .map_err(|e| ProtocolError::Tls(format!("invalid key in {source}: {e}")))?
         .ok_or_else(|| ProtocolError::Tls(format!("no private key found in {source}")))
@@ -107,29 +122,104 @@ pub(crate) struct ScriptTls {
     pub ca: Vec<String>,
     pub cert: Option<String>,
     pub key: Option<String>,
+    pub password: Option<String>,
     pub insecure: bool,
 }
 
-/// Build a rustls [`rustls::ClientConfig`] from loadr TLS settings.
+/// The TLS settings of a test: the same for every host, but for the client
+/// certificate.
+pub(crate) struct Tls {
+    everywhere: Arc<rustls::ClientConfig>,
+    /// Domain patterns and the settings for them.
+    by_domain: Vec<(Vec<String>, Arc<rustls::ClientConfig>)>,
+}
+
+impl Tls {
+    pub(crate) fn new(
+        tls: &TlsConfig,
+        base_dir: &Path,
+        alpn: &[&[u8]],
+    ) -> Result<Tls, ProtocolError> {
+        let alpn = || alpn.iter().map(|name| name.to_vec()).collect::<Vec<_>>();
+        let everywhere = client_config_for(tls, &ScriptTls::default(), base_dir, alpn())?;
+        let mut by_domain = Vec::new();
+        let mut add = |domains: &[String], script: ScriptTls| {
+            let domains = domains
+                .iter()
+                .map(|name| name.to_ascii_lowercase())
+                .collect();
+            let config = client_config_for(tls, &script, base_dir, alpn())?;
+            by_domain.push((domains, Arc::new(config)));
+            Ok::<(), ProtocolError>(())
+        };
+        for identity in tls.identities.iter().filter(|it| !it.domains.is_empty()) {
+            let script = ScriptTls {
+                cert: Some(identity.cert.clone()),
+                key: Some(identity.key.clone()),
+                password: identity.password.clone(),
+                ..Default::default()
+            };
+            add(&identity.domains, script)?;
+        }
+        for cert in &tls.client_certs {
+            let read = |path: &Path| {
+                let path = resolve_path(base_dir, path);
+                std::fs::read_to_string(&path).map_err(|e| {
+                    ProtocolError::Tls(format!("cannot read PEM file {}: {e}", path.display()))
+                })
+            };
+            let script = ScriptTls {
+                cert: Some(read(&cert.cert_file)?),
+                key: Some(read(&cert.key_file)?),
+                password: cert.key_password.clone(),
+                ..Default::default()
+            };
+            add(&cert.domains, script)?;
+        }
+        Ok(Tls {
+            everywhere: Arc::new(everywhere),
+            by_domain,
+        })
+    }
+
+    pub(crate) fn for_url(&self, url: &url::Url) -> Arc<rustls::ClientConfig> {
+        let host = url.host_str().unwrap_or_default();
+        let mut configs = self.by_domain.iter();
+        let own = configs.find(|(domains, _)| {
+            domains
+                .iter()
+                .any(|pattern| crate::net::covers(pattern, host))
+        });
+        own.map_or(&self.everywhere, |(_, config)| config).clone()
+    }
+}
+
+/// rustls has no weak ciphers to offer; those it lacks are left out.
+fn cipher_suites(names: &[String]) -> Result<rustls::crypto::CryptoProvider, ProtocolError> {
+    let mut provider = rustls::crypto::ring::default_provider();
+    let named = |suite: &rustls::SupportedCipherSuite, name: &str| {
+        suite.suite().as_str().is_some_and(|known| known == name)
+    };
+    for name in names {
+        let known = provider.cipher_suites.iter();
+        if !known.clone().any(|suite| named(suite, name)) && !name.starts_with("TLS_AES") {
+            let all = known.filter_map(|suite| suite.suite().as_str());
+            let all: Vec<_> = all.filter(|name| !name.starts_with("TLS13")).collect();
+            tracing::warn!("cipher {name} is not supported, only {}", all.join(", "));
+        }
+    }
+    provider
+        .cipher_suites
+        .retain(|suite| suite.tls13().is_some() || names.iter().any(|name| named(suite, name)));
+    Ok(provider)
+}
+
+/// Build a rustls [`rustls::ClientConfig`] from loadr TLS settings and what a
+/// script adds to them.
 ///
 /// Roots default to the bundled webpki roots; `ca_file` adds extra roots,
 /// `cert_file`/`key_file` enable client auth and `insecure_skip_verify`
 /// installs a verifier that accepts any certificate.
-pub(crate) fn client_config(
-    tls: &TlsConfig,
-    base_dir: &Path,
-    alpn: Vec<Vec<u8>>,
-) -> Result<rustls::ClientConfig, ProtocolError> {
-    let (cert, key) = tls.identity.clone().unzip();
-    let script = ScriptTls {
-        cert,
-        key,
-        ..Default::default()
-    };
-    client_config_for(tls, &script, base_dir, alpn)
-}
-
-/// [`client_config`] with what a script adds to it.
 pub(crate) fn client_config_for(
     tls: &TlsConfig,
     script: &ScriptTls,
@@ -185,20 +275,28 @@ pub(crate) fn client_config_for(
             "TLS min_version/max_version exclude every supported version".to_string(),
         ));
     }
-    let builder = if tls.min_version.is_some() || tls.max_version.is_some() {
-        rustls::ClientConfig::builder_with_protocol_versions(&versions)
-            .with_root_certificates(roots)
-    } else {
-        rustls::ClientConfig::builder().with_root_certificates(roots)
+    let provider = match tls.cipher_suites.as_slice() {
+        [] => rustls::crypto::ring::default_provider(),
+        names => cipher_suites(names)?,
     };
-    let identity = match (&script.cert, &script.key, &tls.cert_file, &tls.key_file) {
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&versions)
+        .map_err(|e| ProtocolError::Tls(format!("no cipher for these TLS versions: {e}")))?
+        .with_root_certificates(roots);
+    let given = tls.identities.iter().find(|it| it.domains.is_empty());
+    let given = given.filter(|_| script.cert.is_none() && script.key.is_none());
+    let cert = script.cert.as_ref().or(given.map(|it| &it.cert));
+    let key = script.key.as_ref().or(given.map(|it| &it.key));
+    let password = script.password.as_deref();
+    let password = password.or(given.and_then(|it| it.password.as_deref()));
+    let identity = match (cert, key, &tls.cert_file, &tls.key_file) {
         (Some(cert), Some(key), ..) => Some((
             pem_certs(cert.as_bytes(), "`cert`")?,
-            pem_key(key.as_bytes(), "`key`")?,
+            pem_key(key.as_bytes(), password, "`key`")?,
         )),
         (None, None, Some(cert), Some(key)) => Some((
             read_pem_certs(&resolve_path(base_dir, cert))?,
-            read_pem_key(&resolve_path(base_dir, key))?,
+            read_pem_key(&resolve_path(base_dir, key), tls.key_password.as_deref())?,
         )),
         (None, None, None, None) => None,
         (Some(_), None, ..) | (None, Some(_), ..) => {

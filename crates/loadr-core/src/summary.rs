@@ -165,6 +165,22 @@ pub struct Summary {
     /// The statistics of each trend that `summary_trend_stats` asks for.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trend_stats: BTreeMap<String, Vec<(String, f64)>>,
+    /// Unit of the timings on the console.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_unit: Option<loadr_config::TimeUnit>,
+    /// The figures of each group and scenario.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<SummarySection>,
+}
+
+/// The figures of one group or scenario.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SummarySection {
+    /// `group` or `scenario`.
+    pub kind: String,
+    pub name: String,
+    pub metrics: Vec<MetricSummary>,
+    pub checks: Vec<CheckSummary>,
 }
 
 /// How `aborted` starts if the test ran to its end, but a script said that it failed.
@@ -224,26 +240,7 @@ impl Summary {
             .collect();
 
         // Check summaries from `checks` series tagged with `check`.
-        let mut checks: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-        for s in snapshot.series.iter().filter(|s| s.metric == "checks") {
-            let name = s
-                .tags
-                .get("check")
-                .cloned()
-                .unwrap_or_else(|| "unnamed".to_string());
-            let entry = checks.entry(name).or_insert((0, 0));
-            let passes = s.agg.sum as u64;
-            entry.0 += passes;
-            entry.1 += s.agg.count - passes;
-        }
-        let checks: Vec<CheckSummary> = checks
-            .into_iter()
-            .map(|(name, (passes, fails))| CheckSummary {
-                name,
-                passes,
-                fails,
-            })
-            .collect();
+        let checks = check_summaries(snapshot.series.iter());
 
         let thresholds_passed = thresholds.iter().all(|t| t.passed);
         let ended_ms = crate::metrics::now_millis();
@@ -262,6 +259,41 @@ impl Summary {
             snapshot,
             timeline,
             trend_stats,
+            time_unit: None,
+            sections: Vec::new(),
+        }
+    }
+
+    /// Add the figures of each group, and of each scenario if there are several.
+    pub fn add_sections(&mut self, agg: &mut Aggregator) {
+        for kind in ["group", "scenario"] {
+            let series = &self.snapshot.series;
+            let names = series.iter().filter_map(|s| s.tags.get(kind));
+            let names: std::collections::BTreeSet<_> = names.cloned().collect();
+            if kind == "scenario" && self.scenarios.len() < 2 {
+                continue;
+            }
+            for name in names {
+                if kind == "scenario" && !self.scenarios.contains(&name) {
+                    continue;
+                }
+                let tags = [(kind.to_string(), name.clone())];
+                let metrics = self.metrics.iter().filter_map(|m| {
+                    let (kind, values) = agg.aggregate_selector(&m.metric, &tags)?;
+                    Some(MetricSummary {
+                        metric: m.metric.clone(),
+                        kind,
+                        agg: values,
+                    })
+                });
+                let within = series.iter().filter(|s| s.tags.get(kind) == Some(&name));
+                self.sections.push(SummarySection {
+                    metrics: metrics.collect(),
+                    checks: check_summaries(within),
+                    kind: kind.to_string(),
+                    name,
+                });
+            }
         }
     }
 
@@ -343,7 +375,7 @@ impl Summary {
             "root_group": { "name": "", "path": "", "id": "", "groups": [], "checks": checks },
             "options": {
                 "summaryTrendStats": shown,
-                "summaryTimeUnit": "",
+                "summaryTimeUnit": self.time_unit.map_or("", |unit| unit.name()),
                 "noColor": false,
             },
             "state": {
@@ -374,10 +406,46 @@ impl Summary {
             out.push_str(&format!("  ! {what} {reason}\n\n"));
         }
 
+        self.render_metrics(
+            &self.metrics,
+            &self.checks,
+            Some(&self.trend_stats),
+            &mut out,
+        );
+        for section in &self.sections {
+            out.push_str(&format!("\n  {} {}\n\n", section.kind, section.name));
+            self.render_metrics(&section.metrics, &section.checks, None, &mut out);
+        }
+
+        if !self.thresholds.is_empty() {
+            out.push_str("\n  thresholds:\n");
+            for t in &self.thresholds {
+                let mark = if t.passed { "✓" } else { "✗" };
+                let observed = t
+                    .observed
+                    .map(|v| format!("{v:.2}"))
+                    .unwrap_or_else(|| "no samples".to_string());
+                out.push_str(&format!(
+                    "    {mark} {}: {} (observed: {})\n",
+                    t.metric, t.expression, observed
+                ));
+            }
+        }
+        out.push('\n');
+        out
+    }
+
+    fn render_metrics(
+        &self,
+        metrics: &[MetricSummary],
+        checks: &[CheckSummary],
+        trend_stats: Option<&BTreeMap<String, Vec<(String, f64)>>>,
+        out: &mut String,
+    ) {
         // Checks first.
-        if !self.checks.is_empty() {
-            let total_pass: u64 = self.checks.iter().map(|c| c.passes).sum();
-            let total_fail: u64 = self.checks.iter().map(|c| c.fails).sum();
+        if !checks.is_empty() {
+            let total_pass: u64 = checks.iter().map(|c| c.passes).sum();
+            let total_fail: u64 = checks.iter().map(|c| c.fails).sum();
             let pct = if total_pass + total_fail > 0 {
                 100.0 * total_pass as f64 / (total_pass + total_fail) as f64
             } else {
@@ -390,7 +458,7 @@ impl Summary {
                 total_pass,
                 total_fail
             ));
-            for c in &self.checks {
+            for c in checks {
                 let mark = if c.fails == 0 { "✓" } else { "✗" };
                 out.push_str(&format!(
                     "    {mark} {} ({} / {})\n",
@@ -402,7 +470,7 @@ impl Summary {
             out.push('\n');
         }
 
-        for m in &self.metrics {
+        for m in metrics {
             if m.metric == "checks" {
                 continue;
             }
@@ -411,8 +479,14 @@ impl Summary {
             let is_score = builtin
                 .iter()
                 .any(|(name, _, time)| *name == m.metric && !time);
-            let fmt = if is_score { number } else { fmt_ms };
-            let chosen = self.trend_stats.get(&m.metric);
+            let fmt = |v| {
+                if is_score {
+                    number(v)
+                } else {
+                    fmt_ms(v, self.time_unit)
+                }
+            };
+            let chosen = trend_stats.and_then(|stats| stats.get(&m.metric));
             let line = match m.kind {
                 MetricKind::Trend if chosen.is_some() => {
                     let stats = chosen.into_iter().flatten().map(|(stat, value)| {
@@ -452,23 +526,6 @@ impl Summary {
             };
             out.push_str(&format!("  {}{} {}\n", m.metric, dots(&m.metric), line));
         }
-
-        if !self.thresholds.is_empty() {
-            out.push_str("\n  thresholds:\n");
-            for t in &self.thresholds {
-                let mark = if t.passed { "✓" } else { "✗" };
-                let observed = t
-                    .observed
-                    .map(|v| format!("{v:.2}"))
-                    .unwrap_or_else(|| "no samples".to_string());
-                out.push_str(&format!(
-                    "    {mark} {}: {} (observed: {})\n",
-                    t.metric, t.expression, observed
-                ));
-            }
-        }
-        out.push('\n');
-        out
     }
 
     /// Render the run as a JUnit XML report.
@@ -596,9 +653,36 @@ fn dots(name: &str) -> String {
     format!("{}:", ".".repeat(width.max(2)))
 }
 
-fn fmt_ms(v: Option<f64>) -> String {
+/// Passes and fails of each check in `series`.
+fn check_summaries<'a>(
+    series: impl Iterator<Item = &'a crate::aggregate::SeriesSnapshot>,
+) -> Vec<CheckSummary> {
+    let mut checks: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for s in series.filter(|s| s.metric == "checks") {
+        let name = s.tags.get("check").cloned();
+        let name = name.unwrap_or_else(|| "unnamed".to_string());
+        let entry = checks.entry(name).or_insert((0, 0));
+        let passes = s.agg.sum as u64;
+        entry.0 += passes;
+        entry.1 += s.agg.count - passes;
+    }
+    let checks = checks.into_iter();
+    checks
+        .map(|(name, (passes, fails))| CheckSummary {
+            name,
+            passes,
+            fails,
+        })
+        .collect()
+}
+
+fn fmt_ms(v: Option<f64>, unit: Option<loadr_config::TimeUnit>) -> String {
+    use loadr_config::TimeUnit;
     match v {
         None => "-".to_string(),
+        Some(ms) if unit == Some(TimeUnit::S) => format!("{:.2}s", ms / 1000.0),
+        Some(ms) if unit == Some(TimeUnit::Ms) => format!("{ms:.2}ms"),
+        Some(ms) if unit == Some(TimeUnit::Us) => format!("{:.2}µs", ms * 1000.0),
         Some(ms) if ms >= 1000.0 => format!("{:.2}s", ms / 1000.0),
         Some(ms) if ms >= 1.0 => format!("{ms:.2}ms"),
         Some(ms) => format!("{:.0}µs", ms * 1000.0),

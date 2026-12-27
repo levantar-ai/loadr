@@ -794,6 +794,8 @@ mod tests {
             snapshot: Default::default(),
             timeline: vec![tp(0.0), tp(1.0), tp(2.0)],
             trend_stats: Default::default(),
+            time_unit: None,
+            sections: Vec::new(),
         };
         let series = vec![ObservedSeries {
             name: "system_cpu".into(),
@@ -1090,6 +1092,8 @@ mod tests {
             snapshot: Default::default(),
             timeline,
             trend_stats: Default::default(),
+            time_unit: None,
+            sections: Vec::new(),
         }
     }
 

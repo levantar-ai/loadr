@@ -84,6 +84,370 @@ fn library_script() {
     assert!(stdout.contains("✓ options (1 / 1)"), "{stdout}");
 }
 
+/// Run `script` with `args`: its exit code, and all that it printed.
+fn run(script: &str, dir: &Path, args: &[&str]) -> (Option<i32>, String) {
+    std::fs::write(dir.join("test.js"), script).expect("write script");
+    let output = Command::new(env!("CARGO_BIN_EXE_loadr"))
+        .current_dir(dir)
+        .args(["run", "test.js"])
+        .args(args)
+        .output()
+        .expect("run loadr");
+    let text = [output.stdout, output.stderr].concat();
+    (output.status.code(), String::from_utf8_lossy(&text).into())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_options() {
+    let server = loadr_testserver::HttpTestServer::spawn().await;
+    let server = server.expect("http");
+    let port = server
+        .base_url()
+        .rsplit_once(':')
+        .expect("port")
+        .1
+        .to_string();
+    let dir = tempfile::tempdir().expect("tmp");
+    let options = serde_json::json!({
+        "hosts": { "*.shop.test": "127.0.0.1" },
+        "blockHostnames": ["*.bad.shop.test"],
+        "blacklistIPs": ["127.0.0.8/29"],
+        "systemTags": ["url", "error_code", "status", "vu", "iter"],
+        "httpDebug": "headers",
+        "consoleOutput": "console.log",
+        "userAgent": "from the script",
+        "vus": 3,
+        "duration": "1m",
+    });
+    let script = format!(
+        r#"import http from 'loadr/http';
+        export const options = {options};
+        export default function () {{
+          const get = (url) => http.get(url, {{ headers: {{ Cookie: 'hidden' }} }});
+          console.log(get('http://a.shop.test:{port}/headers').status);
+          console.log(get('http://a.bad.shop.test:{port}/').error_code);
+          console.log(get('http://127.0.0.9:{port}/').error_code);
+        }}"#
+    );
+    let args = [
+        "--once",
+        "--user-agent",
+        "from the flag",
+        "--log-output=file=loadr.log",
+    ];
+    let args = [
+        &args[..],
+        &["--output", "json=out.json", "--summary-time-unit=us"],
+    ]
+    .concat();
+    let (code, text) = run(&script, dir.path(), &args);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("1 scenario(s)") && text.contains("iterations"),
+        "{text}"
+    );
+    let durations = text.lines().find(|line| line.contains("http_req_duration"));
+    assert!(
+        durations.is_some_and(|line| !line.contains("ms ")),
+        "{text}"
+    );
+
+    let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).expect(name);
+    let console = read("console.log");
+    let lines: Vec<_> = console
+        .lines()
+        .filter_map(|line| line.split("js: ").nth(1))
+        .collect();
+    assert_eq!(lines, ["200 vu=1", "1111 vu=1", "1110 vu=1"]);
+    let log = read("loadr.log");
+    assert!(
+        log.contains("user-agent: from the flag") && log.contains("cookie: ***"),
+        "{log}"
+    );
+    assert!(!log.contains("hidden") && !log.contains("js: 200"), "{log}");
+    let samples = read("out.json");
+    let requests: Vec<_> = samples
+        .lines()
+        .filter(|line| line.contains(r#""metric":"http_reqs""#) && line.contains(r#""point""#))
+        .collect();
+    assert!(requests[0].contains(r#""iter":"0""#) && requests[0].contains(r#""vu":"1""#));
+    assert!(requests[1].contains(r#""error_code":"1111""#), "{samples}");
+    assert!(
+        requests.iter().all(|line| !line.contains(r#""method""#)),
+        "{samples}"
+    );
+}
+
+#[test]
+fn run_options() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let script = r#"
+        import exec from 'loadr/execution';
+        import secrets from 'loadr/secrets';
+        import { group, check, sleep } from 'loadr';
+        export const options = {
+          setupTimeout: '200ms',
+          thresholds: { checks: ['rate>2'] },
+          scenarios: {
+            a: { executor: 'shared-iterations', iterations: 8, vus: 4 },
+            b: { executor: 'shared-iterations', exec: 'b' },
+          },
+        };
+        export function setup() { if (__ENV.SLOW) sleep(20); return 'setup'; }
+        export default async function (data) {
+          console.log(`#${exec.scenario.iterationInTest} ${data}`);
+          const [one, two] = [await secrets.get('ONE'), await (await secrets.source('mine')).get('TWO')];
+          console.log(`secret ${one} ${two.length}`);
+          group('pay', () => check(1, { inside: true }));
+        }
+        export function b() { console.log('in b'); }
+        export function teardown() { console.log('teardown'); }"#;
+    std::fs::write(
+        dir.path().join("a.env"),
+        "# mine
+ONE = first-secret
+",
+    )
+    .expect("write");
+    std::fs::write(dir.path().join("b.env"), "TWO=2=2").expect("write");
+    let secrets = ["--secrets", "a.env", "--secrets", "mine:b.env"];
+    let with = |args: &[&str]| run(script, dir.path(), &[&secrets[..], args].concat());
+
+    // One half, and only one of the scenarios.
+    let args = [
+        "--execution-segment=1/2:1",
+        "--scenario=a",
+        "--no-teardown",
+        "--no-thresholds",
+    ];
+    let (code, text) = with(&[&args[..], &["--summary-mode=full"]].concat());
+    assert_eq!(code, Some(0), "{text}");
+    for expected in [
+        "#1 setup",
+        "#3 setup",
+        "#5 setup",
+        "#7 setup",
+        "secret *** 3",
+        "group ::pay",
+    ] {
+        assert!(text.contains(expected), "no {expected}: {text}");
+    }
+    for unexpected in ["#0", "#2", "in b", "teardown", "first-secret"] {
+        assert!(!text.contains(unexpected), "{unexpected}: {text}");
+    }
+
+    let (code, text) = with(&["-i", "1", "--no-setup", "--summary-mode=disabled"]);
+    assert_eq!(code, Some(99), "the threshold: {text}");
+    assert!(
+        text.contains("#0 undefined") || text.contains("#0 null"),
+        "{text}"
+    );
+    assert!(
+        text.contains("teardown") && !text.contains("iterations."),
+        "{text}"
+    );
+
+    let started = std::time::Instant::now();
+    let (code, text) = with(&["-e", "SLOW=1"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("setup() failed") && text.contains("200ms"),
+        "{text}"
+    );
+    assert!(started.elapsed().as_secs() < 15);
+
+    std::fs::write(dir.path().join("wrong.env"), "a-secret").expect("write");
+    for (wrong, says) in [
+        (["--execution-segment", "2/1"], "is not a part"),
+        (["--scenario", "c"], "there is no scenario `c`"),
+        (["--secrets", "wrong.env"], "line 1 is not NAME=VALUE"),
+    ] {
+        let (code, text) = with(&wrong);
+        assert!(code == Some(1) && text.contains(says), "{text}");
+        assert!(!text.contains("a-secret"));
+    }
+}
+
+/// A server with a few commands of Redis. It wants a login if there is a
+/// `password`, and sends clients elsewhere if there is a `moved`.
+async fn redis_server(password: Option<&'static str>, moved: Option<String>) -> String {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let values = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (values, moved) = (values.clone(), moved.clone());
+            tokio::spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut welcome = password.is_none();
+                loop {
+                    let mut line = String::new();
+                    let mut args = Vec::new();
+                    if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    for _ in 0..line[1..].trim().parse().expect("count") {
+                        line.clear();
+                        stream.read_line(&mut line).await.expect("length");
+                        let length: usize = line[1..].trim().parse().expect("length");
+                        let mut arg = vec![0; length + 2];
+                        stream.read_exact(&mut arg).await.expect("argument");
+                        args.push(String::from_utf8_lossy(&arg[..length]).into_owned());
+                    }
+                    let args: Vec<_> = args.iter().map(String::as_str).collect();
+                    let answer = match args[..] {
+                        ["AUTH", "ann", given] if Some(given) == password => {
+                            welcome = true;
+                            "+OK\r\n".to_string()
+                        }
+                        _ if !welcome => "-NOAUTH log in first\r\n".to_string(),
+                        ["CLUSTER", "SLOTS"] => {
+                            let port = address.port();
+                            format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$0\r\n\r\n:{port}\r\n")
+                        }
+                        _ if moved.is_some() => {
+                            format!("-MOVED 1 {}\r\n", moved.as_deref().unwrap_or_default())
+                        }
+                        ["SET", key, value, ..] => {
+                            let mut values = values.lock().expect("values");
+                            values.insert(key.to_string(), value.to_string());
+                            "+OK\r\n".to_string()
+                        }
+                        ["GET", key] => match values.lock().expect("values").get(key) {
+                            Some(value) => format!("${}\r\n{value}\r\n", value.len()),
+                            None => "$-1\r\n".to_string(),
+                        },
+                        ["HGETALL", _] => "*2\r\n$1\r\na\r\n$1\r\n1\r\n".to_string(),
+                        ["EXPIRE", ..] => ":1\r\n".to_string(),
+                        ["SLOW"] => continue,
+                        _ => format!("-ERR no command {}\r\n", args[0]),
+                    };
+                    stream.write_all(answer.as_bytes()).await.expect("answer");
+                }
+            });
+        }
+    });
+    address.to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redis_script() {
+    let server = redis_server(Some("p@ss"), None).await;
+    let target = redis_server(None, None).await;
+    let other = redis_server(None, Some(target.clone())).await;
+    let (host, port) = server.rsplit_once(':').expect("port");
+    let script = format!(
+        r#"import redis from 'loadr/redis';
+        import {{ check }} from 'loadr';
+        export const options = {{ iterations: 4, vus: 2, thresholds: {{ checks: ['rate==1'] }} }};
+        const one = new redis.Client('redis://ann:p%40ss@{server}');
+        const socket = {{ host: '{host}', port: {port}, readTimeout: 200 }};
+        const two = new redis.Client({{ socket, username: 'ann', password: 'p@ss' }});
+        const cluster = new redis.Client({{ cluster: {{ nodes: ['redis://{other}'] }} }});
+        const error = (promise) => promise.then(() => 'none', (e) => e.message);
+        export default async function () {{
+          if (!__ITER) check(one.isConnected(), {{ 'not yet': (v) => v === false }});
+          const key = `key ${{__VU}}`;
+          const results = {{
+            set: [await one.set(key, 1.5, 60), 'OK'],
+            get: [await two.get(key), '1.5'],
+            missing: [await one.get('no'), null],
+            hash: [await one.hgetall('h'), {{ a: '1' }}],
+            flag: [await one.expire(key, 5), true],
+            all: [await Promise.all([1, 2, 3].map((n) => one.set(`${{key}} ${{n}}`, true))), ['OK', 'OK', 'OK']],
+            refused: [await error(one.incr('x')), 'ERR no command INCR'],
+            object: [/argument 2 of SET/.test(await error(one.set('x', {{}}))), true],
+            slow: [/no answer within 200ms/.test(await error(two.sendCommand('SLOW'))), true],
+            'slow disconnects': [two.isConnected(), false],
+            'moved set': [await cluster.set('k', 'v'), 'OK'],
+            'moved get': [await cluster.get('k'), 'v'],
+            connected: [one.isConnected(), true],
+          }};
+          for (const [name, [got, wanted]] of Object.entries(results)) {{
+            check(got, {{ [name]: (v) => JSON.stringify(v) === JSON.stringify(wanted) }});
+          }}
+        }}"#
+    );
+    let dir = tempfile::tempdir().expect("tmp");
+    let (code, text) = run(&script, dir.path(), &[]);
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("redis_req_duration"), "{text}");
+    let block = format!("--block-ip={host}");
+    let (code, text) = run(&script, dir.path(), &["--once", &block]);
+    assert!(code == Some(99) || text.contains("is blocked by"), "{text}");
+}
+
+#[test]
+fn yaml_tests_take_the_flags_too() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let plan = "
+scenarios:
+  only:
+    executor: constant-arrival-rate
+    rate: 5
+    duration: 1m
+    pre_allocated_vus: 2
+    flow:
+      - request: { url: 'http://127.0.0.8:1/' }
+";
+    std::fs::write(dir.path().join("plan.yaml"), plan).expect("write");
+    let output = Command::new(env!("CARGO_BIN_EXE_loadr"))
+        .current_dir(dir.path())
+        .args([
+            "run",
+            "plan.yaml",
+            "-i",
+            "3",
+            "-u",
+            "2",
+            "--block-ip",
+            "127.0.0.8",
+        ])
+        .args(["--tag", "team=a", "--output", "json=out.json"])
+        .output()
+        .expect("run loadr");
+    let text = String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).into_owned();
+    assert!(
+        text.contains("iterations....................: 3 "),
+        "{text}"
+    );
+    let samples = std::fs::read_to_string(dir.path().join("out.json")).expect("samples");
+    assert!(samples.contains(r#""team":"a""#), "{samples}");
+}
+
+#[test]
+fn a_config_file_is_below_the_script() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let config = r#"{ "vus": 9, "iterations": 9, "tags": { "team": "a" }, "throw": true }"#;
+    std::fs::write(dir.path().join("options.json"), config).expect("write");
+    let script = |options: &str| {
+        format!(
+            "import http from 'loadr/http'; export const options = {options};
+             export default function () {{
+               try {{ http.get('http://127.0.0.1:1/'); }} catch {{ console.log('thrown'); }}
+             }}"
+        )
+    };
+    let args = ["--config", "options.json", "--output", "json=out.json"];
+    let (_, text) = run(&script("{}"), dir.path(), &args);
+    assert_eq!(text.matches("thrown").count(), 9, "{text}");
+    let own = script("{ iterations: 2, vus: 1, throw: false, tags: { x: 1 } }");
+    let (_, text) = run(&own, dir.path(), &args);
+    assert_eq!(text.matches("thrown").count(), 0, "{text}");
+    let samples = std::fs::read_to_string(dir.path().join("out.json")).expect("samples");
+    let iterations = samples
+        .lines()
+        .filter(|line| line.contains(r#""metric":"iterations""#));
+    let iterations: Vec<_> = iterations
+        .filter(|line| line.contains(r#""point""#))
+        .collect();
+    assert_eq!(iterations.len(), 2, "{samples}");
+    assert!(iterations[0].contains(r#""team":"a""#) && iterations[0].contains(r#""x":"1""#));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn script_options_take_effect() {
     let server = loadr_testserver::HttpTestServer::spawn()

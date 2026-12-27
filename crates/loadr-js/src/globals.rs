@@ -614,7 +614,7 @@ pub(crate) fn b64_decode_bytes(data: &str, variant: Option<&str>) -> Result<Vec<
 
 fn b64_engine(variant: Option<&str>) -> Result<&'static base64::engine::GeneralPurpose, String> {
     match variant {
-        // "s" is k6's "return a string" format flag; we always return strings.
+        // "s" asks for a string, which is what this always returns.
         None | Some("std") | Some("s") => Ok(&STANDARD),
         Some("rawstd") => Ok(&STANDARD_NO_PAD),
         Some("url") => Ok(&URL_SAFE),

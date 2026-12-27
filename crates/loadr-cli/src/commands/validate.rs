@@ -33,7 +33,8 @@ pub fn execute(args: ValidateArgs) -> anyhow::Result<i32> {
         opts.deny_errors = false;
 
         let loaded = if crate::script_test::is_script(file) {
-            crate::script_test::load(file, None, None, &opts).map(|(loaded, _)| loaded)
+            crate::script_test::load(file, Default::default(), Default::default(), &opts)
+                .map(|test| test.loaded)
         } else {
             loadr_config::load_file(file, &opts).map_err(anyhow::Error::from)
         };

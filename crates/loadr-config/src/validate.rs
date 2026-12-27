@@ -51,6 +51,8 @@ pub const BUILTIN_METRICS: &[&str] = &[
     "tcp_req_duration",
     "udp_reqs",
     "udp_req_duration",
+    "redis_reqs",
+    "redis_req_duration",
     "graphql_reqs",
     "graphql_req_duration",
     "browser_web_vital_ttfb",

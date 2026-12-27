@@ -57,7 +57,7 @@ edition = "2021"
 license-file = "LICENSE"
 repository = "https://loadr.io"
 homepage = "https://loadr.io"
-rust-version = "1.85"
+rust-version = "1.87"
 
 [workspace.dependencies]
 # Internal crates carry an explicit version so they can be published to

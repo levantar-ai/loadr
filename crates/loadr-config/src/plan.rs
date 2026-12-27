@@ -156,6 +156,10 @@ pub struct HttpDefaults {
     /// HTTP/HTTPS proxy URL, e.g. `http://proxy.internal:3128`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    /// Without a `proxy`, use those in the environment: `HTTP_PROXY`, `HTTPS_PROXY`
+    /// and `NO_PROXY`. Tests that are scripts do.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub proxy_from_env: bool,
     /// TLS settings (custom CAs, client certificates, verification).
     #[serde(default)]
     pub tls: TlsConfig,
@@ -271,6 +275,7 @@ impl Default for HttpDefaults {
             compression: true,
             keep_alive: true,
             proxy: None,
+            proxy_from_env: false,
             tls: TlsConfig::default(),
             cookies: true,
             cache: false,

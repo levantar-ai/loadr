@@ -2909,12 +2909,7 @@ impl ScriptHost for HostBridge<'_> {
     }
 
     fn log(&mut self, level: ScriptLogLevel, message: &str) {
-        let mut message = std::borrow::Cow::from(message);
-        for secret in self.vu.run.secrets.values() {
-            if !secret.is_empty() && message.contains(secret.as_str()) {
-                message = message.replace(secret.as_str(), "***").into();
-            }
-        }
+        let message = self.vu.run.redact(message);
         match level {
             ScriptLogLevel::Debug => {
                 tracing::debug!(target: "loadr::js", vu = self.vu.vu_id, "{message}")

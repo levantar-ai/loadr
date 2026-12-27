@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use http::header::{
     HeaderName, HeaderValue, ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, COOKIE,
-    HOST, SET_COOKIE, USER_AGENT,
+    HOST, PROXY_AUTHORIZATION, SET_COOKIE, USER_AGENT,
 };
 use http_body_util::BodyExt as _;
 use hyper::body::{Body, Frame, SizeHint};
@@ -30,6 +30,7 @@ use tokio::runtime::RuntimeFlavor;
 use url::Url;
 
 use crate::net::{host_port, ms_since, IoStream, Network};
+use crate::proxy::Proxies;
 use crate::tls::Tls;
 
 /// Default User-Agent header.
@@ -229,7 +230,7 @@ pub struct HttpHandler {
     version: HttpVersionPref,
     compression: bool,
     keep_alive: bool,
-    proxy: Option<Url>,
+    proxies: Proxies,
     tls: Tls,
     server_name: Option<String>,
     /// Drop response bodies after reading (keep byte counts).
@@ -255,17 +256,11 @@ impl HttpHandler {
             HttpVersionPref::Http2 | HttpVersionPref::Http2PriorKnowledge => &[b"h2"],
         };
         let tls = Tls::new(&defaults.tls, base_dir, alpn)?;
-        let proxy = match &defaults.proxy {
-            Some(p) => Some(Url::parse(p).map_err(|e| {
-                ProtocolError::InvalidRequest(format!("invalid proxy url `{p}`: {e}"))
-            })?),
-            None => None,
-        };
         Ok(HttpHandler {
             version: defaults.version,
             compression: defaults.compression,
             keep_alive: defaults.keep_alive,
-            proxy,
+            proxies: Proxies::new(defaults, |name| std::env::var(name).ok())?,
             tls,
             server_name: defaults.tls.server_name.clone(),
             discard_bodies: defaults.discard_response_bodies,
@@ -288,18 +283,23 @@ impl HttpHandler {
     ) -> Result<(PooledSender, Arc<str>), String> {
         let https = url.scheme() == "https";
         let (target_host, target_port) = host_port(url)?;
-        let via_proxy = self.proxy.is_some();
+        let proxy = self.proxies.of(url);
+        let via_proxy = proxy.is_some();
 
         // Where to dial: the proxy when configured, otherwise the target.
-        let dial_url = match &self.proxy {
-            Some(p) => p.clone(),
-            None => url.clone(),
-        };
-        let (mut tcp, addr) = self.network.dial(&dial_url, user, timings).await?;
+        if via_proxy {
+            // The proxy does not know what is off limits.
+            self.network.check(url, user).await?;
+        }
+        let (mut tcp, addr) = self
+            .network
+            .dial(proxy.unwrap_or(url), user, timings)
+            .await?;
 
-        if via_proxy && https {
+        if let Some(proxy) = proxy.filter(|_| https) {
             let start = Instant::now();
-            proxy_tunnel(&mut tcp, &target_host, target_port).await?;
+            let login = crate::proxy::login(proxy);
+            proxy_tunnel(&mut tcp, &target_host, target_port, login).await?;
             timings.connect_ms += ms_since(start);
         }
 
@@ -370,7 +370,8 @@ impl HttpHandler {
         body: Bytes,
         h2: bool,
     ) -> Result<BuiltRequest, ProtocolError> {
-        let absolute_form = h2 || (self.proxy.is_some() && url.scheme() == "http");
+        let proxy = self.proxies.of(url).filter(|_| url.scheme() == "http");
+        let absolute_form = h2 || proxy.is_some();
         let uri: http::Uri = if absolute_form {
             url.as_str()
                 .parse()
@@ -403,6 +404,11 @@ impl HttpHandler {
             headers.append(name, value);
         }
 
+        let login = proxy.and_then(crate::proxy::login);
+        let login = login.filter(|_| !headers.contains_key(PROXY_AUTHORIZATION));
+        if let Some(Ok(login)) = login.map(HeaderValue::try_from) {
+            headers.insert(PROXY_AUTHORIZATION, login);
+        }
         if !h2 && !headers.contains_key(HOST) {
             let host = host_header_value(url);
             headers.insert(
@@ -451,13 +457,9 @@ impl HttpHandler {
         if let Some(body) = logged {
             let pairs = headers.iter();
             let pairs = pairs.map(|(k, v)| (k.as_str(), String::from_utf8_lossy(v.as_bytes())));
-            tracing::info!(
-                target: "loadr::http_debug",
-                "→ {method} {}\n{}\n{}",
-                without_login(url),
-                debug_headers(pairs),
-                body
-            );
+            let (url, headers) = (without_login(url), debug_headers(pairs));
+            let text = format!("→ {method} {url}\n{headers}\n{body}");
+            tracing::info!(target: "loadr::http_debug", "{}", ctx.run.redact(&text));
         }
 
         let bytes_sent = approx_request_size(method, url, headers, body_len);
@@ -629,14 +631,13 @@ impl HttpHandler {
             .collect();
 
         if let Some(full) = self.http_debug {
-            tracing::info!(
-                target: "loadr::http_debug",
-                "← {} {}\n{}\n{}",
-                parts.status.as_u16(),
-                without_login(url),
-                debug_headers(headers.iter().map(|(k, v)| (k.as_str(), v.into()))),
+            let (status, url) = (parts.status.as_u16(), without_login(url));
+            let headers = debug_headers(headers.iter().map(|(k, v)| (k.as_str(), v.into())));
+            let text = format!(
+                "← {status} {url}\n{headers}\n{}",
                 debug_body(&body_bytes, full)
             );
+            tracing::info!(target: "loadr::http_debug", "{}", ctx.run.redact(&text));
         }
 
         // Discard the body if requested (keeps byte counts; extraction sees nothing).
@@ -901,17 +902,8 @@ fn make_traceparent(seed: &mut u64) -> String {
 fn debug_headers<'a>(
     headers: impl Iterator<Item = (&'a str, std::borrow::Cow<'a, str>)>,
 ) -> String {
-    const SECRET: [&str; 6] = [
-        "authorization",
-        "cookie",
-        "proxy-authorization",
-        "set-cookie",
-        "x-amz-security-token",
-        "x-api-key",
-    ];
     let line = |(name, value): (&str, std::borrow::Cow<str>)| {
-        let secret = SECRET.contains(&name.to_ascii_lowercase().as_str());
-        let value = if secret { "***" } else { &value };
+        let value = if is_secret(name) { "***" } else { &value };
         format!("{name}: {value}")
     };
     headers.map(line).collect::<Vec<_>>().join("\n")
@@ -925,8 +917,35 @@ fn debug_body(body: &[u8], full: bool) -> String {
     }
 }
 
+/// Whether the header or query parameter `name` sounds like a login.
+fn is_secret(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let words = [
+        "auth",
+        "cookie",
+        "token",
+        "secret",
+        "key",
+        "passw",
+        "session",
+        "signature",
+        "credential",
+    ];
+    words.iter().any(|word| name.contains(word))
+}
+
 fn without_login(url: &Url) -> Url {
     let mut url = url.clone();
+    if url.query_pairs().any(|(name, _)| is_secret(&name)) {
+        let pairs: Vec<_> = url
+            .query_pairs()
+            .map(|(name, value)| match is_secret(&name) {
+                true => (name.into_owned(), "***".to_string()),
+                false => (name.into_owned(), value.into_owned()),
+            })
+            .collect();
+        url.query_pairs_mut().clear().extend_pairs(pairs);
+    }
     if !url.username().is_empty() || url.password().is_some() {
         let _ = url.set_username("***");
         let _ = url.set_password(None);
@@ -1051,8 +1070,15 @@ fn decompress(encoding: &str, data: &[u8]) -> Result<Option<Vec<u8>>, String> {
 }
 
 /// Send an HTTP CONNECT request over `tcp` and wait for a 2xx response.
-async fn proxy_tunnel(tcp: &mut TcpStream, host: &str, port: u16) -> Result<(), String> {
-    let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+async fn proxy_tunnel(
+    tcp: &mut TcpStream,
+    host: &str,
+    port: u16,
+    login: Option<String>,
+) -> Result<(), String> {
+    let login = login.map(|login| format!("Proxy-Authorization: {login}\r\n"));
+    let login = login.unwrap_or_default();
+    let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n{login}\r\n");
     tcp.write_all(req.as_bytes())
         .await
         .map_err(|e| format!("proxy CONNECT write failed: {e}"))?;

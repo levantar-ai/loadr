@@ -3,6 +3,7 @@
 
 use std::fs::File;
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -42,15 +43,15 @@ struct Loki {
     thread: std::thread::JoinHandle<()>,
 }
 
-fn open(path: &str) -> anyhow::Result<Mutex<File>> {
+fn open(path: &Path) -> anyhow::Result<Mutex<File>> {
     let file = File::options().create(true).append(true).open(path);
     Ok(Mutex::new(file.with_context(|| {
-        format!("cannot open the log file {path}")
+        format!("cannot open the log file {}", path.display())
     })?))
 }
 
 /// From now on, write what scripts print to `path`.
-pub fn console_to(path: &str) -> anyhow::Result<()> {
+pub fn console_to(path: &Path) -> anyhow::Result<()> {
     let _ = CONSOLE.set(open(path)?);
     Ok(())
 }
@@ -80,16 +81,17 @@ pub fn init(filter: &str, output: &str, format: LogFormat, color: bool) -> anyho
         "stderr" => Output::Stderr,
         "stdout" => Output::Stdout,
         "none" => Output::None,
-        "file" => Output::File(open(match target {
+        "file" => Output::File(open(Path::new(match target {
             "" => "loadr.log",
             path => path,
-        })?),
+        }))?),
         "loki" => {
             let url = match target {
                 "" => "http://127.0.0.1:3100/loki/api/v1/push",
                 url => url,
             };
-            url::Url::parse(url).with_context(|| format!("--log-output: {url}"))?;
+            // Without the URL, which can hold a login.
+            url::Url::parse(url).context("--log-output: the address of Loki")?;
             let (send, lines) = mpsc::channel();
             let url = url.to_string();
             let thread = std::thread::Builder::new().name("loki".to_string());
@@ -182,7 +184,9 @@ fn push(
             runtime.block_on(async { tokio::time::timeout(Duration::from_secs(5), sending).await });
         if let (false, Ok(Err(e))) = (told, sent) {
             // Not a log line, which would come back here.
-            eprintln!("cannot send logs to {url}: {e:#}");
+            let host = url::Url::parse(url).ok();
+            let host = host.as_ref().and_then(url::Url::host_str);
+            eprintln!("cannot send logs to {}: {e:#}", host.unwrap_or_default());
             told = true;
         }
     }

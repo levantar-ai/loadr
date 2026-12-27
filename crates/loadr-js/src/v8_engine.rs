@@ -758,6 +758,7 @@ static NODE_BUNDLE: LazyLock<Source> =
 static HTML_BUNDLE: LazyLock<Source> =
     LazyLock::new(|| Source::new(include_str!("vendor/html.js")));
 static STDLIB: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("stdlib.js")));
+static DEVICES: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("vendor/devices.js")));
 static BROWSER: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("browser.js")));
 static STREAMS: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("streams.js")));
 static WEBCRYPTO: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("webcrypto.js")));
@@ -1566,6 +1567,7 @@ fn native<'s>(
                 "html" => &HTML_BUNDLE,
                 "stdlib" => &STDLIB,
                 "browser" => &BROWSER,
+                "devices" => &DEVICES,
                 "webcrypto" => &WEBCRYPTO,
                 "streams" => &STREAMS,
                 _ => return Err(Thrown::Error(format!("unknown bundle {name}"))),

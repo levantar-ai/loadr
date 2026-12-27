@@ -23,7 +23,7 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> IoStream for T {}
 /// How to reach the hosts that a test names: overrides, DNS, what is off limits
 /// and which address of this machine to use.
 #[derive(Default)]
-pub(crate) struct Network {
+pub struct Network {
     /// Pattern and address, the most specific pattern first.
     hosts: Vec<(String, String)>,
     block_hosts: Vec<String>,
@@ -97,7 +97,7 @@ pub(crate) fn covers(pattern: &str, host: &str) -> bool {
 }
 
 impl Network {
-    pub(crate) fn new(defaults: &HttpDefaults) -> Result<Self, ProtocolError> {
+    pub fn new(defaults: &HttpDefaults) -> Result<Self, ProtocolError> {
         let invalid = |what: &str, text: &str| {
             ProtocolError::InvalidRequest(format!("`{text}` in `{what}` is not valid"))
         };
@@ -180,9 +180,7 @@ impl Network {
             url::Host::Ipv4(ip) => ip.to_string(),
             url::Host::Ipv6(ip) => ip.to_string(),
         };
-        if let Some(pattern) = self.block_hosts.iter().find(|p| covers(p, &name)) {
-            return Err(format!("the hostname {name} is blocked by `{pattern}`"));
-        }
+        self.check_name(&name)?;
 
         let named = format!("{name}:{port}");
         let mut hosts = self.hosts.iter();
@@ -292,8 +290,45 @@ impl Network {
         Ok(vec![with_port(*chosen)])
     }
 
+    fn check_name(&self, name: &str) -> Result<(), String> {
+        match self.block_hosts.iter().find(|p| covers(p, name)) {
+            Some(pattern) => Err(format!("the hostname {name} is blocked by `{pattern}`")),
+            None => Ok(()),
+        }
+    }
+
+    /// The hosts to replace and to block, for Chrome's `--host-resolver-rules`.
+    pub fn resolver_rules(&self) -> String {
+        let blocked = self.block_hosts.iter();
+        let blocked = blocked.map(|host| format!("MAP {host} ^NOTFOUND"));
+        let mapped = self.hosts.iter();
+        let mapped = mapped.map(|(host, address)| format!("MAP {host} {address}"));
+        blocked.chain(mapped).collect::<Vec<_>>().join(", ")
+    }
+
+    /// Whether [`Network::check`] can say no.
+    pub fn blocks(&self) -> bool {
+        !self.block_ips.is_empty() || !self.block_hosts.is_empty()
+    }
+
+    /// Whether the test may use the host of `url`, for when a proxy or Chrome connects
+    /// to it. With `block_ips`, that takes a name which this machine can look up too.
+    pub async fn check(&self, url: &url::Url, user: u64) -> Result<(), String> {
+        let host = url
+            .host()
+            .ok_or_else(|| "the address has no host".to_string())?;
+        if self.block_ips.is_empty() {
+            let name = host.to_string().to_ascii_lowercase();
+            return self.check_name(name.trim_end_matches('.'));
+        }
+        let (_, port) = host_port(url)?;
+        let mut timings = Timings::default();
+        let found = self.resolve(&host, port, user, &mut timings).await;
+        found.map(|_| ())
+    }
+
     /// Connect to the host of `url`, recording how long each part takes.
-    pub(crate) async fn dial(
+    pub async fn dial(
         &self,
         url: &url::Url,
         user: u64,

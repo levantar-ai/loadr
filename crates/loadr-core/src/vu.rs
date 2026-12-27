@@ -50,7 +50,7 @@ impl Extensions {
 pub struct RunContext {
     /// Resolved `variables:` (env-interpolated at startup).
     pub variables: serde_json::Map<String, serde_json::Value>,
-    /// Resolved secrets (values are redacted from logs/reports).
+    /// Resolved secrets, see [`RunContext::redact`].
     pub secrets: HashMap<String, String>,
     /// Captured process environment.
     pub env: HashMap<String, String>,
@@ -63,6 +63,19 @@ pub struct RunContext {
     /// When the test's clock started: once every VU had loaded its script.
     pub started: parking_lot::RwLock<std::time::Instant>,
     pub counts: RunCounts,
+}
+
+impl RunContext {
+    /// `text` for a log, without the test's secrets.
+    pub fn redact<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        let mut text = std::borrow::Cow::from(text);
+        for secret in self.secrets.values() {
+            if !secret.is_empty() && text.contains(secret.as_str()) {
+                text = text.replace(secret.as_str(), "***").into();
+            }
+        }
+        text
+    }
 }
 
 /// How far the run is, for scripts that ask.

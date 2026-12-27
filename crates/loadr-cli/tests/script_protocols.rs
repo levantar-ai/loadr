@@ -114,7 +114,6 @@ async fn network_options() {
         "blacklistIPs": ["127.0.0.8/29"],
         "systemTags": ["url", "error_code", "status", "vu", "iter"],
         "httpDebug": "headers",
-        "consoleOutput": "console.log",
         "userAgent": "from the script",
         "vus": 3,
         "duration": "1m",
@@ -124,7 +123,7 @@ async fn network_options() {
         export const options = {options};
         export default function () {{
           const get = (url) => http.get(url, {{ headers: {{ Cookie: 'hidden' }} }});
-          console.log(get('http://a.shop.test:{port}/headers').status);
+          console.log(get('http://a.shop.test:{port}/headers?api_key=hidden&q=my-secret').status);
           console.log(get('http://a.bad.shop.test:{port}/').error_code);
           console.log(get('http://127.0.0.9:{port}/').error_code);
         }}"#
@@ -135,12 +134,14 @@ async fn network_options() {
         "from the flag",
         "--log-output=file=loadr.log",
     ];
-    let args = [
-        &args[..],
-        &["--output", "json=out.json", "--summary-time-unit=us"],
-    ]
-    .concat();
-    let (code, text) = run(&script, dir.path(), &args);
+    let more = [
+        "--output=json=out.json",
+        "--summary-time-unit=us",
+        "--console-output=console.log",
+        "--secrets=mine.env",
+    ];
+    std::fs::write(dir.path().join("mine.env"), "MINE=my-secret").expect("write");
+    let (code, text) = run(&script, dir.path(), &[&args[..], &more].concat());
     assert_eq!(code, Some(0), "{text}");
     assert!(
         text.contains("1 scenario(s)") && text.contains("iterations"),
@@ -165,6 +166,7 @@ async fn network_options() {
         "{log}"
     );
     assert!(!log.contains("hidden") && !log.contains("js: 200"), "{log}");
+    assert!(log.contains("q=***") && !log.contains("my-secret"), "{log}");
     let samples = read("out.json");
     let requests: Vec<_> = samples
         .lines()
@@ -176,6 +178,55 @@ async fn network_options() {
         requests.iter().all(|line| !line.contains(r#""method""#)),
         "{samples}"
     );
+}
+
+/// A proxy connects wherever it is told, so what is blocked must not reach it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn blocked_hosts_behind_a_proxy() {
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await;
+    let proxy = proxy.expect("bind");
+    let address = proxy.local_addr().expect("address");
+    let dir = tempfile::tempdir().expect("tmp");
+    let script = "import http from 'loadr/http';
+        export default function () {
+          for (const url of ['http://a.bad.test/', 'https://a.bad.test/', 'http://10.1.2.3/']) {
+            console.log(http.get(url, { timeout: '2s' }).error_code);
+          }
+        }";
+    std::fs::write(dir.path().join("test.js"), script).expect("write");
+    let output = Command::new(env!("CARGO_BIN_EXE_loadr"))
+        .current_dir(dir.path())
+        .env("HTTP_PROXY", address.to_string())
+        .env("HTTPS_PROXY", address.to_string())
+        .args(["run", "--once", "test.js"])
+        .args(["--block-host=*.bad.test", "--block-ip=10.0.0.0/8"])
+        .output()
+        .expect("run loadr");
+    let text = String::from_utf8_lossy(&output.stderr);
+    let codes: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.split("js: ").nth(1))
+        .collect();
+    assert_eq!(codes, ["1111 vu=1", "1111 vu=1", "1110 vu=1"], "{text}");
+}
+
+#[test]
+fn scripts_choose_only_logs_of_their_own() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let script = |path: &str| {
+        format!("export const options = {{ consoleOutput: '{path}' }}; export default () => console.log('hello');")
+    };
+    for refused in ["../escaped.log", ".bashrc", "test.js", ".git/a.log"] {
+        let (code, text) = run(&script(refused), dir.path(), &["--once"]);
+        assert!(
+            code == Some(1) && text.contains("consoleOutput"),
+            "{refused}: {text}"
+        );
+    }
+    let (code, text) = run(&script("mine.log"), dir.path(), &["--once"]);
+    assert_eq!(code, Some(0), "{text}");
+    let log = std::fs::read_to_string(dir.path().join("mine.log")).expect("log");
+    assert!(log.contains("hello"), "{log}");
 }
 
 #[test]
@@ -474,9 +525,8 @@ async fn script_options_take_effect() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "count,p(99.9)\n");
 }
 
-/// Pages in scripts need Linux or macOS. Like the tests of `loadr-browser`, these fail
-/// where Chrome does not start.
-#[cfg(unix)]
+/// Like the tests of `loadr-browser`, these fail where Chrome does not start.
+#[cfg(not(target_os = "macos"))]
 mod browser {
     use std::sync::{Arc, Mutex};
 
@@ -540,6 +590,72 @@ mod browser {
         passes(script, dir.path(), &["-e", &site, "-e", &other]);
         assert!(logins.lock().expect("lock").len() >= 2, "page and image");
         assert_eq!(*leaked.lock().expect("lock"), Vec::<String>::new());
+    }
+
+    /// A site which is also a proxy.
+    async fn spawn_site() -> u16 {
+        const PAGE: &str = "<body style='margin:0'><div id=near style='height:100px'
+            ondblclick=\"document.title = 'double'\">a</div><div style='height:3000px'></div>
+            <div id=far>b</div><iframe id=framed src='/page'></iframe><script>
+            new Worker('worker.js'); fetch('/post', { method: 'POST', body: 'héllo' })</script>";
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let mut request = vec![0; 8192];
+                let read = tcp.read(&mut request).await.unwrap_or_default();
+                let request = String::from_utf8_lossy(&request[..read]).to_string();
+                let path = request.split(' ').nth(1).unwrap_or_default();
+                let login = request
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Authorization: "));
+                let html = "200 OK\r\nContent-Type: text/html";
+                let (head, body) = match (path, login) {
+                    ("/", _) => (
+                        "200 OK\r\nContent-Type: text/html;charset=utf-8\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2",
+                        PAGE,
+                    ),
+                    ("/worker.js", _) => (
+                        "200 OK\r\nContent-Type: text/javascript",
+                        "setInterval(() => {}, 1000)",
+                    ),
+                    ("/login", None) => (
+                        "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"",
+                        "",
+                    ),
+                    ("/login", Some(login)) => (html, login),
+                    (path, _) if path.starts_with("http://") => (html, "by proxy"),
+                    _ => (html, "direct"),
+                };
+                let length = body.len();
+                let answer = format!(
+                    "HTTP/1.1 {head}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                );
+                let _ = tcp.write_all(answer.as_bytes()).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_network_script() {
+        let port = spawn_site().await;
+        let dir = tempfile::tempdir().expect("tmp");
+        let site = format!("SITE=http://127.0.0.1:{port}");
+        let other = format!("OTHER=http://127.0.0.3:{port}");
+        let args = [
+            "--block-host=ads.test",
+            "--block-ip=127.0.0.3/32",
+            "--config=hosts.json",
+            "-e",
+            &site,
+            "-e",
+            &other,
+        ];
+        let hosts = r#"{ "hosts": { "shop.test": "127.0.0.1" } }"#;
+        std::fs::write(dir.path().join("hosts.json"), hosts).expect("write");
+        let script = include_str!("scripts/browser_network.js");
+        passes(script, dir.path(), &args);
     }
 
     #[test]

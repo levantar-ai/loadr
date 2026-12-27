@@ -233,16 +233,25 @@ const PROJECT_FILES: [&str; 14] = [
     "agents.md",
 ];
 
-/// Write a file for a script. Scripts may contain downloaded code, so it must land
-/// in one of `roots` (`path` is relative to the first), and never on a symlink, in
-/// something hidden such as `.git` or `.bashrc`, or on a file whose name does not
-/// end in one of `kinds`: source code and project files run or steer other tools.
+/// Write a file for a script, see [`output_file`].
 pub fn write_file(
     path: &str,
     content: &[u8],
     roots: [&std::path::Path; 2],
     kinds: &[&str],
 ) -> Result<(), String> {
+    std::fs::write(output_file(path, roots, kinds)?, content).map_err(|e| e.to_string())
+}
+
+/// Where a script may write what it calls `path`. Scripts may contain downloaded code,
+/// so it must land in one of `roots` (`path` is relative to the first), and never on a
+/// symlink, in something hidden such as `.git` or `.bashrc`, or on a file whose name does
+/// not end in one of `kinds`: source code and project files run or steer other tools.
+pub fn output_file(
+    path: &str,
+    roots: [&std::path::Path; 2],
+    kinds: &[&str],
+) -> Result<std::path::PathBuf, String> {
     let target = roots[0].join(path);
     let name = target.file_name().ok_or("it is not a file name")?;
     let dir = target.parent().unwrap_or(roots[0]).canonicalize();
@@ -267,7 +276,7 @@ pub fn write_file(
     if target.is_symlink() {
         return Err("it is a symbolic link".into());
     }
-    std::fs::write(&target, content).map_err(|e| e.to_string())
+    Ok(target)
 }
 
 /// Read a file for `open(path)`.

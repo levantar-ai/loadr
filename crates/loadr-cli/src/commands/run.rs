@@ -437,8 +437,13 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         std::env::set_var("LOADR_HTTP_DEBUG", what);
     }
     let console = options.get("consoleOutput").and_then(Value::as_str);
-    if let Some(path) = args.console_output.as_deref().or(console) {
-        crate::logging::console_to(path)?;
+    if let Some(path) = &args.console_output {
+        crate::logging::console_to(path.as_ref())?;
+    } else if let Some(path) = console.filter(|path| !path.is_empty()) {
+        let roots = [Path::new("."), &loaded.base_dir];
+        let path = loadr_core::script::output_file(path, roots, &[".log", ".txt"])
+            .map_err(|problem| anyhow::anyhow!("consoleOutput: cannot write {path}: {problem}"))?;
+        crate::logging::console_to(&path)?;
     }
     if args.load.no_thresholds || asked("noThresholds") {
         plan.thresholds.clear();

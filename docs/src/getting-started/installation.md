@@ -22,7 +22,7 @@ you can verify with `gh attestation verify`.
 cargo install --git https://github.com/levantar-ai/loadr loadr-cli
 ```
 
-Rust 1.85+ is required. There are **no system dependencies** — protobuf
+Rust 1.87+ is required. There are **no system dependencies** — protobuf
 compilation happens in-process (protox), TLS is rustls, and the JS engines
 (QuickJS and V8) are compiled in.
 

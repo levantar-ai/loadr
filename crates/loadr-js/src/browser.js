@@ -270,6 +270,14 @@ const pageLibrary = () => {
       throw new Error("inputValue(): not an input, textarea or select");
     },
     is: (el, state) => states[state](el),
+    inViewport: (el, least) =>
+      new Promise((done) => {
+        const observer = new IntersectionObserver(([{ intersectionRatio: ratio }]) => {
+          observer.disconnect();
+          done(ratio > 0 && ratio > least - 1e-9);
+        });
+        observer.observe(el);
+      }),
   };
 
   const changed = (el) => {
@@ -367,7 +375,7 @@ const pageLibrary = () => {
     find,
     async read(root, steps, options, reader, argument) {
       const el = await find(root, steps, options);
-      return typeof el === "string" ? { lacks: el } : { value: readers[reader](el, argument) };
+      return typeof el === "string" ? { lacks: el } : { value: await readers[reader](el, argument) };
     },
     // Without waiting.
     test(root, steps, strict, state) {
@@ -654,6 +662,9 @@ class Mouse {
   async dblclick(x, y, options) {
     await this.click(x, y, { ...options, clickCount: 2 });
   }
+  async dblClick(x, y, options) {
+    await this.dblclick(x, y, options);
+  }
   async wheel(deltaX, deltaY) {
     await this.#send("mouseWheel", { deltaX, deltaY });
   }
@@ -908,6 +919,10 @@ class Locator {
   }
   async isHidden() {
     return this.#test("hidden");
+  }
+  // `ratio`: how much of it must be, from 0, for any part, to 1.
+  async isInViewport({ ratio = 0, ...options } = {}) {
+    return this.#read("isInViewport()", "inViewport", ratio, options);
   }
   async isEnabled(options) {
     return this.#read("isEnabled()", "is", "enabled", options);
@@ -1237,6 +1252,14 @@ class Frame {
   isDetached() {
     return this.detached;
   }
+  async frameElement() {
+    if (!this.parent) throw new Error("frameElement(): the main frame is not in an element");
+    for (const el of await this.parent.elements(undefined, parseSelector("iframe, frame"))) {
+      if ((await this.#page.frameOf(el)) === this) return el;
+      quietly(el.dispose());
+    }
+    throw new Error("frameElement(): the frame has left the page");
+  }
   async evaluate(fn, ...args) {
     return this.run(fn, args);
   }
@@ -1361,13 +1384,40 @@ const ON_FRAME = [
 // ----- network ----------------------------------------------------------------------------------
 const lowerCase = (headers) =>
   Object.fromEntries(Object.entries(headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]));
+// Chrome puts the values of headers with the same name on lines of their own.
+const headerList = (headers) =>
+  Object.entries(headers).flatMap(([name, values]) =>
+    values.split("\n").map((value) => ({ name, value }))
+  );
+const headerBytes = (firstLine, headers) =>
+  headerList(headers).reduce(
+    (sum, { name, value }) => sum + name.length + value.length + 4,
+    firstLine.length + 4
+  );
 
+// Chrome says in events of their own what really went over the network. `wire` has those
+// of a request and of its redirects, and `hop` is the place in them.
 class Request {
-  constructor(page, event) {
-    Object.defineProperties(this, { page: { value: page }, event: { value: event } });
+  constructor(page, event, wire, hop) {
+    Object.defineProperties(this, {
+      page: { value: page },
+      event: { value: event },
+      wire: { value: wire },
+      hop: { value: hop },
+    });
     this.done = false;
     this.failed = null;
     this.answer = null;
+    // Times and bytes as of the end.
+    this.ended = undefined;
+    this.received = 0;
+  }
+  // The headers that Chrome sent, once it did.
+  async sent() {
+    const { wire, hop, page } = this;
+    const there = () => wire.sent[hop] || this.answer?.plain || this.done;
+    if (wire) await page.until(there, page.deadline(), "headers");
+    return wire?.sent[hop] ?? this.event.request.headers;
   }
   url() {
     return this.event.request.url;
@@ -1379,13 +1429,53 @@ class Request {
     return lowerCase(this.event.request.headers);
   }
   async allHeaders() {
-    return this.headers();
+    return lowerCase(await this.sent());
+  }
+  async headersArray() {
+    return headerList(await this.sent());
   }
   async headerValue(name) {
-    return this.headers()[String(name).toLowerCase()] ?? null;
+    return (await this.allHeaders())[String(name).toLowerCase()] ?? null;
   }
   postData() {
-    return this.event.request.postData ?? null;
+    const body = this.postDataBuffer();
+    return body && new TextDecoder().decode(body);
+  }
+  postDataBuffer() {
+    const { postData, postDataEntries } = this.event.request;
+    if (postData === undefined) return null;
+    if (!postDataEntries?.every(({ bytes }) => bytes)) return __loadr_utf8_encode(postData).slice().buffer;
+    const parts = postDataEntries.map(({ bytes }) => new Uint8Array(__loadr_b64decode(bytes, "std", true)));
+    const body = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+    let at = 0;
+    for (const part of parts) {
+      body.set(part, at);
+      at += part.length;
+    }
+    return body.buffer;
+  }
+  async size() {
+    const { pathname, search } = new URL(this.url());
+    const headers = headerBytes(`${this.method()} ${pathname}${search} HTTP/1.1`, await this.sent());
+    return { headers, body: this.postDataBuffer()?.byteLength ?? 0 };
+  }
+  // In ms since `startTime`, as in the Resource Timing standard; -1: did not happen.
+  timing() {
+    const { wallTime, timestamp } = this.event;
+    const timing = this.answer?.timing;
+    const start = timing?.requestTime ?? timestamp;
+    const at = (name) => timing?.[name] ?? -1;
+    return {
+      startTime: (wallTime + start - timestamp) * 1000,
+      domainLookupStart: at("dnsStart"),
+      domainLookupEnd: at("dnsEnd"),
+      connectStart: at("connectStart"),
+      secureConnectionStart: at("sslStart"),
+      connectEnd: at("connectEnd"),
+      requestStart: at("sendStart"),
+      responseStart: timing?.receiveHeadersStart ?? at("receiveHeadersEnd"),
+      responseEnd: this.ended === undefined ? -1 : (this.ended - start) * 1000,
+    };
   }
   resourceType() {
     return (this.event.type ?? "other").toLowerCase();
@@ -1408,9 +1498,20 @@ class Request {
 class Response {
   #request;
   #data;
-  constructor(request, data) {
+  constructor(request, data, onWire) {
     this.#request = request;
     this.#data = data;
+    // There is nothing more to know about its headers.
+    Object.defineProperty(this, "plain", { value: !onWire });
+    Object.defineProperty(this, "timing", { value: data.timing });
+  }
+  // The headers that Chrome received.
+  async #received() {
+    const { wire, hop, page } = this.#request;
+    // It comes at about the same time, but might not if the page is on its way out.
+    const soon = Date.now() + 1000;
+    if (wire && !this.plain) await page.until(() => wire.received[hop], soon, "").catch(() => {});
+    return wire?.received[hop] ?? this.#data.headers;
   }
   url() {
     return this.#data.url;
@@ -1428,10 +1529,22 @@ class Response {
     return lowerCase(this.#data.headers);
   }
   async allHeaders() {
-    return this.headers();
+    return lowerCase(await this.#received());
+  }
+  async headersArray() {
+    return headerList(await this.#received());
   }
   async headerValue(name) {
-    return this.headers()[String(name).toLowerCase()] ?? null;
+    return (await this.allHeaders())[String(name).toLowerCase()] ?? null;
+  }
+  async headerValues(name) {
+    return (await this.headerValue(name))?.split("\n") ?? [];
+  }
+  // What went over the network, so the body as it was compressed.
+  async size() {
+    await this.#request.page.until(() => this.#request.done, this.#request.page.deadline(), "size()");
+    const headers = headerBytes(`HTTP/1.1 ${this.status()} ${this.statusText()}`, await this.#received());
+    return { headers, body: Math.max(this.#request.received - headers, 0) };
   }
   request() {
     return this.#request;
@@ -1561,6 +1674,12 @@ class Page {
       this.send("Page.getFrameTree").then(({ frameTree }) => this.#tree(frameTree)),
       this.send("Page.setLifecycleEventsEnabled", { enabled: true }),
       this.send("Network.enable", { maxPostDataSize: 65536 }),
+      this.send("Target.setAutoAttach", {
+        autoAttach: true,
+        waitForDebuggerOnStart: false,
+        flatten: true,
+        filter: [{ type: "worker" }],
+      }),
       this.send("Runtime.addBinding", { name: "__loadr_vital" }),
       this.addInitScript(vitalsScript),
       ...scripts.map((source) => this.#onDocument(source)),
@@ -1601,7 +1720,7 @@ class Page {
     if (colorScheme || reducedMotion) setup.push(this.emulateMedia({ colorScheme, reducedMotion }));
     if (options.extraHTTPHeaders) setup.push(this.setExtraHTTPHeaders(options.extraHTTPHeaders));
     setup.push(this.applyContext());
-    if (options.httpCredentials || this.#context.routes.length) setup.push(this.#intercept());
+    setup.push(this.#intercept());
     await Promise.all(setup);
   }
   // Settings of the context that can change while the page is open.
@@ -1757,22 +1876,30 @@ class Page {
     },
     "Runtime.exceptionThrown": ({ exceptionDetails: { exception, text } }) =>
       this.#emit("pageerror", new Error(exception?.description ?? text)),
+    "Target.attachedToTarget": ({ targetInfo: { targetId, type, url } }) => {
+      if (type === "worker") this.#workers.set(targetId, { url: () => url });
+    },
+    "Target.detachedFromTarget": ({ targetId }) => void this.#workers.delete(targetId),
+    "Network.requestWillBeSentExtraInfo": ({ requestId, headers }) =>
+      void this.#onWire(requestId).sent.push(headers),
+    "Network.responseReceivedExtraInfo": ({ requestId, headers }) =>
+      void this.#onWire(requestId).received.push(headers),
     "Network.requestWillBeSent": (event) => {
       const previous = this.#requests.get(event.requestId);
       if (previous && event.redirectResponse) {
-        previous.answer = new Response(previous, event.redirectResponse);
+        previous.answer = new Response(previous, event.redirectResponse, event.redirectHasExtraInfo);
         this.#emit("response", previous.answer);
         this.#finished(previous, event.timestamp, event.redirectResponse.encodedDataLength);
       }
-      const request = new Request(this, event);
+      const request = new Request(this, event, this.#onWire(event.requestId), (previous?.hop ?? -1) + 1);
       this.#requests.set(event.requestId, request);
       if (request.isNavigationRequest()) this.#documents.set(event.loaderId, request);
       this.#emit("request", request);
     },
-    "Network.responseReceived": ({ requestId, response }) => {
+    "Network.responseReceived": ({ requestId, response, hasExtraInfo }) => {
       const request = this.#requests.get(requestId);
       if (!request) return;
-      request.answer = new Response(request, response);
+      request.answer = new Response(request, response, hasExtraInfo);
       this.#emit("response", request.answer);
     },
     "Network.loadingFinished": ({ requestId, timestamp, encodedDataLength }) => {
@@ -1787,7 +1914,9 @@ class Page {
     },
     "Fetch.requestPaused": (event) => this.#paused(event),
     "Fetch.authRequired": ({ requestId, request, authChallenge }) => {
-      const { username, password, origin } = this.#context.options.httpCredentials ?? {};
+      const { httpCredentials, proxy } = this.#context.options;
+      const byProxy = authChallenge.source === "Proxy";
+      const { username, password = "", origin } = (byProxy ? proxy : httpCredentials) ?? {};
       const asked = this.#asked.has(requestId);
       this.#asked.add(requestId);
       // Without an `origin`, the login is for the sites that the script opens, not for
@@ -1795,8 +1924,7 @@ class Page {
       const wanted = origin
         ? origin === authChallenge.origin
         : this.#context.opened.has(new URL(request.url).origin);
-      const trusted = wanted && authChallenge.source !== "Proxy";
-      const authChallengeResponse = username !== undefined && !asked && trusted
+      const authChallengeResponse = username !== undefined && !asked && (byProxy || wanted)
         ? { response: "ProvideCredentials", username, password }
         : { response: "CancelAuth" };
       quietly(this.send("Fetch.continueWithAuth", { requestId, authChallengeResponse }));
@@ -1807,6 +1935,12 @@ class Page {
     },
   };
   #asked = new Set();
+  #workers = new Map();
+  #wires = new Map();
+  #onWire(requestId) {
+    if (!this.#wires.has(requestId)) this.#wires.set(requestId, { sent: [], received: [] });
+    return this.#wires.get(requestId);
+  }
   ended(reason = "the page is closed") {
     this.#ended(reason);
   }
@@ -1844,7 +1978,12 @@ class Page {
       this.#vitals = { document: loaderId, url, values: {} };
       // Of the pages before.
       for (const [key, request] of this.#requests) if (request.done) this.#requests.delete(key);
-      for (const key of this.#documents.keys()) if (key !== loaderId) this.#documents.delete(key);
+      for (const key of this.#wires.keys()) if (!this.#requests.has(key)) this.#wires.delete(key);
+      // Not the next one, which may already be on its way while this is an error page.
+      for (const key of this.#documents.has(loaderId) ? this.#documents.keys() : []) {
+        if (key === loaderId) break;
+        this.#documents.delete(key);
+      }
     }
     this.#emit("framenavigated", frame);
   }
@@ -1884,6 +2023,8 @@ class Page {
   }
   #finished(request, timestamp, received, broken = false) {
     request.done = true;
+    request.ended = timestamp;
+    request.received = received;
     const url = request.url();
     if (/^http/.test(url)) {
       const status = request.answer?.status() ?? 0;
@@ -1904,13 +2045,18 @@ class Page {
   }
 
   // ----- interception -----
+  #intercepts = false;
   async #intercept() {
-    const { httpCredentials } = this.#context.options;
+    const { httpCredentials, proxy } = this.#context.options;
     const routes = [...this.#routes, ...this.#context.routes];
-    if (!routes.length && !httpCredentials) return this.send("Fetch.disable");
+    const logins = !!httpCredentials || proxy?.username !== undefined;
+    const wanted = !!routes.length || logins || this.#chrome.guarded;
+    if (!wanted && !this.#intercepts) return;
+    this.#intercepts = wanted;
+    if (!wanted) return this.send("Fetch.disable");
     await this.send("Fetch.enable", {
       patterns: [{ urlPattern: "*" }],
-      handleAuthRequests: !!httpCredentials,
+      handleAuthRequests: logins,
     });
   }
   #paused(event) {
@@ -2017,6 +2163,9 @@ class Page {
   isClosed() {
     return this.#closed;
   }
+  workers() {
+    return [...this.#workers.values()];
+  }
   setDefaultTimeout(timeout) {
     this.#timeouts.any = timeout;
   }
@@ -2094,6 +2243,13 @@ class Page {
         { name: "prefers-reduced-motion", value: motion },
       ],
     });
+  }
+  async emulateVisionDeficiency(type = "none") {
+    const known = ["none", "blurredVision", "achromatopsia", "deuteranopia", "protanopia", "tritanopia"];
+    if (!known.includes(type)) {
+      throw new Error(`emulateVisionDeficiency(): "${type}" is none of ${known.join(", ")}`);
+    }
+    await this.send("Emulation.setEmulatedVisionDeficiency", { type });
   }
   async throttleCPU({ rate }) {
     await this.send("Emulation.setCPUThrottlingRate", { rate });
@@ -2174,8 +2330,12 @@ class BrowserContext {
     if (protocol === "http:" && !port) this.opened.add(origin.replace("http:", "https:"));
   }
   static async create(chrome, options = {}) {
+    const { proxy } = options;
+    if (proxy && !proxy.server) throw new Error("newContext(): `proxy` needs a `server`");
     const { browserContextId } = await chrome.send("Target.createBrowserContext", {
       disposeOnDetach: true,
+      proxyServer: proxy?.server,
+      proxyBypassList: proxy?.bypass,
     });
     const context = new BrowserContext(chrome, browserContextId, options);
     if (options.permissions) await context.grantPermissions(options.permissions);
@@ -2185,7 +2345,7 @@ class BrowserContext {
     return this.#id;
   }
   browser() {
-    return browser;
+    return this.#chrome.owner;
   }
   pages() {
     return [...this.#pages];
@@ -2257,6 +2417,10 @@ class BrowserContext {
   async setOffline(offline) {
     await this.#refresh({ offline: !!offline });
   }
+  async setHTTPCredentials(httpCredentials) {
+    this.options.httpCredentials = httpCredentials ?? undefined;
+    await Promise.all(this.pages().map((page) => page.updateRoutes()));
+  }
   async route(url, handler) {
     this.routes.unshift({ url, handler, matches: urlMatcher(url) });
     await Promise.all(this.pages().map((page) => page.updateRoutes()));
@@ -2319,7 +2483,7 @@ class BrowserContext {
   }
   async close() {
     for (const page of this.pages()) await page.close();
-    if (current === this) current = undefined;
+    this.#chrome.owner.left(this);
     this.#chrome.contexts.delete(this.#id);
     await this.#chrome.send("Target.disposeBrowserContext", { browserContextId: this.#id });
   }
@@ -2336,16 +2500,20 @@ class Chrome {
   #lost;
   pages = new Map();
   contexts = new Map();
-  constructor() {
+  // `address`: of a Chrome that someone else started.
+  constructor(owner, address) {
+    this.owner = owner;
     this.opened = new Promise((resolve, reject) => {
-      this.#id = connect("browser", {}, {}, false, (kind, value) => {
+      this.#id = connect("browser", { address }, {}, false, (kind, value) => {
         if (kind === "text") return this.#receive(JSON.parse(value));
         if (kind === "open") {
-          this.#session = value;
+          this.#session = value.session;
+          // Some addresses are off limits, which Rust decides.
+          this.guarded = value.guarded;
           return resolve();
         }
         this.#lost = value ?? "the browser is only there until the iteration ends";
-        if (chrome === this) chrome = current = undefined;
+        owner.lost(this);
         for (const call of this.#calls.values()) call.reject(new Error(this.#lost));
         this.#calls.clear();
         for (const page of this.pages.values()) page.ended(this.#lost);
@@ -2390,6 +2558,9 @@ class Chrome {
       this.pages.delete(params.targetId);
     }
   }
+  leave() {
+    __loadr_session_send(this.#id, "leave");
+  }
   listen(sessionId, listener) {
     this.#sessions.set(sessionId, listener);
   }
@@ -2402,38 +2573,88 @@ class Chrome {
     }
   }
 }
-let chrome;
-// The context that `browser.newPage()` uses.
-let current;
-const running = async () => {
-  chrome ??= new Chrome();
-  await chrome.ready;
-  return chrome;
-};
 
-const browser = {
+class Browser {
+  #address;
+  #chrome;
+  // The context that `newPage()` uses.
+  #current;
+  #closed = false;
+  constructor(address) {
+    this.#address = address;
+  }
+  async #running() {
+    if (this.#closed) throw new Error("the browser is closed");
+    const chrome = (this.#chrome ??= new Chrome(this, this.#address));
+    await chrome.ready;
+    return chrome;
+  }
+  static async connect(address) {
+    const browser = new Browser(address);
+    await browser.#running();
+    return browser;
+  }
+  lost(chrome) {
+    if (this.#chrome !== chrome) return;
+    this.#chrome = this.#current = undefined;
+    this.#closed = this.#address !== undefined;
+  }
+  left(context) {
+    if (this.#current === context) this.#current = undefined;
+  }
   async newContext(options) {
-    const chrome = await running();
-    current = await BrowserContext.create(chrome, options);
-    chrome.contexts.set(current.id, current);
-    return current;
-  },
+    const chrome = await this.#running();
+    const context = await BrowserContext.create(chrome, options);
+    chrome.contexts.set(context.id, context);
+    this.#current = context;
+    return context;
+  }
   async newPage(options) {
-    if (options || !current) await browser.newContext(options);
-    return current.newPage();
-  },
-  context: () => current ?? null,
+    if (options || !this.#current) await this.newContext(options);
+    return this.#current.newPage();
+  }
+  context() {
+    return this.#current ?? null;
+  }
   async closeContext() {
-    if (!current) throw new Error("closeContext(): there is no context");
-    await current.close();
-  },
-  isConnected: () => !!chrome,
-  version: () => chrome?.version ?? "",
-  userAgent: () => chrome?.userAgent ?? "",
-};
+    if (!this.#current) throw new Error("closeContext(): there is no context");
+    await this.#current.close();
+  }
+  // Closes the pages. A browser that someone else started goes on without them.
+  async close() {
+    const chrome = this.#chrome;
+    if (!chrome) return;
+    for (const context of [...chrome.contexts.values()]) await context.close();
+    if (this.#address === undefined) return;
+    this.lost(chrome);
+    chrome.leave();
+  }
+  isConnected() {
+    return !!this.#chrome;
+  }
+  version() {
+    return this.#chrome?.version ?? "";
+  }
+  userAgent() {
+    return this.#chrome?.userAgent ?? "";
+  }
+}
+
+const bundle = {};
+__loadr_bundle("devices", undefined, undefined, bundle);
+const devices = bundle.exports;
 
 module.exports = {
-  browser,
+  browser: new Browser(),
+  chromium: {
+    async connectOverCDP(address) {
+      if (!/^wss?:\/\//.test(address)) {
+        throw new Error("connectOverCDP(): the address must start with ws:// or wss://");
+      }
+      return Browser.connect(String(address));
+    },
+  },
+  devices,
   networkProfiles: {
     "No Throttling": { latency: 0, download: -1, upload: -1 },
     "Slow 3G": { latency: 2000, download: 50_000, upload: 50_000 },

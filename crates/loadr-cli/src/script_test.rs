@@ -62,6 +62,7 @@ pub fn load(
     }
 
     plan.name = path.file_stem().map(|s| s.to_string_lossy().into_owned());
+    plan.defaults.http.proxy_from_env = true;
     for (name, scenario) in &mut plan.scenarios {
         let function = scenario.exec.get_or_insert_with(|| "default".to_string());
         anyhow::ensure!(

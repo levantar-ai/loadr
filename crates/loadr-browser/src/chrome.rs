@@ -23,6 +23,7 @@ use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, OnceCell};
+use tokio::task::JoinSet;
 use tokio_tungstenite::client_async_tls_with_config;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -196,6 +197,7 @@ impl Pipe {
             pipe: self.clone(),
             id,
             session: String::new(),
+            filtered: false,
         };
         self.send(&json!({ "id": id, "method": "Target.attachToBrowserTarget" }));
         let answer = messages.recv().await.ok_or(GONE)?;
@@ -243,6 +245,8 @@ struct Member {
     pipe: Arc<Pipe>,
     id: u64,
     session: String,
+    /// Whether all of Chrome's connections go through `filter.rs`.
+    filtered: bool,
 }
 
 impl Member {
@@ -260,6 +264,9 @@ impl Member {
                     && command["sessionId"] == self.session.as_str() =>
             {
                 Err("only pages can attach to workers".to_string())
+            }
+            Some(_) if self.filtered && !command["params"]["proxyServer"].is_null() => {
+                Err("this test blocks hosts or addresses, which a proxy would not follow".into())
             }
             Some(id) if id == self.id => allowed(&command),
             _ => Err("this page is closed".to_string()),
@@ -317,6 +324,7 @@ pub(crate) struct Chrome {
     pipe: Arc<Pipe>,
     process: Child,
     profile: PathBuf,
+    filter: Option<JoinSet<()>>,
 }
 
 impl Drop for Chrome {
@@ -365,7 +373,11 @@ const FLAGS: &[&str] = &[
 ];
 
 /// [`FLAGS`], and what the person who runs the test wants changed about them.
-fn flags(network: &Network, setting: impl Fn(&str) -> Option<String>) -> Vec<String> {
+fn flags(
+    network: &Network,
+    filter: Option<u16>,
+    setting: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
     let setting = |name: &str| setting(name).unwrap_or_default();
     let words = |text: &str| -> Vec<String> {
         let words = text.split_whitespace();
@@ -385,7 +397,12 @@ fn flags(network: &Network, setting: impl Fn(&str) -> Option<String>) -> Vec<Str
     let mut flags: Vec<String> = FLAGS.iter().map(ToString::to_string).collect();
     flags.retain(|flag| !without.contains(&name(flag)));
     let rules = network.resolver_rules();
-    if !rules.is_empty() {
+    if let Some(port) = filter {
+        flags.push(format!("--proxy-server=socks5://127.0.0.1:{port}"));
+        // This machine's own addresses are no exception, and neither are calls.
+        flags.push("--proxy-bypass-list=<-loopback>".to_string());
+        flags.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
+    } else if !rules.is_empty() {
         flags.push(format!("--host-resolver-rules={rules}"));
     }
     flags.extend(own);
@@ -394,9 +411,17 @@ fn flags(network: &Network, setting: impl Fn(&str) -> Option<String>) -> Vec<Str
 
 /// Start Chrome, without its sandbox only where that does not work: as root, and
 /// in most containers.
-async fn launch(network: &Network) -> Result<Chrome, String> {
-    let flags = flags(network, |name| std::env::var(name).ok());
-    launch_program(&crate::chrome_executable()?, &flags).await
+async fn launch(network: &Arc<Network>) -> Result<Chrome, String> {
+    let program = crate::chrome_executable()?;
+    let filter = match network.blocks() {
+        true => Some(crate::filter::start(network.clone()).await),
+        false => None,
+    };
+    let (port, filter) = filter.transpose().map_err(|e| e.to_string())?.unzip();
+    let flags = flags(network, port, |name| std::env::var(name).ok());
+    let mut chrome = launch_program(&program, &flags).await?;
+    chrome.filter = filter;
+    Ok(chrome)
 }
 
 async fn launch_program(program: &Path, flags: &[String]) -> Result<Chrome, String> {
@@ -496,6 +521,7 @@ async fn start(program: &Path, flags: &[String], unprotected: bool) -> Result<Ch
         pipe: pipe.clone(),
         process,
         profile,
+        filter: None,
     };
     let stderr = stderr.ok_or("no pipe for its messages")?;
     // Every message ends with a zero byte. JSON has none, and `Member::send` only
@@ -612,6 +638,11 @@ type Joined = (Member, mpsc::UnboundedReceiver<String>);
 
 /// Connect to a Chrome that someone else started, until the member is gone.
 async fn join_at(address: &str, network: &Network, user: u64) -> Result<Joined, String> {
+    if network.blocks() {
+        return Err("this test blocks hosts or addresses, which a browser that \
+                    is already running would not follow"
+            .to_string());
+    }
     let url = Url::parse(address).map_err(|e| format!("the browser's address: {e}"))?;
     // The rest may hold a secret.
     let host = url.host_str().unwrap_or_default();
@@ -654,32 +685,6 @@ async fn join_at(address: &str, network: &Network, user: u64) -> Result<Joined, 
     pipe.join().await.map_err(failed)
 }
 
-/// The answer to a request that waits for permission, if it is to a blocked address.
-// shortcut: this looks a name up once for itself and Chrome does again, and requests of
-// WebSockets do not ask; send Chrome's traffic through loadr if that is not enough.
-async fn refusal(message: &str, network: &Network, user: u64) -> Option<Value> {
-    if !message.contains("\"Fetch.requestPaused\"") {
-        return None;
-    }
-    let event: Value = serde_json::from_str(message).ok()?;
-    if event["method"] != "Fetch.requestPaused" {
-        return None;
-    }
-    let url = Url::parse(event["params"]["request"]["url"].as_str()?).ok()?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return None;
-    }
-    let reason = network.check(&url, user).await.err()?;
-    tracing::warn!("a page's request was stopped: {reason}");
-    let request = &event["params"]["requestId"];
-    Some(json!({
-        "id": 0,
-        "sessionId": event["sessionId"],
-        "method": "Fetch.failRequest",
-        "params": { "requestId": request, "errorReason": "BlockedByClient" },
-    }))
-}
-
 pub(crate) async fn session(chrome: SharedChrome, connect: Connect, user: u64, io: SessionIo) {
     let SessionIo {
         mut commands,
@@ -694,23 +699,21 @@ pub(crate) async fn session(chrome: SharedChrome, connect: Connect, user: u64, i
         }
     };
     // Chrome outlives this VU, so it must not run on the VU's runtime.
-    let network = chrome.network.clone();
+    let filtered = chrome.network.blocks();
     let joined = shared.spawn(async move {
         match connect.address {
             Some(address) => join_at(&address, &chrome.network, user).await,
             None => chrome.chrome().await?.pipe.join().await,
         }
     });
-    let (member, mut messages) = match joined.await {
+    let (mut member, mut messages) = match joined.await {
         Ok(Ok(joined)) => joined,
         Ok(Err(e)) => return give_up(e).await,
         Err(e) => return give_up(e.to_string()).await,
     };
-    let guarded = network.blocks();
-    let open = json!({ "session": member.session, "guarded": guarded });
-    events
-        .send(SessionEvent::new("open", Payload::Json(open)))
-        .await;
+    member.filtered = filtered;
+    let open = SessionEvent::new("open", Payload::Json(json!(member.session)));
+    events.send(open).await;
 
     loop {
         let message = tokio::select! {
@@ -730,12 +733,6 @@ pub(crate) async fn session(chrome: SharedChrome, connect: Connect, user: u64, i
                 None => return give_up("Chrome has closed the connection".to_string()).await,
             },
         };
-        if guarded {
-            if let Some(command) = refusal(&message, &network, user).await {
-                member.pipe.send(&command);
-                continue;
-            }
-        }
         let event = SessionEvent::new("text", Payload::Text(message));
         if !events.send(event).await {
             return;
@@ -753,7 +750,6 @@ mod tests {
     fn flags_of_a_test() {
         let defaults = loadr_config::HttpDefaults {
             hosts: [("*.shop.test".to_string(), "127.0.0.1".to_string())].into(),
-            block_hosts: vec!["ads.test".to_string()],
             ..Default::default()
         };
         let network = Network::new(&defaults).expect("network");
@@ -765,14 +761,14 @@ mod tests {
             };
             Some(value.to_string())
         };
-        let flags = flags(&network, with);
+        let flags = flags(&network, None, with);
         for gone in ["--headless=new", "--mute-audio", "--password-store=basic"] {
             assert!(
                 FLAGS.contains(&gone) && !flags.contains(&gone.to_string()),
                 "{gone}"
             );
         }
-        let rules = "--host-resolver-rules=MAP ads.test ^NOTFOUND, MAP *.shop.test 127.0.0.1";
+        let rules = "--host-resolver-rules=MAP *.shop.test 127.0.0.1";
         for there in [
             rules,
             "--window-size=800,600",
@@ -781,7 +777,7 @@ mod tests {
         ] {
             assert!(flags.contains(&there.to_string()), "{there}");
         }
-        assert_eq!(super::flags(&Network::default(), |_| None), FLAGS);
+        assert_eq!(super::flags(&Network::default(), None, |_| None), FLAGS);
     }
 
     #[test]
@@ -851,7 +847,7 @@ mod tests {
             ..Default::default()
         };
         let blocked = join_at(&address, &Network::new(&defaults).unwrap(), 1).await;
-        assert!(blocked.is_err_and(|e| e.contains("is blocked")));
+        assert!(blocked.is_err_and(|e| e.contains("this test blocks")));
         // Someone else's Chrome stays when its last member leaves.
         drop((member, messages));
         tokio::time::sleep(Duration::from_millis(200)).await;

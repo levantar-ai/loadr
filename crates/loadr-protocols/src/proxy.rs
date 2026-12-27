@@ -57,6 +57,11 @@ impl Proxies {
         })
     }
 
+    pub(crate) fn any_over_tls(&self) -> bool {
+        let all = [&self.http, &self.https];
+        all.into_iter().flatten().any(|url| url.scheme() == "https")
+    }
+
     /// The proxy for a request to `url`, unless it goes there directly.
     pub(crate) fn of(&self, url: &Url) -> Option<&Url> {
         let proxy = match url.scheme() {

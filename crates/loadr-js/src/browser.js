@@ -2050,7 +2050,7 @@ class Page {
     const { httpCredentials, proxy } = this.#context.options;
     const routes = [...this.#routes, ...this.#context.routes];
     const logins = !!httpCredentials || proxy?.username !== undefined;
-    const wanted = !!routes.length || logins || this.#chrome.guarded;
+    const wanted = !!routes.length || logins;
     if (!wanted && !this.#intercepts) return;
     this.#intercepts = wanted;
     if (!wanted) return this.send("Fetch.disable");
@@ -2507,9 +2507,7 @@ class Chrome {
       this.#id = connect("browser", { address }, {}, false, (kind, value) => {
         if (kind === "text") return this.#receive(JSON.parse(value));
         if (kind === "open") {
-          this.#session = value.session;
-          // Some addresses are off limits, which Rust decides.
-          this.guarded = value.guarded;
+          this.#session = value;
           return resolve();
         }
         this.#lost = value ?? "the browser is only there until the iteration ends";

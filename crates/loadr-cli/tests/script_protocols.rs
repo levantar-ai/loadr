@@ -592,25 +592,33 @@ mod browser {
         assert_eq!(*leaked.lock().expect("lock"), Vec::<String>::new());
     }
 
-    /// A site which is also a proxy.
-    async fn spawn_site() -> u16 {
+    /// A site which is also a proxy. Returns its port and the hosts it was asked for.
+    async fn spawn_site() -> (u16, Arc<Mutex<Vec<String>>>) {
         const PAGE: &str = "<body style='margin:0'><div id=near style='height:100px'
             ondblclick=\"document.title = 'double'\">a</div><div style='height:3000px'></div>
             <div id=far>b</div><iframe id=framed src='/page'></iframe><script>
             new Worker('worker.js'); fetch('/post', { method: 'POST', body: 'héllo' })</script>";
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let port = listener.local_addr().expect("address").port();
-        tokio::spawn(async move {
-            while let Ok((mut tcp, _)) = listener.accept().await {
-                let mut request = vec![0; 8192];
-                let read = tcp.read(&mut request).await.unwrap_or_default();
-                let request = String::from_utf8_lossy(&request[..read]).to_string();
-                let path = request.split(' ').nth(1).unwrap_or_default();
-                let login = request
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Authorization: "));
-                let html = "200 OK\r\nContent-Type: text/html";
-                let (head, body) = match (path, login) {
+        let other = TcpListener::bind(("127.0.0.3", port)).await.expect("bind");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        for listener in [listener, other] {
+            let hosts = seen.clone();
+            tokio::spawn(async move {
+                while let Ok((mut tcp, _)) = listener.accept().await {
+                    let mut request = vec![0; 8192];
+                    let read = tcp.read(&mut request).await.unwrap_or_default();
+                    let request = String::from_utf8_lossy(&request[..read]).to_string();
+                    let path = request.split(' ').nth(1).unwrap_or_default();
+                    let host = request.lines().find_map(|line| line.strip_prefix("Host: "));
+                    let host = host.unwrap_or_default().to_string();
+                    hosts.lock().expect("lock").push(host.clone());
+                    let login = request
+                        .lines()
+                        .find_map(|line| line.strip_prefix("Authorization: "));
+                    let html = "200 OK\r\nContent-Type: text/html";
+                    let away = format!("302 Found\r\nLocation: http://127.0.0.3:{port}/");
+                    let (head, body) = match (path, login) {
                     ("/", _) => (
                         "200 OK\r\nContent-Type: text/html;charset=utf-8\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2",
                         PAGE,
@@ -619,6 +627,7 @@ mod browser {
                         "200 OK\r\nContent-Type: text/javascript",
                         "setInterval(() => {}, 1000)",
                     ),
+                    ("/away", _) => (away.as_str(), ""),
                     ("/login", None) => (
                         "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"",
                         "",
@@ -627,35 +636,44 @@ mod browser {
                     (path, _) if path.starts_with("http://") => (html, "by proxy"),
                     _ => (html, "direct"),
                 };
-                let length = body.len();
-                let answer = format!(
+                    let length = body.len();
+                    let answer = format!(
                     "HTTP/1.1 {head}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
                 );
-                let _ = tcp.write_all(answer.as_bytes()).await;
-            }
-        });
-        port
+                    let _ = tcp.write_all(answer.as_bytes()).await;
+                }
+            });
+        }
+        (port, seen)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn browser_network_script() {
-        let port = spawn_site().await;
+        let (port, seen) = spawn_site().await;
         let dir = tempfile::tempdir().expect("tmp");
         let site = format!("SITE=http://127.0.0.1:{port}");
         let other = format!("OTHER=http://127.0.0.3:{port}");
-        let args = [
+        let args = ["--config=hosts.json", "-e", &site, "-e", &other];
+        let rules = [
             "--block-host=ads.test",
             "--block-ip=127.0.0.3/32",
-            "--config=hosts.json",
             "-e",
-            &site,
-            "-e",
-            &other,
+            "BLOCKS=1",
         ];
         let hosts = r#"{ "hosts": { "shop.test": "127.0.0.1" } }"#;
         std::fs::write(dir.path().join("hosts.json"), hosts).expect("write");
         let script = include_str!("scripts/browser_network.js");
         passes(script, dir.path(), &args);
+        let requests = seen.lock().expect("lock").len();
+        passes(script, dir.path(), &[&args[..], &rules].concat());
+        let seen = seen.lock().expect("lock");
+        assert!(seen.len() > requests, "{seen:?}");
+        let there: Vec<_> = seen
+            .iter()
+            .skip(requests)
+            .filter(|host| host.contains("127.0.0.3"))
+            .collect();
+        assert!(there.is_empty(), "{there:?}");
     }
 
     #[test]

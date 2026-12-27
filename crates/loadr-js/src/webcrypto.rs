@@ -7,7 +7,12 @@ use aes_gcm::aes::cipher::consts::{U12, U16};
 use aes_gcm::AesGcm;
 use num_bigint::BigUint;
 use ring::rand::{SecureRandom as _, SystemRandom};
+use ring::signature::KeyPair as _;
 use ring::{pbkdf2, signature};
+use rsa::pkcs8::{DecodePrivateKey as _, DecodePublicKey as _, EncodePrivateKey as _};
+use rsa::{Pkcs1v15Sign, PrivateKey, Pss, PublicKey};
+use sha2::Digest as _;
+use x25519_dalek::StaticSecret;
 
 /// Do `operation` of the curve, hash or mode `name`; what `number` and `parts` are
 /// depends on it. Yes and no are `[1]` and `[0]`.
@@ -25,9 +30,57 @@ pub fn run(
             "P-256" => p256_curve::run(number, parts),
             "P-384" => p384_curve::run(number, parts),
             "P-521" => p521_curve::run(number, parts),
+            "Ed25519" | "X25519" => edwards(name == "Ed25519", number, parts),
             _ => Err(format!("the curve {name} is not supported")),
         },
         "rsa-verify" => rsa_verify(name, number == 1, part(0), part(1), part(2), part(3)),
+        // PKCS #8, of a new key with the public exponent in the first part.
+        "rsa-generate" => {
+            // The search for a key with an even one would never end.
+            if part(0).last().is_none_or(|last| last % 2 == 0) {
+                return Err("the public exponent must be odd".to_string());
+            }
+            let exponent = rsa::BoxedUint::from_be_slice_vartime(part(0));
+            let key = rsa::PrivateKey::new_with_exp(&mut rand::rng(), number, exponent);
+            let key = key.map_err(|e| format!("cannot generate this RSA key: {e}"))?;
+            let der = key.to_pkcs8_der().map_err(|e| e.to_string())?;
+            Ok(der.as_bytes().to_vec())
+        }
+        // What `ring` does not do: other sizes of keys and salts, and SHA-1. `number` is
+        // 0 for PKCS #1 v1.5, or one more than the length of the PSS salt.
+        "rsa-sign" | "rsa-check" => {
+            macro_rules! with {
+                ($hash:ty) => {{
+                    let hashed = <$hash>::digest(part(1));
+                    let pss = number.checked_sub(1).map(Pss::<$hash>::new_with_salt);
+                    let plain = Pkcs1v15Sign::new::<$hash>();
+                    if operation == "rsa-check" {
+                        let key = PublicKey::from_public_key_der(part(0));
+                        let key = key.map_err(|e| e.to_string())?;
+                        let valid = match pss {
+                            Some(pss) => key.verify(pss, &hashed, part(2)),
+                            None => key.verify(plain, &hashed, part(2)),
+                        };
+                        return Ok(vec![valid.is_ok().into()]);
+                    }
+                    let key = PrivateKey::from_pkcs8_der(part(0));
+                    let key = key.map_err(|e| e.to_string())?;
+                    let rng = &mut rand::rng();
+                    match pss {
+                        Some(pss) => key.sign_with_rng(rng, pss, &hashed),
+                        None => key.sign_with_rng(rng, plain, &hashed),
+                    }
+                }};
+            }
+            let signature = match name {
+                "sha1" => with!(sha1::Sha1),
+                "sha256" => with!(sha2::Sha256),
+                "sha384" => with!(sha2::Sha384),
+                "sha512" => with!(sha2::Sha512),
+                _ => return Err(format!("RSA signatures with {name} are not supported")),
+            };
+            signature.map_err(|e| e.to_string())
+        }
         // base ^ exponent mod modulus
         "rsa-power" => {
             let [base, exponent, modulus] = [0, 1, 2].map(|i| BigUint::from_bytes_be(part(i)));
@@ -241,6 +294,42 @@ curve!(p256_curve, p256, 32, 0xff);
 curve!(p384_curve, p384, 48, 0xff);
 curve!(p521_curve, p521, 66, 0x01);
 
+/// The same operations for Ed25519 (which signs messages, not hashes) and X25519.
+fn edwards(signs: bool, operation: usize, parts: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    let part = |i: usize| parts.get(i).map(Vec::as_slice).unwrap_or_default();
+    let key = |i: usize| {
+        <[u8; 32]>::try_from(part(i)).map_err(|_| "keys of this curve have 32 bytes".to_string())
+    };
+    let pair =
+        || signature::Ed25519KeyPair::from_seed_unchecked(&key(0)?).map_err(|e| e.to_string());
+    Ok(match (operation, signs) {
+        (0, _) => {
+            let mut bytes = [0; 32];
+            let random = SystemRandom::new().fill(&mut bytes);
+            random.map_err(|_| "no random numbers")?;
+            bytes.to_vec()
+        }
+        (1, true) => pair()?.public_key().as_ref().to_vec(),
+        (1, false) => x25519_dalek::PublicKey::from(&StaticSecret::from(key(0)?))
+            .as_bytes()
+            .to_vec(),
+        (2, _) => key(0)?.to_vec(),
+        (3, true) => pair()?.sign(part(1)).as_ref().to_vec(),
+        (4, true) => {
+            let key = signature::UnparsedPublicKey::new(&signature::ED25519, part(0));
+            vec![key.verify(part(1), part(2)).is_ok().into()]
+        }
+        (5, false) => {
+            let shared = StaticSecret::from(key(0)?).diffie_hellman(&key(1)?.into());
+            if !shared.was_contributory() {
+                return Err("the other side's key is not a usable one".to_string());
+            }
+            shared.as_bytes().to_vec()
+        }
+        _ => return Err("this curve cannot do that".to_string()),
+    })
+}
+
 fn rsa_verify(
     hash: &str,
     pss: bool,
@@ -265,6 +354,8 @@ fn rsa_verify(
 
 #[cfg(test)]
 mod tests {
+    use rsa::traits::PublicKeyParts as _;
+
     use super::*;
 
     fn hex(text: &str) -> Vec<u8> {
@@ -303,6 +394,64 @@ mod tests {
         assert_eq!(sealed, hex(expected));
         let parts = [zero.clone(), vec![0; 12], sealed, vec![1]];
         assert!(run("decrypt", "gcm", 0, &parts).is_err());
+    }
+
+    #[test]
+    fn edwards_curves_match_the_standards() {
+        // RFC 8032, section 7.1, test 2.
+        let seed = hex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb");
+        let public = hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
+        let signature = hex(concat!(
+            "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da",
+            "085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00"
+        ));
+        let ed = |operation, parts: &[Vec<u8>]| run("ec", "Ed25519", operation, parts);
+        assert_eq!(ed(1, std::slice::from_ref(&seed)), Ok(public.clone()));
+        assert_eq!(ed(3, &[seed, vec![0x72]]), Ok(signature.clone()));
+        let check = |message| ed(4, &[public.clone(), vec![message], signature.clone()]);
+        assert_eq!((check(0x72), check(0x73)), (Ok(vec![1]), Ok(vec![0])));
+
+        // RFC 7748, section 6.1.
+        let ann = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let bob = hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        let shared = hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
+        let x = |operation, parts: &[Vec<u8>]| run("ec", "X25519", operation, parts);
+        assert_eq!(x(5, &[ann.clone(), bob]), Ok(shared));
+        assert!(x(5, &[ann, vec![0; 32]]).is_err());
+    }
+
+    /// The two implementations agree with each other.
+    #[test]
+    fn rsa_keys_of_any_kind() {
+        let generate = |bits, exponent: &[u8]| run("rsa-generate", "", bits, &[exponent.to_vec()]);
+        assert!(generate(2048, &[2]).is_err() && generate(2048, &[]).is_err());
+        let private = generate(2048, &[1, 0, 1]).expect("key");
+        let key = PrivateKey::from_pkcs8_der(&private).expect("PKCS #8");
+        let public = key.to_public_key();
+        let spki = rsa::pkcs8::EncodePublicKey::to_public_key_der(&public).expect("SPKI");
+        let (n, e) = (public.n_bytes().to_vec(), public.e_bytes().to_vec());
+        let data = b"hello".to_vec();
+        for (hash, salt) in [
+            ("sha256", 0),
+            ("sha256", 33),
+            ("sha512", 65),
+            ("sha1", 1),
+            ("sha1", 0),
+        ] {
+            let parts = [private.clone(), data.clone()];
+            let signature = run("rsa-sign", hash, salt, &parts).expect(hash);
+            let check = |data: &[u8]| {
+                let parts = [spki.as_bytes().to_vec(), data.to_vec(), signature.clone()];
+                run("rsa-check", hash, salt, &parts)
+            };
+            assert_eq!(check(&data), Ok(vec![1]), "{hash} {salt}");
+            assert_eq!(check(b"other"), Ok(vec![0]), "{hash} {salt}");
+            if hash != "sha1" {
+                let parts = [n.clone(), e.clone(), data.clone(), signature];
+                let usual = run("rsa-verify", hash, usize::from(salt > 0), &parts);
+                assert_eq!(usual, Ok(vec![1]), "{hash} {salt}");
+            }
+        }
     }
 
     #[test]

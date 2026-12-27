@@ -42,6 +42,7 @@ use loadr_core::vu::VuContext;
 use loadr_protocols::Network;
 
 mod chrome;
+mod filter;
 
 /// Chrome or Chromium: `CHROME` from the environment, or where it is usually
 /// installed.
@@ -321,14 +322,6 @@ impl ProtocolHandler for BrowserHandler {
         chrome::openable(&request.url)
             .inspect_err(|err| warn!(url = %request.url, error = %err, "browser step refused"))
             .map_err(ProtocolError::InvalidRequest)?;
-        // shortcut: what the page loads from elsewhere is not checked, as it is in scripts.
-        if self.chrome.network.blocks() {
-            if let Ok(url) = url::Url::parse(&request.url) {
-                let network = &self.chrome.network;
-                let checked = network.check(&url, ctx.vu_id).await;
-                checked.map_err(ProtocolError::Connect)?;
-            }
-        }
 
         let timeout = if request.timeout.is_zero() {
             self.default_timeout

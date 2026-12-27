@@ -101,16 +101,22 @@ impl Network {
         let invalid = |what: &str, text: &str| {
             ProtocolError::InvalidRequest(format!("`{text}` in `{what}` is not valid"))
         };
+        // These end up in one of Chrome's flags, where spaces and commas mean something.
+        let plain = |c: char| c.is_ascii_alphanumeric() || ".-_:[]".contains(c);
         let pattern = |text: &str| {
             let name = text.trim().to_ascii_lowercase();
             let rest = name.strip_prefix('*').unwrap_or(&name);
-            let whole = !name.is_empty() && !rest.contains('*');
+            let whole = !name.is_empty() && rest.chars().all(plain);
             whole.then_some(name)
         };
         let mut hosts = Vec::new();
         for (host, address) in &defaults.hosts {
             let host = pattern(host).ok_or_else(|| invalid("hosts", host))?;
-            hosts.push((host, address.clone()));
+            let address = address.trim();
+            if address.is_empty() || !address.chars().all(plain) {
+                return Err(invalid("hosts", address));
+            }
+            hosts.push((host, address.to_string()));
         }
         hosts.sort_by_key(|(host, _)| (host.starts_with('*'), std::cmp::Reverse(host.len())));
 
@@ -205,17 +211,7 @@ impl Network {
             (None, url::Host::Ipv6(ip)) => vec![SocketAddr::new((*ip).into(), port)],
             (None, url::Host::Domain(_)) => self.lookup(&name, port, timings).await?,
         };
-
-        let blocked = |address: &SocketAddr| {
-            let ip = address.ip().to_canonical();
-            self.block_ips.iter().find(|net| net.contains(&ip))
-        };
-        if let Some((address, net)) = addresses.iter().find_map(|a| Some((a, blocked(a)?))) {
-            return Err(format!(
-                "the address {} is blocked by `{net}`",
-                address.ip()
-            ));
-        }
+        self.check_addresses(&addresses)?;
         if let Some(local) = self.local_ip(user) {
             addresses.retain(|address| address.is_ipv4() == local.is_ipv4());
             if addresses.is_empty() {
@@ -297,34 +293,47 @@ impl Network {
         }
     }
 
-    /// The hosts to replace and to block, for Chrome's `--host-resolver-rules`.
-    pub fn resolver_rules(&self) -> String {
-        let blocked = self.block_hosts.iter();
-        let blocked = blocked.map(|host| format!("MAP {host} ^NOTFOUND"));
-        let mapped = self.hosts.iter();
-        let mapped = mapped.map(|(host, address)| format!("MAP {host} {address}"));
-        blocked.chain(mapped).collect::<Vec<_>>().join(", ")
+    fn check_addresses(&self, addresses: &[SocketAddr]) -> Result<(), String> {
+        for address in addresses {
+            let ip = address.ip().to_canonical();
+            if let Some(net) = self.block_ips.iter().find(|net| net.contains(&ip)) {
+                return Err(format!("the address {ip} is blocked by `{net}`"));
+            }
+        }
+        Ok(())
     }
 
-    /// Whether [`Network::check`] can say no.
+    /// The hosts to replace, for Chrome's `--host-resolver-rules`.
+    pub fn resolver_rules(&self) -> String {
+        let mapped = self.hosts.iter();
+        let mapped = mapped.map(|(host, address)| format!("MAP {host} {address}"));
+        mapped.collect::<Vec<_>>().join(", ")
+    }
+
+    /// Whether some hosts or addresses are off limits.
     pub fn blocks(&self) -> bool {
         !self.block_ips.is_empty() || !self.block_hosts.is_empty()
     }
 
-    /// Whether the test may use the host of `url`, for when a proxy or Chrome connects
-    /// to it. With `block_ips`, that takes a name which this machine can look up too.
-    pub async fn check(&self, url: &url::Url, user: u64) -> Result<(), String> {
-        let host = url
-            .host()
-            .ok_or_else(|| "the address has no host".to_string())?;
+    /// Whether a proxy may connect to the host of `url`. The proxy looks the name up for
+    /// itself, so `hosts` has no part in this.
+    // shortcut: a name that this machine and the proxy know by different addresses can
+    // get around `block_ips`; `block_hosts` always holds.
+    pub(crate) async fn check(&self, url: &url::Url) -> Result<(), String> {
+        let (host, port) = host_port(url)?;
+        let name = host
+            .trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        self.check_name(&name)?;
         if self.block_ips.is_empty() {
-            let name = host.to_string().to_ascii_lowercase();
-            return self.check_name(name.trim_end_matches('.'));
+            return Ok(());
         }
-        let (_, port) = host_port(url)?;
-        let mut timings = Timings::default();
-        let found = self.resolve(&host, port, user, &mut timings).await;
-        found.map(|_| ())
+        let addresses = match name.parse::<IpAddr>() {
+            Ok(ip) => vec![SocketAddr::new(ip, port)],
+            Err(_) => self.lookup(&name, port, &mut Timings::default()).await?,
+        };
+        self.check_addresses(&addresses)
     }
 
     /// Connect to the host of `url`, recording how long each part takes.
@@ -417,6 +426,33 @@ mod tests {
         ] {
             let refused = resolve(&network, url).await.expect_err(url);
             assert!(refused.contains("is blocked by"), "{refused}");
+            let url = url::Url::parse(url).expect("url");
+            assert!(network.check(&url).await.is_err(), "{url}");
+        }
+    }
+
+    /// A proxy does not know that the test means another host.
+    #[tokio::test]
+    async fn a_replaced_host_is_checked_as_the_proxy_sees_it() {
+        let network =
+            network(r#"{ "hosts": { "10.9.0.1": "10.8.0.1" }, "block_ips": ["10.9.0.0/16"] }"#);
+        let url = url::Url::parse("http://10.9.0.1").expect("url");
+        assert!(resolve(&network, url.as_str()).await.is_ok());
+        assert!(network.check(&url).await.is_err());
+    }
+
+    #[test]
+    fn hosts_are_only_names_and_addresses() {
+        for (host, address) in [
+            ("a.test", "10.0.0.1, MAP * 10.0.0.2"),
+            ("a b", "::1"),
+            ("a", ""),
+        ] {
+            let defaults = HttpDefaults {
+                hosts: [(host.to_string(), address.to_string())].into(),
+                ..Default::default()
+            };
+            assert!(Network::new(&defaults).is_err(), "{host} {address}");
         }
     }
 

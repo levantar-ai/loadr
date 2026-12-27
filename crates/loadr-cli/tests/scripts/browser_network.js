@@ -44,15 +44,37 @@ export default async function () {
   await context.setHTTPCredentials({ username: 'ada', password: 'pw' });
   equal('login', await (await page.goto(`${SITE}/login`)).text(), 'Basic YWRhOnB3');
 
-  // The test blocks these two.
-  equal('blocked host', /NAME_NOT_RESOLVED|BLOCKED/.test(await failure(page.goto('http://ads.test/'))), true);
-  equal('blocked address', /BLOCKED/.test(await failure(page.goto(OTHER))), true);
-  // And this one it sends elsewhere.
+  // The test blocks the other address, by which nothing may get there.
+  if (__ENV.BLOCKS) {
+    const stopped = async (action) => /ERR_SOCKS/.test(await failure(action));
+    equal('blocked host', await stopped(page.goto('http://ads.test/')), true);
+    equal('blocked address', await stopped(page.goto(OTHER)), true);
+    equal('blocked redirect', await stopped(page.goto(`${SITE}/away`)), true);
+    await page.goto(`${SITE}/page`);
+    await context.route('**/moved', (route) => route.continue({ url: `${OTHER}/moved` }));
+    const reached = await page.evaluate(async ([site, other]) => {
+      const seen = async (url) => fetch(url, { mode: 'no-cors' }).then(() => url, () => 'stopped');
+      const socket = new WebSocket(other.replace('http', 'ws'));
+      window.open(`${other}/popup`);
+      await new Promise((resolve) => (socket.onerror = resolve));
+      return [await seen(`${other}/fetch`), await seen(`${site}/moved`), await seen(`${site}/page`)];
+    }, [SITE, OTHER]);
+    equal('blocked requests', reached, ['stopped', 'stopped', `${SITE}/page`]);
+  }
+  if (!__ENV.BLOCKS) equal('not blocked', (await page.goto(OTHER)).status(), 200);
+  // This one it sends elsewhere.
   await page.goto(`http://shop.test:${new URL(SITE).port}/page`);
   equal('other host', await page.locator('body').textContent(), 'direct');
   await context.close();
 
-  const proxied = await browser.newContext({ ...devices['iPhone 13'], proxy: { server: SITE } });
+  const proxy = { server: SITE };
+  if (__ENV.BLOCKS) {
+    equal('no way around', /a proxy would not/.test(await failure(browser.newContext({ proxy }))), true);
+    const running = await failure(chromium.connectOverCDP(SITE.replace('http', 'ws')));
+    equal('no other browser', /would not follow/.test(running), true);
+    return;
+  }
+  const proxied = await browser.newContext({ ...devices['iPhone 13'], proxy });
   const mobile = await proxied.newPage();
   await mobile.goto('http://shop.test/page');
   equal('proxy', await mobile.locator('body').textContent(), 'by proxy');

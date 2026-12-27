@@ -25,7 +25,6 @@ use loadr_core::protocol::{
 };
 use loadr_core::vu::VuContext;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpStream;
 use tokio::runtime::RuntimeFlavor;
 use url::Url;
 
@@ -231,6 +230,8 @@ pub struct HttpHandler {
     compression: bool,
     keep_alive: bool,
     proxies: Proxies,
+    /// For a proxy that is itself reached over TLS.
+    proxy_tls: Option<Tls>,
     tls: Tls,
     server_name: Option<String>,
     /// Drop response bodies after reading (keep byte counts).
@@ -256,11 +257,17 @@ impl HttpHandler {
             HttpVersionPref::Http2 | HttpVersionPref::Http2PriorKnowledge => &[b"h2"],
         };
         let tls = Tls::new(&defaults.tls, base_dir, alpn)?;
+        let proxies = Proxies::new(defaults, |name| std::env::var(name).ok())?;
+        let proxy_tls = match proxies.any_over_tls() {
+            true => Some(Tls::new(&defaults.tls, base_dir, &[b"http/1.1"])?),
+            false => None,
+        };
         Ok(HttpHandler {
             version: defaults.version,
             compression: defaults.compression,
             keep_alive: defaults.keep_alive,
-            proxies: Proxies::new(defaults, |name| std::env::var(name).ok())?,
+            proxies,
+            proxy_tls,
             tls,
             server_name: defaults.tls.server_name.clone(),
             discard_bodies: defaults.discard_response_bodies,
@@ -289,12 +296,24 @@ impl HttpHandler {
         // Where to dial: the proxy when configured, otherwise the target.
         if via_proxy {
             // The proxy does not know what is off limits.
-            self.network.check(url, user).await?;
+            self.network.check(url).await?;
         }
-        let (mut tcp, addr) = self
+        let (tcp, addr) = self
             .network
             .dial(proxy.unwrap_or(url), user, timings)
             .await?;
+        let mut tcp: Box<dyn IoStream> = Box::new(tcp);
+        if let (Some(proxy), Some(tls)) = (proxy.filter(|p| p.scheme() == "https"), &self.proxy_tls)
+        {
+            let start = Instant::now();
+            let connector = tokio_rustls::TlsConnector::from(tls.for_url(proxy));
+            let name = crate::tls::server_name(None, proxy).map_err(|e| e.to_string())?;
+            let connected = connector.connect(name, tcp).await;
+            tcp = Box::new(
+                connected.map_err(|e| format!("tls handshake with the proxy failed: {e}"))?,
+            );
+            timings.connect_ms += ms_since(start);
+        }
 
         if let Some(proxy) = proxy.filter(|_| https) {
             let start = Instant::now();
@@ -328,7 +347,7 @@ impl HttpHandler {
             // Plaintext: HTTP/2 only with prior knowledge (and never to a proxy,
             // which speaks HTTP/1.1 absolute-form).
             use_h2 = self.version == HttpVersionPref::Http2PriorKnowledge && !via_proxy;
-            Box::new(tcp)
+            tcp
         };
 
         let io = TokioIo::new(stream);
@@ -1071,7 +1090,7 @@ fn decompress(encoding: &str, data: &[u8]) -> Result<Option<Vec<u8>>, String> {
 
 /// Send an HTTP CONNECT request over `tcp` and wait for a 2xx response.
 async fn proxy_tunnel(
-    tcp: &mut TcpStream,
+    tcp: &mut Box<dyn IoStream>,
     host: &str,
     port: u16,
     login: Option<String>,

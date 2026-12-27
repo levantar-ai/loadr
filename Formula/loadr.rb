@@ -3,28 +3,28 @@
 class Loadr < Formula
   desc "Modern load-testing tool: declarative YAML, embedded JS, many protocols"
   homepage "https://loadr.io"
-  version "1.30.0"
+  version "1.31.0"
   license "Elastic-2.0"
 
   on_macos do
     on_arm do
-      url "https://github.com/levantar-ai/loadr/releases/download/v1.30.0/loadr-aarch64-apple-darwin.tar.gz"
-      sha256 "280b37ae88bf30d2dd9059615d8ba7ee3e8a2d75726273782985563f3ddf55d8"
+      url "https://github.com/levantar-ai/loadr/releases/download/v1.31.0/loadr-aarch64-apple-darwin.tar.gz"
+      sha256 "6af607e72eaa7c02edf90a698de39beeff90c5f3be0ac73e5e8cbe9f5c0977f8"
     end
     on_intel do
-      url "https://github.com/levantar-ai/loadr/releases/download/v1.30.0/loadr-x86_64-apple-darwin.tar.gz"
-      sha256 "c939fda83be5236e9488044580982821a8f45564155884856af65d40a626ceeb"
+      url "https://github.com/levantar-ai/loadr/releases/download/v1.31.0/loadr-x86_64-apple-darwin.tar.gz"
+      sha256 "2d25667384da827126c2154c5b494defac3567fe4d89e596136de809547f600a"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/levantar-ai/loadr/releases/download/v1.30.0/loadr-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "09e1175b4775897fd13e64f15e70745126600f3870085d5b1556a8c7bb25e6c2"
+      url "https://github.com/levantar-ai/loadr/releases/download/v1.31.0/loadr-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "0b0faa77a35e6ecfb12c704efe95ee9ac0f5d5d77fae1e562a9707ad07bccf45"
     end
     on_intel do
-      url "https://github.com/levantar-ai/loadr/releases/download/v1.30.0/loadr-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "0d2f23c92bd52e26680626e623c8a4b4ca7844c6689bc3aa00885f3820c756c7"
+      url "https://github.com/levantar-ai/loadr/releases/download/v1.31.0/loadr-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "e8a9d55c4bf110a180254d9bbc855fb53ec10519622bcf8fca8ae44e1c35400b"
     end
   end
 

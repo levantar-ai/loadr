@@ -94,8 +94,12 @@ impl OtlpOutput {
             format!("http://{}", self.endpoint)
         };
         let url = format!("{}/v1/{signal}", endpoint.trim_end_matches('/'));
-        url.parse()
-            .map_err(|err| EngineError::Config(format!("otlp endpoint `{url}`: {err}")))
+        url.parse().map_err(|err| {
+            EngineError::Config(format!(
+                "otlp endpoint `{}`: {err}",
+                http_client::place(&url)
+            ))
+        })
     }
 
     pub(crate) fn grpc_headers(&self) -> GrpcHeaders {
@@ -228,7 +232,12 @@ fn endpoint(address: &str) -> Result<tonic::transport::Endpoint, tonic::transpor
 
 pub(crate) fn check(address: &str) -> Result<(), EngineError> {
     let checked = endpoint(address);
-    checked.map_err(|e| EngineError::Config(format!("otlp endpoint `{address}`: {e}")))?;
+    checked.map_err(|e| {
+        EngineError::Config(format!(
+            "otlp endpoint `{}`: {e}",
+            http_client::place(address)
+        ))
+    })?;
     Ok(())
 }
 
@@ -257,7 +266,7 @@ async fn export_grpc_once(
         match connect(endpoint).await {
             Ok(channel) => *client = Some(MetricsServiceClient::new(channel)),
             Err(err) => {
-                tracing::warn!(%endpoint, error = %err, "otlp grpc connect failed");
+                tracing::warn!(endpoint = %http_client::place(endpoint), error = %err, "otlp grpc connect failed");
                 return;
             }
         }
@@ -270,7 +279,7 @@ async fn export_grpc_once(
         request.metadata_mut().insert(key.clone(), value.clone());
     }
     if let Err(status) = active.export(request).await {
-        tracing::warn!(%endpoint, %status, "otlp grpc export failed");
+        tracing::warn!(endpoint = %http_client::place(endpoint), %status, "otlp grpc export failed");
         *client = None;
     }
 }
@@ -285,10 +294,10 @@ async fn export_http_once(
     match http_client::post(client, uri, headers, body).await {
         Ok(status) if status.is_success() => {}
         Ok(status) => {
-            tracing::warn!(%uri, %status, "otlp http export rejected");
+            tracing::warn!(uri = %http_client::place(uri), %status, "otlp http export rejected");
         }
         Err(err) => {
-            tracing::warn!(%uri, error = %err, "otlp http export failed");
+            tracing::warn!(uri = %http_client::place(uri), error = %err, "otlp http export failed");
         }
     }
 }

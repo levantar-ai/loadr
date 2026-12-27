@@ -164,7 +164,9 @@ async fn prometheus_range(
         end = end_ms / 1000,
         step = step_secs.max(1),
     );
-    let uri: Uri = url.parse().map_err(|e| format!("bad url {url}: {e}"))?;
+    let uri: Uri = url
+        .parse()
+        .map_err(|e| format!("bad url {}: {e}", http_client::place(&url)))?;
 
     let mut headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
     if let Some(tok) = token {

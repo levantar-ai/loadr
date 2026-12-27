@@ -23,6 +23,16 @@ static TLS: LazyLock<rustls::ClientConfig> = LazyLock::new(|| {
         .with_no_client_auth()
 });
 
+/// An address for messages: the rest of it can hold logins.
+pub(crate) fn place(address: &(impl ToString + ?Sized)) -> String {
+    let uri = address.to_string().parse::<Uri>().unwrap_or_default();
+    let port = uri.port().map(|port| format!(":{port}"));
+    match (uri.scheme_str(), uri.host()) {
+        (Some(scheme), Some(host)) => format!("{scheme}://{host}{}", port.unwrap_or_default()),
+        _ => "(not an address)".to_string(),
+    }
+}
+
 /// Build an HTTP/1.1 client.
 pub fn client() -> HttpClient {
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
@@ -50,7 +60,7 @@ pub(crate) async fn post(
     let response = client
         .request(request)
         .await
-        .map_err(|err| format!("request to {uri} failed: {err}"))?;
+        .map_err(|err| format!("request to {} failed: {err}", place(uri)))?;
     let status = response.status();
     // Drain the body so the connection can be reused.
     let _ = response.into_body().collect().await;
@@ -73,14 +83,33 @@ pub(crate) async fn get(
     let response = client
         .request(request)
         .await
-        .map_err(|err| format!("request to {uri} failed: {err}"))?;
+        .map_err(|err| format!("request to {} failed: {err}", place(uri)))?;
     let status = response.status();
     let body = response
         .into_body()
         .collect()
         .await
-        .map_err(|err| format!("read body from {uri}: {err}"))?
+        .map_err(|err| format!("read body from {}: {err}", place(uri)))?
         .to_bytes()
         .to_vec();
     Ok((status, body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::place;
+
+    #[test]
+    fn messages_have_no_logins() {
+        for (address, shown) in [
+            (
+                "https://me:hunter2@db.test:8086/w?p=hunter2",
+                "https://db.test:8086",
+            ),
+            ("http://[::1]:80/hunter2", "http://[::1]:80"),
+            ("http://me:hunter2 @db.test", "(not an address)"),
+        ] {
+            assert_eq!(place(address), shown);
+        }
+    }
 }

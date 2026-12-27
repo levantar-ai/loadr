@@ -102,7 +102,10 @@ impl Output for PrometheusOutput {
         }
         if let Some(url) = &self.remote_write_url {
             let uri: Uri = url.parse().map_err(|err| {
-                EngineError::Config(format!("prometheus remote_write_url `{url}`: {err}"))
+                EngineError::Config(format!(
+                    "prometheus remote_write_url `{}`: {err}",
+                    http_client::place(url)
+                ))
             })?;
             let latest = self.latest.clone();
             let interval = self.interval;
@@ -221,10 +224,10 @@ async fn push_once(client: &http_client::HttpClient, uri: &Uri, latest: &Shared)
     match http_client::post(client, uri, &headers, compressed).await {
         Ok(status) if status.is_success() => {}
         Ok(status) => {
-            tracing::warn!(%uri, %status, "prometheus remote-write rejected");
+            tracing::warn!(uri = %http_client::place(uri), %status, "prometheus remote-write rejected");
         }
         Err(err) => {
-            tracing::warn!(%uri, error = %err, "prometheus remote-write failed");
+            tracing::warn!(uri = %http_client::place(uri), error = %err, "prometheus remote-write failed");
         }
     }
 }

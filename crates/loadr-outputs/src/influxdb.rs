@@ -83,9 +83,12 @@ impl InfluxdbOutput {
             }
             None => format!("{base}/write?db={}", query_encode(&self.database)),
         };
-        let uri: Uri = url
-            .parse()
-            .map_err(|err| EngineError::Config(format!("influxdb url `{url}`: {err}")))?;
+        let uri: Uri = url.parse().map_err(|err| {
+            EngineError::Config(format!(
+                "influxdb url `{}`: {err}",
+                http_client::place(&url)
+            ))
+        })?;
         headers.push((
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -154,10 +157,10 @@ async fn push_once(client: &http_client::HttpClient, target: &Target, latest: &S
     match http_client::post(client, &target.uri, &target.headers, body.into_bytes()).await {
         Ok(status) if status.is_success() => {}
         Ok(status) => {
-            tracing::warn!(uri = %target.uri, %status, "influxdb write rejected");
+            tracing::warn!(uri = %http_client::place(&target.uri), %status, "influxdb write rejected");
         }
         Err(err) => {
-            tracing::warn!(uri = %target.uri, error = %err, "influxdb write failed");
+            tracing::warn!(uri = %http_client::place(&target.uri), error = %err, "influxdb write failed");
         }
     }
 }

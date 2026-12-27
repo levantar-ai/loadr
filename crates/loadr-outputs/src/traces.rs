@@ -220,7 +220,7 @@ impl Client {
                 client,
             } => match http_client::post(client, uri, headers, request.encode_to_vec()).await {
                 Ok(status) if status.is_success() => Ok(()),
-                Ok(status) => Err(format!("{uri} answered {status}")),
+                Ok(status) => Err(format!("{} answered {status}", http_client::place(uri))),
                 Err(e) => Err(e),
             },
             Client::Grpc {
@@ -236,7 +236,7 @@ impl Client {
                     match otlp::connect(endpoint).await {
                         Ok(channel) => *client = Some(TraceServiceClient::new(channel)),
                         Err(e) => {
-                            tracing::warn!(%endpoint, "cannot send traces: {e}");
+                            tracing::warn!(endpoint = %http_client::place(endpoint), "cannot send traces: {e}");
                             return;
                         }
                     }

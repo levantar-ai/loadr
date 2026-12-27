@@ -1,8 +1,7 @@
 # loadr Architecture
 
-loadr is a single-binary load testing platform that combines k6's scriptable, metrics-first
-model with JMeter's breadth of protocol support, assertions, and timers — implemented in Rust
-on Tokio, extensible through WASM and native plugins, and operable standalone or as a
+loadr is a single-binary load testing platform with a scriptable, metrics-first model
+and a breadth of protocols, assertions and timers — implemented in Rust on Tokio, extensible through WASM and native plugins, and operable standalone or as a
 distributed controller/agent fleet.
 
 ## Workspace layout
@@ -12,7 +11,7 @@ loadr.io/
 ├── crates/
 │   ├── loadr-core/        # Engine: scheduling, executors, VUs, metrics, thresholds, checks, lifecycle
 │   ├── loadr-config/      # YAML schema (serde + schemars), validation, ${...} interpolation, env overrides
-│   ├── loadr-js/          # Embedded JavaScript runtimes (rquickjs, V8) + k6-flavoured stdlib
+│   ├── loadr-js/          # Embedded JavaScript runtimes (rquickjs, V8) + standard library
 │   ├── loadr-protocols/   # HTTP/1.1+2, WebSocket, gRPC, GraphQL, TCP, UDP clients with phase metrics
 │   ├── loadr-plugin-api/  # Stable plugin ABI (abi_stable) + WASM WIT world + SDK helpers
 │   ├── loadr-agent/       # Controller + agent: gRPC coordination, load partitioning, HDR merge
@@ -41,12 +40,12 @@ loadr.io/
   drag in a multi-minute build plus snapshot machinery.
 - **Synchronous execution model.** loadr iterations are written as straight-line code
   (`http.get(...)`, `check(...)`, `sleep(...)`). QuickJS lets us run user code synchronously on
-  a blocking-friendly worker and bridge into Tokio for I/O, exactly like k6's goja approach.
+  a blocking-friendly worker and bridge into Tokio for I/O.
   deno_core forces an async event-loop model that complicates deterministic pacing.
 - **Sandboxing.** QuickJS exposes per-runtime memory limits and interrupt handlers; we enforce
   per-iteration wall-clock and memory budgets directly (`loadr-js::limits`).
 - **Trade-off accepted:** no JIT, so raw JS throughput is lower than V8. Load tests are
-  I/O-bound; scripting overhead is dwarfed by network time. This mirrors k6's choice of goja.
+  I/O-bound; scripting overhead is dwarfed by network time.
 - **V8 (`js.engine: v8`)** serves CPU-heavy scripts and npm imports. It uses the `v8` crate
   directly rather than deno_core, so calls stay synchronous. Each VU owns a `SharedIsolate`,
   locked per call because VUs migrate between tokio workers.
@@ -98,16 +97,16 @@ decompression are implemented in `loadr-protocols::http`.
 
 Four metric kinds: **Counter**, **Gauge**, **Rate**, **Trend** (HDR histogram,
 3 significant figures, auto-resizing). Each sample carries a tag set; aggregation keys are
-`(metric, sorted-tags)`. Built-in metrics mirror k6 (`http_req_duration`,
+`(metric, sorted-tags)`. Built-in metrics are `http_req_duration`,
 `http_req_connecting`, `http_req_tls_handshaking`, `http_req_waiting`, `http_reqs`, `vus`,
-`iterations`, `checks`, `data_sent`, `data_received`, …) plus per-protocol families. Custom
+`iterations`, `checks`, `data_sent`, `data_received`, … plus per-protocol families. Custom
 metrics are declared in YAML or created from JS. Thresholds are parsed into an expression AST
 (`p(99)<250`, `rate>0.95`, `count<100`, `avg<200`, with `abortOnFail` + `delayAbortEval`) and
 evaluated continuously; failures set exit code 99 and can abort the run.
 
 ### ADR-006: Executor model
 
-All seven k6 executors are implemented in `loadr-core::executor` against one `VuPool`
+All seven executors are implemented in `loadr-core::executor` against one `VuPool`
 abstraction. Closed models (`constant-vus`, `ramping-vus`, `per-vu-iterations`,
 `shared-iterations`) drive iterations from VU loops; open models (`constant-arrival-rate`,
 `ramping-arrival-rate`) drive a token clock that starts iterations on schedule regardless of

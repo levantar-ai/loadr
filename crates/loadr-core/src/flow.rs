@@ -10,7 +10,7 @@ use loadr_config::{
 };
 
 use crate::conditions::{CompiledCondition, ConditionResult};
-use crate::error::EngineError;
+use crate::error::{EngineError, ScriptError};
 use crate::extract::{CompiledExtractor, ExtractError};
 use crate::metrics::{BuiltinMetrics, MetricKind, RequestSamples, Tags};
 use crate::pacing::sample_think_time;
@@ -34,6 +34,30 @@ pub enum IterationOutcome {
     AbortScenario,
     /// An assertion with `abort_test` failed.
     AbortTest(String),
+}
+
+/// Report the iteration that `vu` has just ended to whoever traces the run.
+fn trace(vu: &mut VuContext, duration: Duration, interrupted: bool) {
+    let Some(spans) = vu.run.counts.spans.get() else {
+        return;
+    };
+    let error = vu.failure.take().or_else(|| vu.abort.clone());
+    // It goes to somebody else's service.
+    let error = error.map(|error| vu.run.redact(&error).into_owned());
+    let span = crate::output::IterationSpan {
+        scenario: vu.scenario.clone(),
+        vu: vu.vu_id,
+        iteration: vu.iteration.saturating_sub(1),
+        scenario_iteration: vu.scenario_iteration,
+        end_ms: crate::metrics::now_millis(),
+        duration,
+        error,
+        interrupted,
+    };
+    if spans.try_send(span).is_err() {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| tracing::warn!("iterations end faster than their traces can be sent"));
+    }
 }
 
 /// A compiled scenario: templates parsed, regexes compiled, files loaded.
@@ -620,6 +644,7 @@ impl FlowRunner {
             vu.cookies.clear();
         }
         let started = Instant::now();
+        vu.failure = None;
         let mut outcome = self.run_steps(&self.program.steps, vu, script).await;
 
         if matches!(outcome, IterationOutcome::Completed) {
@@ -641,6 +666,7 @@ impl FlowRunner {
                         // Cut short by the end of the test, so it does not count.
                         let interrupted = &vu.run.counts.interrupted;
                         interrupted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        trace(vu, started.elapsed(), true);
                         return IterationOutcome::StopVu;
                     }
                     if let (Err(e), None) = (result, &vu.abort) {
@@ -652,6 +678,7 @@ impl FlowRunner {
                             vu.metrics.rate(&self.builtins.http_req_failed, true, &tags);
                         }
                         self.record_exception(vu, "exec", &e.to_string());
+                        vu.failure = Some(e.to_string());
                     }
                 } else {
                     outcome = IterationOutcome::AbortTest(format!(
@@ -671,6 +698,7 @@ impl FlowRunner {
             started.elapsed().as_secs_f64() * 1000.0,
             &tags,
         );
+        trace(vu, started.elapsed(), false);
         if vu.abort.is_none() && matches!(outcome, IterationOutcome::Completed) {
             let rest = self
                 .program
@@ -761,9 +789,9 @@ impl FlowRunner {
                         }
                     }
                     CompiledStep::Group { name, steps } => {
-                        vu.groups.push(name.clone());
+                        let entered = vu.enter_group(name.clone());
                         let outcome = self.run_steps(steps, vu, script).await;
-                        vu.groups.pop();
+                        vu.leave_group(entered);
                         if outcome != IterationOutcome::Completed {
                             return outcome;
                         }
@@ -976,7 +1004,7 @@ impl FlowRunner {
         }
     }
 
-    /// Run branches concurrently within one iteration (k6 `http.batch`).
+    /// Run branches concurrently within one iteration.
     /// Each branch gets its own child context (fresh connection pool, copied
     /// cookies and vars); extracted variables merge back afterwards.
     async fn run_parallel(
@@ -1379,6 +1407,10 @@ impl FlowRunner {
         if !error_kind.is_empty() {
             tag_pairs.push(("error_kind", error_kind));
         }
+        let connection = vu.extensions.get::<LastConnection>();
+        let connection = connection.and_then(|last| last.0.clone());
+        let more = optional_tags(vu, response, connection.as_deref());
+        tag_pairs.extend(more.iter().map(|(name, value)| (*name, value.as_str())));
         let tags = vu.sample_tags(&tag_pairs);
         let m = &vu.metrics;
         let t = &response.timings;
@@ -1856,12 +1888,13 @@ enum ScriptInvocation {
     Eval(String),
 }
 
-/// Build a `ScriptHost` bridge for lifecycle calls (setup/teardown).
+/// Call a script with a `ScriptHost` bridge. Its errors end up in logs, metrics and
+/// reports, so there are no secrets in them.
 pub fn with_host<R>(
     runner: &FlowRunner,
     vu: &mut VuContext,
-    f: impl FnOnce(&mut dyn ScriptHost) -> R,
-) -> R {
+    f: impl FnOnce(&mut dyn ScriptHost) -> Result<R, ScriptError>,
+) -> Result<R, ScriptError> {
     let handle = tokio::runtime::Handle::current();
     let mut host = HostBridge {
         vu,
@@ -1873,7 +1906,12 @@ pub fn with_host<R>(
     tokio::task::block_in_place(|| {
         let result = f(&mut host);
         host.sessions_close();
-        result
+        let hide = |text: String| host.vu.run.redact(&text).into_owned();
+        result.map_err(|e| match e {
+            ScriptError::Exception(text) => ScriptError::Exception(hide(text)),
+            ScriptError::Runtime(text) => ScriptError::Runtime(hide(text)),
+            other => other,
+        })
     })
 }
 
@@ -2006,22 +2044,10 @@ fn run_script(
     vu: &mut VuContext,
     script: &mut dyn VuScript,
     invocation: ScriptInvocation,
-) -> Result<serde_json::Value, crate::error::ScriptError> {
-    let handle = tokio::runtime::Handle::current();
-    let mut host = HostBridge {
-        vu,
-        protocols: runner.protocols.clone(),
-        program: runner.program.clone(),
-        builtins: runner.builtins.clone(),
-        handle,
-    };
-    tokio::task::block_in_place(|| {
-        let result = match invocation {
-            ScriptInvocation::Call(name, args) => script.call_function(&mut host, &name, &args),
-            ScriptInvocation::Eval(code) => script.eval(&mut host, &code),
-        };
-        host.sessions_close();
-        result
+) -> Result<serde_json::Value, ScriptError> {
+    with_host(runner, vu, |host| match invocation {
+        ScriptInvocation::Call(name, args) => script.call_function(host, &name, &args),
+        ScriptInvocation::Eval(code) => script.eval(host, &code),
     })
 }
 
@@ -2207,6 +2233,36 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+/// The tags that samples only carry if the test asks for them. `connection` is
+/// what [`LastConnection`] says of it.
+fn optional_tags(
+    vu: &VuContext,
+    response: &ProtocolResponse,
+    connection: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let Some(system) = vu.run.counts.system_tags.get() else {
+        return Vec::new();
+    };
+    let mut parts = connection.unwrap_or_default().split('\n');
+    let (ip, tls, ocsp) = (parts.next(), parts.nth(1), parts.nth(1));
+    let text = |text: Option<&str>| text.unwrap_or_default().to_string();
+    let error = response.error.as_deref();
+    let code = match crate::protocol::error_code(response.status, error) {
+        0 => String::new(),
+        code => code.to_string(),
+    };
+    let mut tags = vec![
+        ("error", text(error)),
+        ("error_code", code),
+        ("ip", text(ip)),
+        ("tls_version", text(tls)),
+        ("ocsp_status", text(ocsp)),
+        ("url", response.url.clone()),
+    ];
+    tags.retain(|(name, value)| system.has(name) && !value.is_empty());
+    tags
+}
+
 /// The `ScriptHost` implementation backing JS stdlib calls.
 struct HostBridge<'a> {
     vu: &'a mut VuContext,
@@ -2330,6 +2386,7 @@ impl HostBridge<'_> {
         req: &HostHttpRequest,
         request: &PreparedRequest,
         response: &ProtocolResponse,
+        connection: Option<&str>,
     ) {
         let status = response.status.to_string();
         let mut extra: Vec<(&str, &str)> = req
@@ -2357,6 +2414,8 @@ impl HostBridge<'_> {
         if let (Some(expected), true) = (&expected, self.program.standalone) {
             extra.push(("expected_response", expected));
         }
+        let more = optional_tags(self.vu, response, connection);
+        extra.extend(more.iter().map(|(name, value)| (*name, value.as_str())));
         let tags = self.vu.sample_tags(&extra);
         self.vu
             .metrics
@@ -2412,7 +2471,7 @@ impl HostBridge<'_> {
         response: ProtocolResponse,
         connection: Option<Arc<str>>,
     ) -> HostHttpResponse {
-        self.emit_http_metrics(req, prepared, &response);
+        self.emit_http_metrics(req, prepared, &response, connection.as_deref());
         let discard = req
             .discard_body
             .unwrap_or(self.program.standalone && self.program.http.discard_response_bodies);
@@ -2655,13 +2714,16 @@ impl ScriptHost for HostBridge<'_> {
         let iteration = self.vu.iteration.saturating_sub(1);
         let elapsed = self.vu.run.started.read().elapsed();
         let counts = &self.vu.run.counts;
+        let in_test = |n: u64| counts.partition.get().map_or(n, |part| part.in_test(n));
         let count = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::Relaxed);
         serde_json::json!({
             "vu": self.vu.vu_id,
+            "vu_in_test": self.vu.vu_id.checked_sub(1).map_or(0, |id| in_test(id) + 1),
             "iteration": iteration,
             "scenario": self.vu.scenario.as_ref(),
             "executor": self.program.executor,
             "scenario_iteration": self.vu.scenario_iteration,
+            "scenario_iteration_in_test": in_test(self.vu.scenario_iteration),
             "scenario_start_ms": self.program.start_time.as_secs_f64() * 1000.0,
             "elapsed_ms": elapsed.as_secs_f64() * 1000.0,
             "progress": self.program.goal.progress(
@@ -2685,11 +2747,23 @@ impl ScriptHost for HostBridge<'_> {
     }
 
     fn abort(&mut self, reason: &str) {
-        self.vu.abort = Some(reason.to_string());
+        self.vu.abort = Some(self.vu.run.redact(reason).into_owned());
     }
 
-    fn secret(&self, name: &str) -> Option<String> {
-        self.vu.run.secrets.get(name).cloned()
+    fn fail_test(&mut self, reason: &str) {
+        let reason = self.vu.run.redact(reason).into_owned();
+        let mut failed = self.vu.run.counts.failed.lock();
+        failed.get_or_insert_with(|| reason.clone());
+        self.vu.failure = Some(reason);
+    }
+
+    fn test_options(&self) -> serde_json::Value {
+        let options = self.vu.run.counts.options.get();
+        options.cloned().unwrap_or_else(|| serde_json::json!({}))
+    }
+
+    fn secret(&self, name: &str) -> Result<Option<String>, String> {
+        self.vu.run.secret(name)
     }
 
     fn session_open(
@@ -2852,14 +2926,18 @@ impl ScriptHost for HostBridge<'_> {
     }
 
     fn group_push(&mut self, name: &str) {
-        self.vu.groups.push(name.to_string());
+        let entered = self.vu.enter_group(name.to_string());
+        self.vu.group_starts.push(entered);
     }
 
     fn group_pop(&mut self) {
-        self.vu.groups.pop();
+        if let Some(entered) = self.vu.group_starts.pop() {
+            self.vu.leave_group(entered);
+        }
     }
 
     fn log(&mut self, level: ScriptLogLevel, message: &str) {
+        let message = self.vu.run.redact(message);
         match level {
             ScriptLogLevel::Debug => {
                 tracing::debug!(target: "loadr::js", vu = self.vu.vu_id, "{message}")
@@ -2877,7 +2955,14 @@ impl ScriptHost for HostBridge<'_> {
     }
 
     fn env_var(&self, name: &str) -> Option<String> {
-        self.vu.env_var(name).cloned()
+        self.vu.script_env(name).cloned()
+    }
+
+    fn env_names(&self) -> Vec<String> {
+        let all = self.vu.env.keys().chain(self.vu.run.env.keys());
+        all.filter(|name| self.vu.script_env(name).is_some())
+            .cloned()
+            .collect()
     }
 
     fn save_image(&self, path: &str, data: &[u8]) -> Result<(), String> {

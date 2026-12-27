@@ -60,7 +60,7 @@ $ loadr run test.yaml
 | | **k6** | **JMeter** | **loadr** |
 |---|---|---|---|
 | Test format | JavaScript | XML (GUI) | **YAML + JS, JSON-Schema-validated** |
-| Open & closed load models | ✅ | partial | ✅ all 7 k6 executors |
+| Open & closed load models | ✅ | partial | ✅ all 7 executors |
 | Protocols built in | HTTP, WS, gRPC | many | **HTTP/1.1+2, WS, SSE, gRPC (+reflection), GraphQL, TCP, UDP** — plus Redis, SQL (PostgreSQL/MySQL) and MongoDB as installable native plugins |
 | JMeter-style assertions/extractors/timers | ❌ | ✅ | ✅ JSONPath, XPath, CSS, regex, boundary; constant/uniform/gaussian/throughput timers |
 | Plugins | Go/xk6 rebuild | jars | **WASM (sandboxed) + native, no rebuild** |

@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::{BufRead as _, PipeReader, PipeWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -14,15 +15,20 @@ use std::time::Duration;
 
 use futures::{SinkExt as _, StreamExt as _};
 use loadr_core::session::{Payload, SessionCommand, SessionEvent, SessionIo};
+use loadr_protocols::Network;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, OnceCell};
+use tokio::task::JoinSet;
+use tokio_tungstenite::client_async_tls_with_config;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
+use url::Url;
 
 /// The DevTools commands that `browser.js` needs. Others can read and write files
 /// of this machine or reach the pages of other VUs.
@@ -36,6 +42,7 @@ const ALLOWED: &[&str] = &[
     "Emulation.setDefaultBackgroundColorOverride",
     "Emulation.setDeviceMetricsOverride",
     "Emulation.setEmulatedMedia",
+    "Emulation.setEmulatedVisionDeficiency",
     "Emulation.setFocusEmulationEnabled",
     "Emulation.setGeolocationOverride",
     "Emulation.setLocaleOverride",
@@ -85,6 +92,7 @@ const ALLOWED: &[&str] = &[
     "Target.createBrowserContext",
     "Target.createTarget",
     "Target.disposeBrowserContext",
+    "Target.setAutoAttach",
     "Target.setDiscoverTargets",
 ];
 
@@ -189,6 +197,7 @@ impl Pipe {
             pipe: self.clone(),
             id,
             session: String::new(),
+            filtered: false,
         };
         self.send(&json!({ "id": id, "method": "Target.attachToBrowserTarget" }));
         let answer = messages.recv().await.ok_or(GONE)?;
@@ -236,6 +245,8 @@ struct Member {
     pipe: Arc<Pipe>,
     id: u64,
     session: String,
+    /// Whether all of Chrome's connections go through `filter.rs`.
+    filtered: bool,
 }
 
 impl Member {
@@ -247,6 +258,16 @@ impl Member {
             routes.as_ref()?.sessions.get(session).copied()
         });
         let checked = match owner {
+            // Outside of a page, this reaches everything in the browser.
+            Some(_)
+                if command["method"] == "Target.setAutoAttach"
+                    && command["sessionId"] == self.session.as_str() =>
+            {
+                Err("only pages can attach to workers".to_string())
+            }
+            Some(_) if self.filtered && !command["params"]["proxyServer"].is_null() => {
+                Err("this test blocks hosts or addresses, which a proxy would not follow".into())
+            }
             Some(id) if id == self.id => allowed(&command),
             _ => Err("this page is closed".to_string()),
         };
@@ -276,13 +297,34 @@ impl Drop for Member {
     }
 }
 
-pub(crate) type SharedChrome = Arc<OnceCell<Chrome>>;
+pub(crate) type SharedChrome = Arc<Launcher>;
+
+/// Starts Chrome when it is first needed.
+#[derive(Default)]
+pub(crate) struct Launcher {
+    chrome: OnceCell<Chrome>,
+    pub(crate) network: Arc<Network>,
+}
+
+impl Launcher {
+    pub(crate) fn new(network: Arc<Network>) -> Self {
+        Launcher {
+            chrome: OnceCell::new(),
+            network,
+        }
+    }
+
+    async fn chrome(&self) -> Result<&Chrome, String> {
+        self.chrome.get_or_try_init(|| launch(&self.network)).await
+    }
+}
 
 /// A running Chrome. Dropping it ends the process and removes its files.
 pub(crate) struct Chrome {
     pipe: Arc<Pipe>,
     process: Child,
     profile: PathBuf,
+    filter: Option<JoinSet<()>>,
 }
 
 impl Drop for Chrome {
@@ -330,22 +372,63 @@ const FLAGS: &[&str] = &[
     "--use-mock-keychain",
 ];
 
-/// Start Chrome, without its sandbox only where that does not work: as root, and
-/// in most containers.
-async fn launch() -> Result<Chrome, String> {
-    // shortcut: Chrome on Windows takes inherited handles instead of descriptors; add
-    // `--remote-debugging-io-pipes` when someone can test it there.
-    if cfg!(not(unix)) {
-        return Err("browser pages in scripts need Linux or macOS".to_string());
+/// [`FLAGS`], and what the person who runs the test wants changed about them.
+fn flags(
+    network: &Network,
+    filter: Option<u16>,
+    setting: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let setting = |name: &str| setting(name).unwrap_or_default();
+    let words = |text: &str| -> Vec<String> {
+        let words = text.split_whitespace();
+        words
+            .map(|word| format!("--{}", word.trim_start_matches('-')))
+            .collect()
+    };
+    let name = |flag: &str| flag.split('=').next().unwrap_or_default().to_string();
+    let mut without = words(&setting("LOADR_BROWSER_WITHOUT_ARGS"));
+    if matches!(setting("LOADR_BROWSER_HEADLESS").as_str(), "false" | "0") {
+        without.push("--headless".to_string());
     }
-    launch_program(&crate::chrome_executable()?).await
+    let own = words(&setting("LOADR_BROWSER_ARGS"));
+    // Chrome takes the last of several flags with the same name.
+    without.extend(own.iter().map(|flag| name(flag)));
+    without.retain(|flag| flag != "--remote-debugging-pipe");
+    let mut flags: Vec<String> = FLAGS.iter().map(ToString::to_string).collect();
+    flags.retain(|flag| !without.contains(&name(flag)));
+    let rules = network.resolver_rules();
+    if let Some(port) = filter {
+        flags.push(format!("--proxy-server=socks5://127.0.0.1:{port}"));
+        // This machine's own addresses are no exception, and neither are calls.
+        flags.push("--proxy-bypass-list=<-loopback>".to_string());
+        flags.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
+    } else if !rules.is_empty() {
+        flags.push(format!("--host-resolver-rules={rules}"));
+    }
+    flags.extend(own);
+    flags
 }
 
-async fn launch_program(program: &Path) -> Result<Chrome, String> {
+/// Start Chrome, without its sandbox only where that does not work: as root, and
+/// in most containers.
+async fn launch(network: &Arc<Network>) -> Result<Chrome, String> {
+    let program = crate::chrome_executable()?;
+    let filter = match network.blocks() {
+        true => Some(crate::filter::start(network.clone()).await),
+        false => None,
+    };
+    let (port, filter) = filter.transpose().map_err(|e| e.to_string())?.unzip();
+    let flags = flags(network, port, |name| std::env::var(name).ok());
+    let mut chrome = launch_program(&program, &flags).await?;
+    chrome.filter = filter;
+    Ok(chrome)
+}
+
+async fn launch_program(program: &Path, flags: &[String]) -> Result<Chrome, String> {
     let failed = |problem| format!("cannot start {}: {problem}", program.display());
-    match start(program, false).await {
+    match start(program, flags, false).await {
         Err(first) if is_about_sandbox(&first) => {
-            let second = start(program, true).await;
+            let second = start(program, flags, true).await;
             let chrome = second.map_err(|second| failed(format!("{first}; {second}")))?;
             tracing::warn!("Chrome's sandbox does not work here, so it runs without");
             Ok(chrome)
@@ -381,55 +464,82 @@ fn use_descriptors_3_and_4(command: &mut Command) {
     }
 }
 
-async fn start(program: &Path, unprotected: bool) -> Result<Chrome, String> {
+/// Chrome on Windows does not have such descriptors, but takes handles that it inherits.
+#[cfg(windows)]
+fn inheritable(end: &impl std::os::windows::io::AsRawHandle) -> std::io::Result<usize> {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+    let handle = end.as_raw_handle();
+    // SAFETY: `end` keeps the handle open.
+    match unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } {
+        0 => Err(std::io::Error::last_os_error()),
+        _ => Ok(handle as usize),
+    }
+}
+
+/// Run `command` with a pipe to it and one from it.
+fn spawn(mut command: Command) -> std::io::Result<(Child, PipeWriter, PipeReader)> {
+    let (its_commands, commands) = std::io::pipe()?;
+    let (answers, its_answers) = std::io::pipe()?;
+    #[cfg(unix)]
+    {
+        command.stdin(its_commands).stdout(its_answers);
+        use_descriptors_3_and_4(&mut command);
+        let process = command.spawn()?;
+        // With `command` goes this process's copy of Chrome's ends.
+        Ok((process, commands, answers))
+    }
+    #[cfg(windows)]
+    {
+        let (its_commands_id, its_answers_id) =
+            (inheritable(&its_commands)?, inheritable(&its_answers)?);
+        let ends = format!("--remote-debugging-io-pipes={its_commands_id},{its_answers_id}");
+        command.arg(ends).stdin(Stdio::null()).stdout(Stdio::null());
+        let process = command.spawn()?;
+        drop((its_commands, its_answers));
+        Ok((process, commands, answers))
+    }
+}
+
+async fn start(program: &Path, flags: &[String], unprotected: bool) -> Result<Chrome, String> {
     let profile = crate::unique_user_data_dir();
     std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
     let mut command = Command::new(program);
     command
-        .args(FLAGS)
+        .args(flags)
         .arg(format!("--user-data-dir={}", profile.display()));
     if unprotected {
         command.arg("--no-sandbox");
     }
     command
         .arg("about:blank")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    use_descriptors_3_and_4(&mut command);
-    let mut process = command.spawn().map_err(|e| e.to_string())?;
-    let streams = (
-        process.stdin.take(),
-        process.stdout.take(),
-        process.stderr.take(),
-    );
+    let (mut process, mut commands, answers) = spawn(command).map_err(|e| e.to_string())?;
+    let stderr = process.stderr.take();
     let (pipe, mut outgoing) = Pipe::new();
     let chrome = Chrome {
         pipe: pipe.clone(),
         process,
         profile,
+        filter: None,
     };
-    let (Some(mut stdin), Some(stdout), Some(stderr)) = streams else {
-        return Err("no pipes".to_string());
-    };
+    let stderr = stderr.ok_or("no pipe for its messages")?;
     // Every message ends with a zero byte. JSON has none, and `Member::send` only
-    // passes on what it could parse.
-    tokio::spawn(async move {
-        while let Some(command) = outgoing.recv().await {
+    // passes on what it could parse. Threads, since Windows can only wait for such pipes.
+    std::thread::spawn(move || {
+        while let Some(command) = outgoing.blocking_recv() {
             let mut command = command.into_bytes();
             command.push(0);
-            if stdin.write_all(&command).await.is_err() {
+            if commands.write_all(&command).is_err() {
                 break;
             }
         }
     });
     let reader = pipe.clone();
-    tokio::spawn(async move {
-        let mut stdout = BufReader::with_capacity(64 << 10, stdout);
+    std::thread::spawn(move || {
+        let mut answers = std::io::BufReader::with_capacity(64 << 10, answers);
         let mut message = Vec::new();
-        while matches!(stdout.read_until(0, &mut message).await, Ok(1..)) {
+        while matches!(answers.read_until(0, &mut message), Ok(1..)) {
             message.pop();
             if let Ok(message) = String::from_utf8(std::mem::take(&mut message)) {
                 reader.deliver(message);
@@ -465,8 +575,7 @@ async fn start(program: &Path, unprotected: bool) -> Result<Chrome, String> {
 /// Where a client that needs a WebSocket can reach a Chrome of its own. The address holds
 /// a secret, and is gone once the client has connected.
 pub(crate) async fn address(chrome: &SharedChrome) -> Result<String, String> {
-    let chrome = chrome.get_or_try_init(launch).await?;
-    let (member, mut messages) = chrome.pipe.join().await?;
+    let (member, mut messages) = chrome.chrome().await?.pipe.join().await?;
     let listener = TcpListener::bind("127.0.0.1:0").await;
     let listener = listener.map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
@@ -518,7 +627,65 @@ pub(crate) async fn address(chrome: &SharedChrome) -> Result<String, String> {
     Ok(address)
 }
 
-pub(crate) async fn session(chrome: SharedChrome, io: SessionIo) {
+/// What a script connects with.
+#[derive(Default, Deserialize)]
+pub(crate) struct Connect {
+    /// Of a Chrome that someone else started: `ws://host:port/devtools/browser/...`.
+    address: Option<String>,
+}
+
+type Joined = (Member, mpsc::UnboundedReceiver<String>);
+
+/// Connect to a Chrome that someone else started, until the member is gone.
+async fn join_at(address: &str, network: &Network, user: u64) -> Result<Joined, String> {
+    if network.blocks() {
+        return Err("this test blocks hosts or addresses, which a browser that \
+                    is already running would not follow"
+            .to_string());
+    }
+    let url = Url::parse(address).map_err(|e| format!("the browser's address: {e}"))?;
+    // The rest may hold a secret.
+    let host = url.host_str().unwrap_or_default();
+    let failed = |e: String| format!("cannot connect to the browser at {host}: {e}");
+    let connecting = async {
+        let (tcp, _) = network.dial(&url, user, &mut Default::default()).await?;
+        // Screenshots can be large.
+        let config = WebSocketConfig::default();
+        let config = config.max_message_size(None).max_frame_size(None);
+        client_async_tls_with_config(address, tcp, Some(config), None)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    let connected = tokio::time::timeout(Duration::from_secs(20), connecting).await;
+    let connected = connected.unwrap_or_else(|_| Err("no answer within 20 s".to_string()));
+    let (mut outgoing, mut incoming) = connected.map_err(failed)?.0.split();
+
+    let (pipe, mut commands) = Pipe::new();
+    tokio::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            if outgoing.send(Message::text(command)).await.is_err() {
+                break;
+            }
+        }
+        let _ = outgoing.close().await;
+    });
+    // Only members keep the connection.
+    let reader = Arc::downgrade(&pipe);
+    tokio::spawn(async move {
+        while let Some(Ok(message)) = incoming.next().await {
+            let Some(pipe) = reader.upgrade() else { return };
+            if let Message::Text(message) = message {
+                pipe.deliver(message.to_string());
+            }
+        }
+        if let Some(pipe) = reader.upgrade() {
+            *pipe.routes.lock() = None;
+        }
+    });
+    pipe.join().await.map_err(failed)
+}
+
+pub(crate) async fn session(chrome: SharedChrome, connect: Connect, user: u64, io: SessionIo) {
     let SessionIo {
         mut commands,
         events,
@@ -532,15 +699,19 @@ pub(crate) async fn session(chrome: SharedChrome, io: SessionIo) {
         }
     };
     // Chrome outlives this VU, so it must not run on the VU's runtime.
+    let filtered = chrome.network.blocks();
     let joined = shared.spawn(async move {
-        let chrome = chrome.get_or_try_init(launch).await?;
-        chrome.pipe.join().await
+        match connect.address {
+            Some(address) => join_at(&address, &chrome.network, user).await,
+            None => chrome.chrome().await?.pipe.join().await,
+        }
     });
-    let (member, mut messages) = match joined.await {
+    let (mut member, mut messages) = match joined.await {
         Ok(Ok(joined)) => joined,
         Ok(Err(e)) => return give_up(e).await,
         Err(e) => return give_up(e.to_string()).await,
     };
+    member.filtered = filtered;
     let open = SessionEvent::new("open", Payload::Json(json!(member.session)));
     events.send(open).await;
 
@@ -548,6 +719,7 @@ pub(crate) async fn session(chrome: SharedChrome, io: SessionIo) {
         let message = tokio::select! {
             command = commands.recv() => match command {
                 None => break,
+                Some(SessionCommand { kind, .. }) if kind == "leave" => break,
                 Some(SessionCommand { payload: Payload::Text(command), .. }) => {
                     match member.send(&command) {
                         Ok(()) => continue,
@@ -575,6 +747,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flags_of_a_test() {
+        let defaults = loadr_config::HttpDefaults {
+            hosts: [("*.shop.test".to_string(), "127.0.0.1".to_string())].into(),
+            ..Default::default()
+        };
+        let network = Network::new(&defaults).expect("network");
+        let with = |name: &str| {
+            let value = match name {
+                "LOADR_BROWSER_HEADLESS" => "false",
+                "LOADR_BROWSER_ARGS" => "window-size=800,600 --password-store=gnome",
+                _ => "mute-audio",
+            };
+            Some(value.to_string())
+        };
+        let flags = flags(&network, None, with);
+        for gone in ["--headless=new", "--mute-audio", "--password-store=basic"] {
+            assert!(
+                FLAGS.contains(&gone) && !flags.contains(&gone.to_string()),
+                "{gone}"
+            );
+        }
+        let rules = "--host-resolver-rules=MAP *.shop.test 127.0.0.1";
+        for there in [
+            rules,
+            "--window-size=800,600",
+            "--password-store=gnome",
+            FLAGS[1],
+        ] {
+            assert!(flags.contains(&there.to_string()), "{there}");
+        }
+        assert_eq!(super::flags(&Network::default(), None, |_| None), FLAGS);
+    }
+
+    #[test]
     fn scripts_cannot_reach_files_or_other_commands() {
         let command = |method: &str, url: &str| {
             allowed(&json!({ "method": method, "params": { "url": url } }))
@@ -595,8 +801,62 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn joins_a_chrome_that_is_already_there() {
+        let profile = crate::unique_user_data_dir();
+        std::fs::create_dir_all(&profile).unwrap();
+        let mut command = Command::new(crate::chrome_executable().unwrap());
+        command
+            .args([
+                "--headless=new",
+                "--no-sandbox",
+                "--remote-debugging-port=0",
+            ])
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        let mut process = command.spawn().unwrap();
+        let mut address = None;
+        for _ in 0..100 {
+            let text = std::fs::read_to_string(profile.join("DevToolsActivePort"));
+            address = text.ok().and_then(|text| {
+                let (port, path) = text.split_once('\n')?;
+                Some(format!("ws://127.0.0.1:{port}{}", path.trim()))
+            });
+            if address.as_ref().is_some_and(|at| at.contains("/devtools/")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let address = address.expect("Chrome's address");
+        let network = Network::default();
+        let (member, mut messages) = join_at(&address, &network, 1).await.unwrap();
+        let session = &member.session;
+        let version = json!({ "id": 7, "method": "Browser.getVersion", "sessionId": session });
+        member.pipe.send(&version);
+        let answer = loop {
+            let answer = messages.recv().await.expect("still connected");
+            if answer.contains("Chrome/") {
+                break answer;
+            }
+        };
+        assert!(answer.contains("\"product\""), "{answer}");
+
+        let defaults = loadr_config::HttpDefaults {
+            block_ips: vec!["127.0.0.0/8".parse().unwrap()],
+            ..Default::default()
+        };
+        let blocked = join_at(&address, &Network::new(&defaults).unwrap(), 1).await;
+        assert!(blocked.is_err_and(|e| e.contains("this test blocks")));
+        // Someone else's Chrome stays when its last member leaves.
+        drop((member, messages));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(process.try_wait().unwrap().is_none());
+        let _ = process.kill().await;
+        let _ = std::fs::remove_dir_all(&profile);
+    }
+
     /// Like the tests in `tests/`, this fails where Chrome does not start.
-    #[cfg(unix)]
     #[tokio::test]
     async fn an_address_needs_its_secret_and_works_once() {
         let chrome = SharedChrome::default();
@@ -633,7 +893,7 @@ mod tests {
             let script = format!("#!/bin/sh\necho start >> \"$0.log\"\necho '{says}' >&2\necho '#0 0x1' >&2\nexit 1\n");
             std::fs::write(&program, script).unwrap();
             std::fs::set_permissions(&program, Permissions::from_mode(0o755)).unwrap();
-            assert!(launch_program(&program).await.is_err());
+            assert!(launch_program(&program, &[]).await.is_err());
             let log = std::fs::read_to_string(dir.join("chrome.log")).unwrap();
             assert_eq!(log.lines().count(), starts, "{says}");
             std::fs::remove_file(dir.join("chrome.log")).unwrap();

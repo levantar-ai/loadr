@@ -9,12 +9,14 @@ use base64::Engine as _;
 use hmac::{KeyInit as _, Mac as _, SimpleHmac};
 use loadr_core::metrics::MetricKind;
 use loadr_core::script::{HostHttpRequest, HostHttpResponse, ScriptHost, ScriptLogLevel};
+use md4::Md4;
 use md5::Md5;
 use rand::Rng as _;
+use ripemd::Ripemd160;
 use rquickjs::function::{Func, Opt};
 use rquickjs::{ArrayBuffer, Coerced, Ctx, Exception, FromJs, Object, TypedArray, Value};
 use sha1::Sha1;
-use sha2::{Digest as _, Sha256, Sha384, Sha512};
+use sha2::{Digest as _, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 
 use crate::host_bridge::HostCell;
 
@@ -118,6 +120,14 @@ pub fn register<'js>(ctx: &Ctx<'js>, host: &HostCell) -> rquickjs::Result<()> {
         "__loadr_env",
         Func::from(move |name: String| -> Option<String> {
             h.with_host(|host| host.env_var(&name)).ok().flatten()
+        }),
+    )?;
+
+    let h = host.clone();
+    globals.set(
+        "__loadr_env_names",
+        Func::from(move || -> Vec<String> {
+            h.with_host(|host| host.env_names()).unwrap_or_default()
         }),
     )?;
 
@@ -523,7 +533,11 @@ pub(crate) fn digest_bytes(algo: &str, data: &[u8]) -> Option<Vec<u8>> {
         "sha384" => Some(Sha384::digest(data).to_vec()),
         "sha512" => Some(Sha512::digest(data).to_vec()),
         "sha1" => Some(Sha1::digest(data).to_vec()),
+        "sha512_224" => Some(Sha512_224::digest(data).to_vec()),
+        "sha512_256" => Some(Sha512_256::digest(data).to_vec()),
+        "ripemd160" => Some(Ripemd160::digest(data).to_vec()),
         "md5" => Some(Md5::digest(data).to_vec()),
+        "md4" => Some(Md4::digest(data).to_vec()),
         _ => None,
     }
 }
@@ -541,7 +555,11 @@ pub(crate) fn hmac_bytes(algo: &str, key: &[u8], data: &[u8]) -> Option<Vec<u8>>
         "sha384" => mac!(Sha384),
         "sha512" => mac!(Sha512),
         "sha1" => mac!(Sha1),
+        "sha512_224" => mac!(Sha512_224),
+        "sha512_256" => mac!(Sha512_256),
+        "ripemd160" => mac!(Ripemd160),
         "md5" => mac!(Md5),
+        "md4" => mac!(Md4),
         _ => None,
     }
 }
@@ -604,7 +622,7 @@ pub(crate) fn b64_decode_bytes(data: &str, variant: Option<&str>) -> Result<Vec<
 
 fn b64_engine(variant: Option<&str>) -> Result<&'static base64::engine::GeneralPurpose, String> {
     match variant {
-        // "s" is k6's "return a string" format flag; we always return strings.
+        // "s" asks for a string, which is what this always returns.
         None | Some("std") | Some("s") => Ok(&STANDARD),
         Some("rawstd") => Ok(&STANDARD_NO_PAD),
         Some("url") => Ok(&URL_SAFE),

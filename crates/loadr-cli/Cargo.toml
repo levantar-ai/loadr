@@ -1,6 +1,6 @@
 [package]
 name = "loadr-cli"
-description = "loadr: a modern load testing platform — k6 + JMeter in one binary"
+description = "loadr: a modern load testing platform in one binary"
 version.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -33,11 +33,11 @@ tokio-util = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
-owo-colors = { workspace = true }
 indicatif = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+thiserror = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 hyper-rustls = { workspace = true }
@@ -47,13 +47,15 @@ http = { workspace = true }
 bytes = { workspace = true }
 base64 = { workspace = true }
 humantime = { workspace = true }
+indexmap = { workspace = true }
 url = { workspace = true }
 async-trait = { workspace = true }
 parking_lot = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }
 
 [dev-dependencies]
 loadr-testserver = { workspace = true }
-tempfile = { workspace = true }

@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 loadr-core = { workspace = true }
 loadr-config = { workspace = true }
+loadr-protocols = { workspace = true }
 tokio = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true }
@@ -20,10 +21,14 @@ bytes = { workspace = true }
 parking_lot = { workspace = true }
 rand = { workspace = true }
 tokio-tungstenite = { workspace = true }
+url = { workspace = true }
 chromiumoxide = { version = "0.9.1", features = ["bytes"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
 loadr-testserver = { workspace = true }

@@ -57,10 +57,10 @@ is rejected.
 per run after encoding. For runs started any other way, the controller reads
 them from its storage directory.
 
-This includes the local files and npm packages the script imports, but not files
-it reads with `open()` or a gRPC client's `load()`; those must exist in the agent's
-working directory. Local files must be in or below the plan's directory; `node_modules`
-may also be in a parent directory. pnpm needs `node-linker=hoisted`.
+This includes the files that a script imports, opens before its first iteration or gives to a
+gRPC client's `load()`, its npm packages, and the client certificates in `tlsAuth`. Local
+files must be in or below the plan's directory; `node_modules` may also be in a parent
+directory. pnpm needs `node-linker=hoisted`.
 
 ## Operating notes
 

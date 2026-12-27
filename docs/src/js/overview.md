@@ -80,17 +80,22 @@ export function buy() { http.post(`${__ENV.BASE_URL}/cart`, { sku: 1 }); }
   `stages`), `thresholds`, `tags`, `hosts`, `userAgent`, `maxRedirects`,
   `insecureSkipTLSVerify`, `discardResponseBodies`, `noConnectionReuse` and those in
   the table below. loadr warns about any other. Without `options` the test is one
-  iteration.
+  iteration. Most have a [flag](../getting-started/cli.md#changing-a-test-from-the-command-line) too.
+- `loadr new` writes a first script to start from.
+- A threshold on something that never happened, such as `http_reqs: ['count>0']` without
+  a request, counts as zero. In YAML tests it passes.
 - The test's clock starts once every user has loaded the script.
 - An iteration may take 10 minutes, and starts without cookies.
 - `handleSummary(data)` may return an object of files to write, by path, with
   `stdout` for the console. They must be in the working directory or the test's
   directory, not hidden, and end in `.json`, `.html`, `.txt`, `.xml`, `.csv` or
   `.md`. Project files such as `package.json` are refused; other files with that
-  name are replaced. `data.metrics.<name>.values` holds the results.
+  name are replaced. `data.metrics.<name>.values` holds the results, and
+  `data.root_group` the checks of each group. If it fails, loadr prints its own summary.
 - `js.standalone: true` gives a YAML test the same cookie and summary behaviour.
-- Scripts run directly use V8. With `--controller`, `-e KEY=VALUE` is refused:
-  set the variables where the agents run.
+- Scripts run directly use V8, and the proxies in `HTTP_PROXY`, `HTTPS_PROXY` and
+  `NO_PROXY`. With `--controller`, `-e KEY=VALUE` is refused: set the variables where the
+  agents run.
 
 | Option | Effect |
 |---|---|
@@ -100,11 +105,19 @@ export function buy() { http.post(`${__ENV.BASE_URL}/cart`, { sku: 1 }); }
 | `noCookiesReset` | keep cookies from one iteration to the next |
 | `summaryTrendStats` | what the summary shows for timings, e.g. `['avg', 'p(99.9)', 'count']` |
 | `throw` | requests that get no response throw |
-| `tlsAuth`, `tlsVersion` | one client certificate `[{ cert, key }]` in PEM format; `{ min: 'tls1.2', max: 'tls1.3' }` |
+| `tlsAuth` | client certificates in PEM format, `[{ cert, key, password, domains: ['*.example.com'] }]`; of several without `domains` the first is used |
+| `tlsVersion`, `tlsCipherSuites` | `{ min: 'tls1.0', max: 'tls1.3' }`, by default from `tls1.2`; ciphers up to TLS 1.2, [old ones too](../protocols/http.md#old-servers) |
+| `tlsAIAFetch` | get the issuer of a certificate if the server left it out |
+| `blockHostnames`, `blacklistIPs` | hosts (`*.example.com`) and addresses (`10.0.0.0/8`) never to connect to |
+| `dns`, `localIPs` | `{ ttl: '5m', select: 'random', policy: 'preferIPv4' }`; addresses of this machine to connect from |
+| `noVUConnectionReuse` | new connections in every iteration |
+| `systemTags` | the built-in tags that samples carry |
+| `summaryTimeUnit` | `'s'`, `'ms'` or `'us'` |
+| `setupTimeout`, `teardownTimeout`, `handleSummaryTimeout` | time limits of these functions |
+| `httpDebug`, `consoleOutput`, `paused`, `executionSegment`, ... | about one run; see the flags of the same names |
 | `env` of a scenario | adds to `__ENV` in that scenario |
 
-loadr does not send the key in `tlsAuth` to agents and refuses such a test with
-`--controller`: name the files in a YAML test's `tls:` block instead.
+With `--controller`, agents get the certificates and keys in `tlsAuth` too.
 
 ## Choosing an engine
 
@@ -135,16 +148,18 @@ and dynamic `import()` work as they do in Node, with these limits:
   Packages that need others (`fs`, `net`, `http`, ...) fail to load.
 - `crypto` has hashes, HMAC, random values, RSA and EC signatures with keys in PEM
   format, AES in CBC, CTR and GCM mode, RSA encryption, PBKDF2 and HKDF. That covers
-  creating and checking tokens with `jsonwebtoken`. It cannot generate RSA keys.
+  creating and checking tokens with `jsonwebtoken`. It cannot generate RSA keys, which
+  `crypto.subtle` can.
 - These globals are provided: `Buffer`, `process`, `performance`, `URL`, `URLSearchParams`, `TextEncoder`,
-  `TextDecoder` (UTF-8 only), `Event`, `EventTarget`, `queueMicrotask`,
+  `TextDecoder` (UTF-8 only), `Event`, `EventTarget`, `AbortController`, `Blob`, the web streams, `queueMicrotask`,
   `setTimeout`, `setInterval`, `setImmediate` and their `clear` functions.
 - Timers fire while loadr waits for a promise your function returned, and count
   towards `timeout`. Any still waiting when the function finishes are dropped.
 - Imports may only read from the test's project (the closest directory with a
   `package.json` below your home directory, or else the test's directory) and from
   the `node_modules` of that directory and its parents, stopping below any that
-  every user can write to, such as `/tmp`.
+  every user can write to, such as `/tmp`. Files of the same git repository and those
+  below an `--allow-read <DIR>` can be imported too.
 - `https://` imports run whatever the server returns, with the same rights as your
   script: like an npm package, they can use `open()` on files in the test's
   directory, `__ENV` and secrets, and send requests. Pin a version and use hosts

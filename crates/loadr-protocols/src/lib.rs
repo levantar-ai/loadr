@@ -11,8 +11,9 @@
 //! - [`GrpcHandler`] — dynamic gRPC from `.proto` files (compiled in-process)
 //!   or server reflection; all four call shapes.
 //! - [`TcpHandler`] / [`UdpHandler`] — raw socket round trips.
+//! - a Redis client for scripts (`import redis from "loadr/redis"`).
 //!
-//! Redis, PostgreSQL and MySQL are no longer built in: each is its own
+//! For YAML tests, Redis, PostgreSQL and MySQL are not built in: each is its own
 //! runtime-loadable native protocol plugin (`loadr plugin install redis` /
 //! `postgres` / `mysql`) so heavy or transport-specific drivers stay out of the
 //! core binary. The MySQL plugin alone carries `sqlx-mysql`'s transitive `rsa`
@@ -21,10 +22,16 @@
 //! Use [`builtin_registry`] to build a [`ProtocolRegistry`] with everything
 //! registered under its YAML name plus scheme aliases.
 
+mod certs;
+mod deflate;
 mod graphql;
 mod grpc;
 mod http;
 mod net;
+mod old_tls;
+mod pem;
+mod proxy;
+mod redis;
 mod socket;
 mod sse;
 mod tls;
@@ -35,6 +42,7 @@ use std::sync::Arc;
 pub use graphql::GraphqlHandler;
 pub use grpc::GrpcHandler;
 pub use http::{HttpHandler, DEFAULT_USER_AGENT};
+pub use net::Network;
 pub use socket::{TcpHandler, UdpHandler};
 pub use sse::SseHandler;
 pub use ws::WsHandler;
@@ -67,8 +75,10 @@ pub fn builtin_registry(
 
     registry.register(Arc::new(GrpcHandler::new(http_defaults, base_dir)?));
 
-    registry.register(Arc::new(TcpHandler::new()));
-    registry.register(Arc::new(UdpHandler::new()));
+    registry.register(Arc::new(TcpHandler::new(http_defaults)?));
+    registry.register(Arc::new(UdpHandler::new(http_defaults)?));
+
+    registry.register(Arc::new(redis::RedisHandler::new(http_defaults, base_dir)?));
 
     Ok(registry)
 }

@@ -5,8 +5,8 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use crate::color::Colorize as _;
 use clap::Args;
-use owo_colors::OwoColorize;
 
 #[derive(Args)]
 pub struct PayloadArgs {

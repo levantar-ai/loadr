@@ -434,3 +434,29 @@ scenarios:
         "no latency percentiles recorded"
     );
 }
+
+/// Not after the grace period, which is for iterations that still run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fixed_rate_ends_with_its_schedule() {
+    let result = run(
+        r#"
+scenarios:
+  constant:
+    executor: constant-arrival-rate
+    rate: 100
+    duration: 500ms
+    pre_allocated_vus: 5
+    flow: [ { request: { url: "http://x/" } } ]
+  ramping:
+    executor: ramping-arrival-rate
+    start_rate: 50
+    pre_allocated_vus: 5
+    stages: [ { duration: 500ms, target: 100 } ]
+    flow: [ { request: { url: "http://x/" } } ]
+"#,
+        Arc::new(RecordingHandler::default()),
+    )
+    .await;
+    let took = result.summary.duration_secs;
+    assert!((0.4..10.0).contains(&took), "{took}s");
+}

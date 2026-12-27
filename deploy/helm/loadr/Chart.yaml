@@ -7,4 +7,4 @@ appVersion: "0.1.0"
 home: https://loadr.io
 sources:
   - https://loadr.io
-keywords: [load-testing, performance, k6, jmeter]
+keywords: [load-testing, performance]

@@ -79,6 +79,9 @@
     class TextDecoder {
       #fatal;
       #keepBom;
+      // The start of a character whose end comes with the next call.
+      #rest = [];
+      #begun = false;
       constructor(label = "utf-8", { fatal = false, ignoreBOM = false } = {}) {
         if (!/^\s*utf-?8\s*$/i.test(label)) {
           throw new RangeError(`TextDecoder: only utf-8 is supported, not "${label}"`);
@@ -90,9 +93,30 @@
         return "utf-8";
       }
       decode(bytes = new Uint8Array(), { stream = false } = {}) {
-        if (stream) throw new TypeError("TextDecoder: stream decoding is not supported");
+        if (stream || this.#rest.length) {
+          const more = ArrayBuffer.isView(bytes)
+            ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+            : new Uint8Array(bytes);
+          const rest = this.#rest;
+          bytes = new Uint8Array(rest.length + more.length);
+          bytes.set(rest);
+          bytes.set(more, rest.length);
+          let end = bytes.length;
+          if (stream) {
+            // Where the last character starts, if it is not complete.
+            let start = end - 1;
+            while (start > end - 4 && (bytes[start] & 0xc0) === 0x80) start--;
+            const lead = bytes[start];
+            const length = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc0 ? 2 : 1;
+            if (start >= 0 && start + length > end) end = start;
+          }
+          this.#rest = bytes.slice(end);
+          bytes = bytes.subarray(0, end);
+        }
         const text = __loadr_utf8_decode(bytes, this.#fatal);
-        return !this.#keepBom && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+        const first = !this.#begun;
+        this.#begun = stream && (this.#begun || text !== "");
+        return first && !this.#keepBom && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
       }
     }
   );
@@ -299,4 +323,36 @@
       }
     }
   );
+  class AbortSignal extends EventTarget {
+    aborted = false;
+    reason = undefined;
+    onabort = null;
+    static abort(reason) {
+      const controller = new AbortController();
+      controller.abort(reason);
+      return controller.signal;
+    }
+    static timeout(ms) {
+      const controller = new AbortController();
+      const late = Object.assign(new Error("the time is up"), { name: "TimeoutError" });
+      setTimeout(() => controller.abort(late), ms);
+      return controller.signal;
+    }
+    throwIfAborted() {
+      if (this.aborted) throw this.reason;
+    }
+  }
+  class AbortController {
+    signal = new AbortSignal();
+    abort(reason = Object.assign(new Error("aborted"), { name: "AbortError" })) {
+      const { signal } = this;
+      if (signal.aborted) return;
+      Object.assign(signal, { aborted: true, reason });
+      const event = new Event("abort");
+      signal.onabort?.(event);
+      signal.dispatchEvent(event);
+    }
+  }
+  define("AbortSignal", AbortSignal);
+  define("AbortController", AbortController);
 })();

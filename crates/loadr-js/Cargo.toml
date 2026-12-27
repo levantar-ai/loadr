@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 repository.workspace = true
-description = "Embedded JavaScript engine for loadr: isolated per-VU QuickJS runtimes with a k6-compatible standard library"
+description = "Embedded JavaScript engines for loadr, V8 and QuickJS: a context per VU and loadr's standard library"
 
 [dependencies]
 loadr-core = { workspace = true }
@@ -18,12 +18,17 @@ tracing = { workspace = true }
 sha2 = { workspace = true }
 sha1 = { workspace = true }
 md-5 = { workspace = true }
+md4 = { workspace = true }
+ripemd = { workspace = true }
+csv = { workspace = true }
 hmac = { workspace = true }
 base64 = { workspace = true }
 rand = { workspace = true }
 uuid = { workspace = true }
 parking_lot = { workspace = true }
 regex = { workspace = true }
+protox = { workspace = true }
+prost-reflect = { workspace = true }
 url = { workspace = true }
 swc_ts_fast_strip = { workspace = true }
 tungstenite = { workspace = true }
@@ -34,6 +39,9 @@ p256 = { workspace = true }
 p384 = { workspace = true }
 p521 = { workspace = true }
 num-bigint = { workspace = true }
+x509-parser = { workspace = true }
+rsa = { workspace = true }
+x25519-dalek = { workspace = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }
 swc_common = { workspace = true }

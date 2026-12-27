@@ -71,7 +71,9 @@ thresholds:
 ## Semantics worth knowing
 
 - A threshold over a metric with **no samples passes** (by design) — but
-  `loadr validate` warns when the metric name is unknown.
+  `loadr validate` warns when the metric name is unknown. In tests that are scripts, nothing
+  counts as zero instead, so `http_reqs: count>0` fails if nothing was sent, and unknown
+  names are an error.
 - `abort_on_fail` triggers a graceful stop (in-flight iterations finish,
   summary still produced, exit code 99).
 - In distributed runs thresholds are evaluated **centrally** on merged

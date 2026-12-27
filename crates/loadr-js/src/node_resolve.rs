@@ -8,6 +8,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde_json::Value;
 
+use crate::files::Files;
 use crate::source::Sources;
 
 /// Built-ins that exist inside Node only, to explain why an import failed.
@@ -70,8 +71,10 @@ pub struct Resolver {
     pub sources: Sources,
     /// `SharedArray` items as JSON, by name.
     pub arrays: Mutex<HashMap<String, Arc<[String]>>>,
+    /// Files that scripts opened to read in parts.
+    pub files: Files,
     /// Kinds of the metrics that scripts created, by name.
-    pub metrics: Mutex<BTreeMap<String, String>>,
+    pub metrics: Mutex<BTreeMap<String, (String, bool)>>,
 }
 
 impl Resolver {
@@ -83,7 +86,7 @@ impl Resolver {
         let home = std::env::home_dir().map(|home| canonical(&home));
         let root = private_ancestors(&base)
             .take_while(|dir| dir.parent().is_some() && Some(*dir) != home.as_deref())
-            .find(|dir| dir.join("package.json").is_file())
+            .find(|dir| dir.join("package.json").is_file() || dir.join(".git").exists())
             .unwrap_or(&base)
             .to_path_buf();
         Resolver {
@@ -92,8 +95,19 @@ impl Resolver {
             base_dir: base_dir.to_path_buf(),
             sources: Sources::default(),
             arrays: Mutex::default(),
+            files: Files::default(),
             metrics: Mutex::default(),
         }
+    }
+
+    /// The path of a module, which for the entry script is only a name.
+    pub fn path_of(&self, module: &str) -> String {
+        let path = Path::new(module);
+        if path.is_absolute() || crate::remote::is_remote(module) {
+            return module.to_string();
+        }
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        self.entry_dir.join(name).to_string_lossy().into_owned()
     }
 
     /// Resolve `specifier` as written in the module `referrer` (an absolute
@@ -142,9 +156,11 @@ impl Resolver {
             .ancestors()
             .filter(|dir| dir.ends_with("node_modules"))
             .any(|dir| dir.parent().is_some_and(|dir| self.root.starts_with(dir)));
-        if !in_packages && !found.starts_with(&self.root) {
+        let allowed = found.starts_with(&self.root) || loadr_core::script::may_read(&found);
+        if !in_packages && !allowed {
             return Err(format!(
-                "cannot import '{specifier}': refusing to read outside {}",
+                "cannot import '{specifier}': refusing to read outside {} \
+                 (allow more with --allow-read <DIR>)",
                 self.root.display()
             ));
         }
@@ -192,7 +208,10 @@ fn is_world_writable(_dir: &Path) -> bool {
 }
 
 fn package_json(dir: &Path) -> Option<Value> {
-    serde_json::from_slice(&std::fs::read(dir.join("package.json")).ok()?).ok()
+    let file = dir.join("package.json");
+    let manifest = std::fs::read(&file).ok()?;
+    loadr_core::script::needs_file(&file);
+    serde_json::from_slice(&manifest).ok()
 }
 
 /// A file as named, with an extension added, or a directory's index.

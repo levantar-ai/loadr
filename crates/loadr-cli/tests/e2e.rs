@@ -541,11 +541,13 @@ thresholds:
     let load = dir.path().join("project/load");
     for (path, content) in [
         ("lib/two.js", "export default 2;".to_string()),
+        ("lib/four.txt", "4".to_string()),
         (
             "script.js",
             "import two from './lib/two.js'; import three from 'three';
+             const four = open('./lib/four.txt');
              export default function () {
-               if (two + three !== 5) throw new Error('wrong files');
+               if (two + three !== 5 || four !== '4') throw new Error('wrong files');
                check(null, { shipped: () => true });
              }"
             .to_string(),
@@ -582,6 +584,37 @@ thresholds:
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
+
+    // How it ended on the agents is how it ends here.
+    for (script, code) in [
+        ("exec.test.abort('enough')", 108),
+        ("exec.test.fail('bad')", 110),
+    ] {
+        let script = format!(
+            "import exec from 'loadr/execution';
+            export const options = {{ iterations: 2, vus: 2 }};
+            export default () => {script};"
+        );
+        let test = write_test(&load, "ends.js", &script);
+        let mut run = Command::new(BIN)
+            .args(["run", "--quiet", "--controller", &ui_addr])
+            .arg(&test)
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("remote run");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = run.try_wait().expect("wait") {
+                break status.code();
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = run.kill();
+                panic!("{script} never ended");
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(status, Some(code), "{script}");
+    }
 }
 
 #[test]
@@ -658,19 +691,22 @@ export function shop() {
   });
   const started = Date.now();
   const all = http.batch(
-    Array.from({ length: 10 }, () => ['GET', `${base}/delay/100`, null, { tags: { kind: 'batch' } }])
+    Array.from({ length: 10 }, () => ['GET', `${base}/delay/200`, null, { tags: { kind: 'batch' } }])
   );
   check(all, {
     'all fine': (all) => all.every((r) => r.status === 200),
-    'in parallel': () => Date.now() - started < 900,
+    'in parallel': () => Date.now() - started < 1800,
     'no cookies from the last iteration': () => fresh,
   });
   seen.add(1);
 }
 
 export function handleSummary(data) {
+  const failed = data.root_group.checks.filter((c) => c.fails).map((c) => c.name);
+  const { checks, seen, 'http_reqs{kind:batch}': batch } = data.metrics;
+  const counts = [checks.values.rate, seen.values.count, batch.values.count];
   return {
-    stdout: `iterations: ${data.metrics.iterations.values.count}\n`,
+    stdout: `iterations: ${data.metrics.iterations.values.count}, ${counts}, failed: ${failed}\n`,
     [`${__ENV.OUT}/summary.json`]: JSON.stringify(data.metrics.seen),
   };
 }
@@ -693,7 +729,10 @@ export function handleSummary(data) {
         output.status.success(),
         "stdout: {stdout}\nstderr: {stderr}"
     );
-    assert_eq!(stdout, "iterations: 6\n", "stderr: {stderr}");
+    assert_eq!(
+        stdout, "iterations: 6, 1,6,60, failed: \n",
+        "stderr: {stderr}"
+    );
     let written = std::fs::read_to_string(dir.path().join("summary.json")).expect("summary file");
     let seen: serde_json::Value = serde_json::from_str(&written).expect("json");
     assert_eq!(seen["values"]["count"], serde_json::json!(6));
@@ -709,13 +748,14 @@ export function handleSummary(data) {
         export default () => { if (__ITER === 2) exec.test.abort('enough'); }";
     let test = write_test(dir.path(), "abort.js", script);
     let output = Command::new(BIN)
-        .args(["run", "--quiet", "--vus", "1", "--duration", "20s"])
+        .args(["run", "--quiet", "--no-color", "--vus=1", "--duration=20s"])
         .arg(&test)
         .output()
         .expect("run loadr");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(output.status.code(), Some(99), "stdout: {stdout}");
+    assert_eq!(output.status.code(), Some(108), "stdout: {stdout}");
     assert!(stdout.contains("enough"), "stdout: {stdout}");
+    assert!(!stdout.contains('\x1b'), "stdout: {stdout}");
 
     // `validate` reads scripts too, and names what is missing.
     let test = write_test(dir.path(), "none.js", "export function other() {}");

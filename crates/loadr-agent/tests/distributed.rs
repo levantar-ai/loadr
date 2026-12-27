@@ -71,6 +71,7 @@ fn mock_deps() -> RunnerDeps {
             Ok(registry)
         }),
         script: None,
+        complete: None,
     }
 }
 
@@ -354,6 +355,7 @@ scenarios:
         "unexpected state {state}"
     );
     let summary = handle.run_summary(&run_id).expect("summary after stop");
+    assert_eq!(summary.exit_code(), 105, "{:?}", summary.aborted);
     let http_reqs = summary
         .metrics
         .iter()

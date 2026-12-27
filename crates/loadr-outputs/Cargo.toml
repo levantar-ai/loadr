@@ -18,6 +18,10 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+hyper-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+webpki-roots = { workspace = true }
 indexmap = { workspace = true }
 parking_lot = { workspace = true }
 prost = { workspace = true }
@@ -25,7 +29,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tonic = { workspace = true }
+tonic = { workspace = true, features = ["tls-native-roots", "tls-webpki-roots"] }
 tonic-prost = { workspace = true }
 tracing = { workspace = true }
 

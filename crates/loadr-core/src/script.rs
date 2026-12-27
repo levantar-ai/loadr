@@ -1,5 +1,11 @@
-//! Script engine abstraction. `loadr-js` implements these traits with QuickJS;
+//! Script engine abstraction. `loadr-js` implements these traits with V8 and QuickJS;
 //! the engine only sees trait objects, keeping the runtime swappable.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use parking_lot::Mutex;
 
 use crate::error::ScriptError;
 use crate::session::{SessionCommand, SessionEvent};
@@ -19,6 +25,11 @@ pub trait ScriptEngine: Send + Sync {
 
     /// Create an isolated runtime for one VU.
     fn instantiate(&self) -> Result<Box<dyn VuScript>, ScriptError>;
+
+    /// [`ScriptEngine::instantiate`] for `handleSummary()`.
+    fn instantiate_summary(&self) -> Result<Box<dyn VuScript>, ScriptError> {
+        self.instantiate()
+    }
 
     /// True when the module exports the named function.
     fn has_function(&self, name: &str) -> bool;
@@ -130,6 +141,11 @@ pub trait ScriptHost {
     /// `__ENV.NAME`.
     fn env_var(&self, name: &str) -> Option<String>;
 
+    /// The names in `__ENV`.
+    fn env_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// `open(path)` — read a data file relative to the test definition.
     fn open_file(&self, path: &str) -> Result<Vec<u8>, String>;
 
@@ -164,9 +180,15 @@ pub trait ScriptHost {
     fn set_vu_tag(&mut self, _name: &str, _value: Option<&str>) {}
     /// Stop the whole test once the current script call returns.
     fn abort(&mut self, _reason: &str) {}
+    /// Let the test go on, but not pass.
+    fn fail_test(&mut self, _reason: &str) {}
+    /// Scenarios, thresholds and tags as they are run.
+    fn test_options(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
     /// A value from the plan's `secrets:`.
-    fn secret(&self, _name: &str) -> Option<String> {
-        None
+    fn secret(&self, _name: &str) -> Result<Option<String>, String> {
+        Ok(None)
     }
 
     /// Open a connection, see [`crate::session`]. `tags` go on its samples, and
@@ -222,16 +244,25 @@ const PROJECT_FILES: [&str; 14] = [
     "agents.md",
 ];
 
-/// Write a file for a script. Scripts may contain downloaded code, so it must land
-/// in one of `roots` (`path` is relative to the first), and never on a symlink, in
-/// something hidden such as `.git` or `.bashrc`, or on a file whose name does not
-/// end in one of `kinds`: source code and project files run or steer other tools.
+/// Write a file for a script, see [`output_file`].
 pub fn write_file(
     path: &str,
     content: &[u8],
     roots: [&std::path::Path; 2],
     kinds: &[&str],
 ) -> Result<(), String> {
+    std::fs::write(output_file(path, roots, kinds)?, content).map_err(|e| e.to_string())
+}
+
+/// Where a script may write what it calls `path`. Scripts may contain downloaded code,
+/// so it must land in one of `roots` (`path` is relative to the first), and never on a
+/// symlink, in something hidden such as `.git` or `.bashrc`, or on a file whose name does
+/// not end in one of `kinds`: source code and project files run or steer other tools.
+pub fn output_file(
+    path: &str,
+    roots: [&std::path::Path; 2],
+    kinds: &[&str],
+) -> Result<std::path::PathBuf, String> {
     let target = roots[0].join(path);
     let name = target.file_name().ok_or("it is not a file name")?;
     let dir = target.parent().unwrap_or(roots[0]).canonicalize();
@@ -256,7 +287,7 @@ pub fn write_file(
     if target.is_symlink() {
         return Err("it is a symbolic link".into());
     }
-    std::fs::write(&target, content).map_err(|e| e.to_string())
+    Ok(target)
 }
 
 /// Read a file for `open(path)`.
@@ -265,28 +296,92 @@ pub fn read_test_file(base_dir: &std::path::Path, path: &str) -> Result<Vec<u8>,
     std::fs::read(&file).map_err(|e| format!("open({path}): {e}"))
 }
 
+/// Why a file is not read.
+pub const OUTSIDE: &str =
+    "refusing to read outside the test directory (allow more with --allow-read <DIR>)";
+
 /// The real path of `path`, which scripts may only use below `base_dir`.
 pub fn test_file(base_dir: &std::path::Path, path: &str) -> Result<std::path::PathBuf, String> {
+    let given = std::path::Path::new(path);
     let real = |path: &std::path::Path| path.canonicalize().map_err(|e| e.to_string());
+    // What `import.meta.resolve()` gives.
+    let url = url::Url::parse(path)
+        .ok()
+        .filter(|url| url.scheme() == "file");
+    let path = url.and_then(|url| url.to_file_path().ok());
+    let path = path.as_deref().unwrap_or(given);
     let file = real(&base_dir.join(path))?;
-    let extra = READABLE.get().into_iter().flatten();
-    if !file.starts_with(real(base_dir)?) && !extra.into_iter().any(|dir| file.starts_with(dir)) {
-        return Err(
-            "refusing to read outside the test directory (allow more with --allow-read <DIR>)"
-                .to_string(),
-        );
+    let base = real(base_dir)?;
+    if !file.starts_with(&base) && !may_read(&file) {
+        return Err(OUTSIDE.to_string());
+    }
+    if file.is_file() {
+        needs_file(&base.join(path));
     }
     Ok(file)
 }
 
-static READABLE: std::sync::OnceLock<Vec<std::path::PathBuf>> = std::sync::OnceLock::new();
+static READABLE: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-/// Let scripts also read files below `dirs`. Only the first call in a process counts.
-pub fn allow_reads(dirs: &[std::path::PathBuf]) -> Result<(), String> {
-    let real = |dir: &std::path::PathBuf| {
-        dir.canonicalize()
-            .map_err(|e| format!("--allow-read {}: {e}", dir.display()))
-    };
-    let _ = READABLE.set(dirs.iter().map(real).collect::<Result<_, _>>()?);
+/// Whether [`allow_reads`] covers `file`, a real path.
+pub fn may_read(file: &std::path::Path) -> bool {
+    READABLE.lock().iter().any(|dir| file.starts_with(dir))
+}
+
+/// Let scripts also read and import files below `dirs`.
+pub fn allow_reads(dirs: &[PathBuf]) -> Result<(), String> {
+    for dir in dirs {
+        let real = dir.canonicalize();
+        let real = real.map_err(|e| format!("--allow-read {}: {e}", dir.display()))?;
+        READABLE.lock().push(real);
+    }
     Ok(())
+}
+
+static NEEDED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+/// Remember that the test cannot run without the file at `path`, an absolute path.
+pub fn needs_file(path: &std::path::Path) {
+    use std::path::Component;
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => drop(plain.pop()),
+            part => plain.push(part),
+        }
+    }
+    NEEDED.lock().insert(plain);
+}
+
+/// All that this process has read for its tests: scripts, what they import, and what
+/// they open.
+pub fn needed_files() -> BTreeSet<PathBuf> {
+    NEEDED.lock().clone()
+}
+
+static VISIBLE: OnceLock<HashSet<String>> = OnceLock::new();
+
+/// Leave everything but `names` out of `__ENV`. Only the first call in a process counts.
+pub fn show_only_env(names: impl IntoIterator<Item = String>) {
+    let _ = VISIBLE.set(names.into_iter().collect());
+}
+
+/// Whether scripts may see the environment variable `name`.
+pub fn shows_env(name: &str) -> bool {
+    VISIBLE.get().is_none_or(|names| names.contains(name))
+}
+
+static GIVEN: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+
+/// Variables for the test alone, which this process and its children do not see.
+pub fn give_env(variables: impl IntoIterator<Item = (String, String)>) {
+    GIVEN.lock().extend(variables);
+}
+
+/// The environment that a test sees, apart from what [`shows_env`] says.
+pub fn env() -> HashMap<String, String> {
+    let mut all: HashMap<_, _> = std::env::vars().collect();
+    all.extend(GIVEN.lock().clone());
+    all
 }

@@ -50,7 +50,7 @@ impl Extensions {
 pub struct RunContext {
     /// Resolved `variables:` (env-interpolated at startup).
     pub variables: serde_json::Map<String, serde_json::Value>,
-    /// Resolved secrets (values are redacted from logs/reports).
+    /// Resolved secrets, see [`RunContext::redact`].
     pub secrets: HashMap<String, String>,
     /// Captured process environment.
     pub env: HashMap<String, String>,
@@ -65,6 +65,52 @@ pub struct RunContext {
     pub counts: RunCounts,
 }
 
+impl RunContext {
+    /// `text` for a log, without the test's secrets.
+    pub fn redact<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        let mut text = std::borrow::Cow::from(text);
+        let asked = self.counts.services.known.lock();
+        for secret in self.secrets.values().chain(asked.values().flatten()) {
+            if !secret.is_empty() && text.contains(secret.as_str()) {
+                text = text.replace(secret.as_str(), "***").into();
+            }
+        }
+        text
+    }
+
+    /// The secret `name`, `None` if nobody knows it. With a service it is `source:name`,
+    /// or only `name` if the service has none, and may take some time.
+    pub fn secret(&self, name: &str) -> Result<Option<String>, String> {
+        if let Some(secret) = self.secrets.get(name) {
+            return Ok(Some(secret.clone()));
+        }
+        let services = &self.counts.services;
+        let (source, own) = name.split_once(':').unwrap_or(("", name));
+        let mut sources = services.sources.get().into_iter().flatten();
+        let Some((_, ask)) = sources.find(|(known, _)| known == source) else {
+            return Ok(None);
+        };
+        // Held meanwhile: all VUs ask for the same at once.
+        let mut known = services.known.lock();
+        if let Some(secret) = known.get(name) {
+            return Ok(secret.clone());
+        }
+        let secret = ask(own).map_err(|e| format!("cannot get the secret `{name}`: {e}"))?;
+        known.insert(name.to_string(), secret.clone());
+        Ok(secret)
+    }
+}
+
+/// Asks a service for a secret; `None` if it does not know it.
+pub type SecretLookup = Arc<dyn Fn(&str) -> Result<Option<String>, String> + Send + Sync>;
+
+/// Services that have secrets, by the name of their source.
+#[derive(Default)]
+pub struct SecretServices {
+    pub sources: std::sync::OnceLock<Vec<(String, SecretLookup)>>,
+    known: parking_lot::Mutex<HashMap<String, Option<String>>>,
+}
+
 /// How far the run is, for scripts that ask.
 #[derive(Default)]
 pub struct RunCounts {
@@ -73,8 +119,68 @@ pub struct RunCounts {
     pub interrupted: AtomicU64,
     /// VUs whose script is loaded.
     pub initialized: AtomicU64,
+    /// Why a script says that the test failed.
+    pub failed: parking_lot::Mutex<Option<String>>,
+    /// The test's settings, in the names that scripts use.
+    pub options: std::sync::OnceLock<serde_json::Value>,
+    /// Set if this is not the whole test.
+    pub partition: std::sync::OnceLock<crate::executor::Partition>,
+    /// Set if samples do not carry the usual tags.
+    pub system_tags: std::sync::OnceLock<SystemTags>,
+    /// Set if somebody wants to know about every iteration.
+    pub spans: std::sync::OnceLock<tokio::sync::mpsc::Sender<crate::output::IterationSpan>>,
+    pub services: SecretServices,
     /// Running VUs of each scenario.
     pub active: parking_lot::Mutex<Vec<Arc<AtomicU64>>>,
+}
+
+/// Which of the tags that loadr itself gives to samples to leave out or add.
+pub struct SystemTags {
+    without: Vec<&'static str>,
+    with: Vec<&'static str>,
+}
+
+impl SystemTags {
+    const USUAL: [&'static str; 9] = [
+        "check",
+        "error_kind",
+        "expected_response",
+        "group",
+        "method",
+        "name",
+        "proto",
+        "scenario",
+        "status",
+    ];
+    /// They cost memory: many of their values differ from request to request.
+    const OTHERS: [&'static str; 8] = [
+        "error",
+        "error_code",
+        "ip",
+        "iter",
+        "tls_version",
+        "ocsp_status",
+        "url",
+        "vu",
+    ];
+
+    /// `None` for the usual tags. `needed` are those that thresholds look at.
+    pub fn choose(chosen: Option<&[String]>, needed: &[&str]) -> Option<Self> {
+        let needed = |name: &str| needed.contains(&name);
+        let named = |name: &str| chosen.is_some_and(|tags| tags.iter().any(|tag| tag == name));
+        let mut without = Vec::from(Self::USUAL);
+        // The summary lists checks by their tag.
+        without
+            .retain(|name| chosen.is_some() && *name != "check" && !named(name) && !needed(name));
+        let mut with = Vec::from(Self::OTHERS);
+        with.retain(|name| named(name) || needed(name));
+        let usual = without.is_empty() && with.is_empty();
+        (!usual).then_some(SystemTags { without, with })
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.with.contains(&name)
+    }
 }
 
 /// Everything one virtual user owns.
@@ -86,6 +192,8 @@ pub struct VuContext {
     pub base_tags: Arc<Tags>,
     /// Group stack (innermost last); rendered into the `group` tag as `::a::b`.
     pub groups: Vec<String>,
+    /// When the groups of a script began.
+    pub group_starts: Vec<std::time::Instant>,
     /// Per-VU variables: extracted values, JS-set values.
     pub vars: serde_json::Map<String, serde_json::Value>,
     pub cookies: CookieJar,
@@ -105,6 +213,8 @@ pub struct VuContext {
     pub scenario_iteration: u64,
     /// Set by a script to stop the whole test.
     pub abort: Option<String>,
+    /// What went wrong in this iteration.
+    pub failure: Option<String>,
     /// Cancelled when the VU has to stop, even in the middle of an iteration.
     pub stop: tokio_util::sync::CancellationToken,
     /// The tag sets of the latest samples.
@@ -149,6 +259,7 @@ impl VuContext {
             iteration: 0,
             base_tags,
             groups: Vec::new(),
+            group_starts: Vec::new(),
             vars: serde_json::Map::new(),
             cookies: CookieJar::new(cookies_auto),
             metrics,
@@ -161,18 +272,39 @@ impl VuContext {
             last_request_failed: false,
             scenario_iteration: 0,
             abort: None,
+            failure: None,
             stop: Default::default(),
             tag_sets: Default::default(),
         }
     }
 
+    /// Begin a group; give what this returns to [`Self::leave_group`].
+    pub fn enter_group(&mut self, name: String) -> std::time::Instant {
+        self.groups.push(name);
+        std::time::Instant::now()
+    }
+
+    pub fn leave_group(&mut self, entered: std::time::Instant) {
+        static NAME: std::sync::LazyLock<Arc<str>> =
+            std::sync::LazyLock::new(|| Arc::from("group_duration"));
+        let ms = entered.elapsed().as_secs_f64() * 1000.0;
+        let tags = self.sample_tags(&[]);
+        let trend = crate::metrics::MetricKind::Trend;
+        self.metrics.emit_value(&NAME, trend, ms, &tags);
+        self.groups.pop();
+    }
+
     /// Tags for a sample: base tags + group + extras.
     pub fn sample_tags(&self, extras: &[(&str, &str)]) -> Arc<Tags> {
-        if extras.is_empty() && self.groups.is_empty() {
+        let system = self.run.counts.system_tags.get();
+        if extras.is_empty() && self.groups.is_empty() && system.is_none() {
             return self.base_tags.clone();
         }
         let mut sets = self.tag_sets.lock();
-        if let Some(set) = sets.iter().find(|set| set.is_for(self, extras)) {
+        // The number of the iteration is in the tags, but not in what tells sets apart.
+        let known = !system.is_some_and(|system| system.has("iter"));
+        let set = sets.iter().find(|set| known && set.is_for(self, extras));
+        if let Some(set) = set {
             return Arc::clone(&set.tags);
         }
         let mut tags = (*self.base_tags).clone();
@@ -181,6 +313,18 @@ impl VuContext {
         }
         for (k, v) in extras {
             tags.insert((*k).to_string(), (*v).to_string());
+        }
+        if let Some(system) = system {
+            for name in &system.without {
+                tags.remove(*name);
+            }
+            let own = [
+                ("vu", self.vu_id),
+                ("iter", self.iteration.saturating_sub(1)),
+            ];
+            for (name, value) in own.into_iter().filter(|(name, _)| system.has(name)) {
+                tags.insert(name.to_string(), value.to_string());
+            }
         }
         let tags = Arc::new(tags);
         if sets.len() == TAG_SETS {
@@ -221,6 +365,13 @@ impl VuContext {
         self.env.get(name).or_else(|| self.run.env.get(name))
     }
 
+    /// The same for `__ENV`, which may be without the environment of this process.
+    pub fn script_env(&self, name: &str) -> Option<&String> {
+        let all = || self.run.env.get(name);
+        let own = self.env.get(name);
+        own.or_else(|| crate::script::shows_env(name).then(all).flatten())
+    }
+
     /// Resolve a `${...}` template expression. Returns `None` for unknown
     /// references and `Err` for exhausted `stop`-mode data sources.
     ///
@@ -234,7 +385,11 @@ impl VuContext {
             return Ok(self.run.variables.get(name).map(json_to_string));
         }
         if let Some(name) = expr.strip_prefix("secrets.") {
-            return Ok(self.run.secrets.get(name).cloned());
+            let secret = self.run.secret(name);
+            return Ok(secret.unwrap_or_else(|e| {
+                tracing::warn!("{e}");
+                None
+            }));
         }
         if let Some(rest) = expr.strip_prefix("data.") {
             let (source, column) = match rest.split_once('.') {

@@ -24,7 +24,9 @@ outputs:
   - { type: plugin, name: my-exporter, config: { mode: fast } }
 ```
 
-Or ad hoc from the CLI: `loadr run --output json=results.jsonl test.yaml`.
+Or ad hoc from the CLI: `loadr run -o json=results.jsonl test.yaml`. Addresses may start with
+`https://`; loadr trusts the authorities that the machine trusts. For a trace of every
+iteration, see [Traces](../getting-started/cli.md#traces).
 
 | Output | Granularity | Notes |
 |---|---|---|

@@ -49,7 +49,7 @@ The combination is the point — everything you would reach for k6, JMeter,
 Gatling or Locust to do — scriptable execution *and* a deep assertion arsenal
 *and* a flow-control DSL *and* weighted-behaviour modelling — in one binary,
 plus a few things none of them ship together: a single static binary with no runtime
-(no JVM, no Python, no Go toolchain, no `protoc`, no OpenSSL); **mathematically
+(no JVM, no Python, no Go toolchain, no `protoc`, no system OpenSSL); **mathematically
 correct distributed percentiles** via HDR-histogram merging (not averaging); a
 sandboxed WASM + native **plugin** system that needs no rebuild; six protocols
 with per-phase timings; and a declarative, schema-validated YAML format you can

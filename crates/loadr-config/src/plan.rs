@@ -76,6 +76,28 @@ pub struct TestPlan {
     /// `[avg, max, p(99.99)]` (default: avg, min, med, max, p(90), p(95), p(99)).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub summary_trend_stats: Vec<String>,
+    /// Unit of the timings in the end-of-run summary: `s`, `ms` or `us`
+    /// (default: what suits each of them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_time_unit: Option<TimeUnit>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TimeUnit {
+    S,
+    Ms,
+    Us,
+}
+
+impl TimeUnit {
+    pub fn name(self) -> &'static str {
+        match self {
+            TimeUnit::S => "s",
+            TimeUnit::Ms => "ms",
+            TimeUnit::Us => "us",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -95,6 +117,13 @@ pub struct Defaults {
     /// Default think time applied between flow steps (overridable per scenario).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub think_time: Option<ThinkTimeSpec>,
+    /// The built-in tags that samples carry, besides `check`, instead of the usual
+    /// ones: `error_kind`, `expected_response`, `group`, `method`, `name`, `proto`,
+    /// `scenario` and `status`. Others are `error`, `error_code`, `ip`, `iter`,
+    /// `ocsp_status`, `tls_version`, `url` and `vu`. Tags that a threshold names are
+    /// always there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_tags: Option<Vec<String>>,
 }
 
 /// HTTP client defaults.
@@ -128,6 +157,10 @@ pub struct HttpDefaults {
     /// HTTP/HTTPS proxy URL, e.g. `http://proxy.internal:3128`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    /// Without a `proxy`, use those in the environment: `HTTP_PROXY`, `HTTPS_PROXY`
+    /// and `NO_PROXY`. Tests that are scripts do.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub proxy_from_env: bool,
     /// TLS settings (custom CAs, client certificates, verification).
     #[serde(default)]
     pub tls: TlsConfig,
@@ -144,13 +177,27 @@ pub struct HttpDefaults {
     #[serde(default, skip_serializing_if = "is_false")]
     pub discard_response_bodies: bool,
     /// Inject a W3C `traceparent` header on every request for distributed-trace
-    /// correlation (like k6's tracing). The trace id is per request.
+    /// correlation. The trace id is per request.
     #[serde(default, skip_serializing_if = "is_false")]
     pub tracing: bool,
     /// Resolve these hostnames to fixed addresses, bypassing DNS
-    /// (`host` or `host:port` → `ip` or `ip:port`). k6's `options.hosts`.
+    /// (`host`, `host:port` or `*.domain` → `ip` or `ip:port`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub hosts: IndexMap<String, String>,
+    /// How hostnames are looked up (default: for every new connection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsConfig>,
+    /// Never connect to these hostnames; `*.example.com` stands for everything
+    /// below `example.com`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_hosts: Vec<String>,
+    /// Never connect to these addresses, e.g. `10.0.0.0/8`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub block_ips: Vec<String>,
+    /// Addresses of this machine to connect from, one for each user in turn:
+    /// `10.0.0.5`, `10.0.0.5-10.0.0.9` or `10.0.0.0/24`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_ips: Vec<String>,
     /// Most requests per second of the whole test, over all scenarios.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests_per_second: Option<f64>,
@@ -164,6 +211,48 @@ pub struct HttpDefaults {
     /// Users of YAML tests always keep theirs.
     #[serde(default, skip_serializing_if = "is_false")]
     pub keep_cookies: bool,
+    /// Requests of scripts that fail throw an error (default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub throw_errors: bool,
+    /// Every iteration opens its own connections (default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reconnect_each_iteration: bool,
+}
+
+/// How hostnames are looked up.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct DnsConfig {
+    /// How long an answer is used, e.g. `5m`, or `inf` for the whole test
+    /// (default `5m`; `0` looks up every new connection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl: Option<String>,
+    /// Which address to connect to if a name has several.
+    #[serde(default)]
+    pub select: DnsSelect,
+    /// Which kind of address to use.
+    #[serde(default)]
+    pub policy: DnsPolicy,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsSelect {
+    First,
+    #[default]
+    Random,
+    RoundRobin,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsPolicy {
+    #[default]
+    PreferIpv4,
+    PreferIpv6,
+    OnlyIpv4,
+    OnlyIpv6,
+    Any,
 }
 
 impl HttpDefaults {
@@ -187,16 +276,23 @@ impl Default for HttpDefaults {
             compression: true,
             keep_alive: true,
             proxy: None,
+            proxy_from_env: false,
             tls: TlsConfig::default(),
             cookies: true,
             cache: false,
             discard_response_bodies: false,
             tracing: false,
             hosts: IndexMap::new(),
+            dns: None,
+            block_hosts: Vec::new(),
+            block_ips: Vec::new(),
+            local_ips: Vec::new(),
             requests_per_second: None,
             batch: None,
             batch_per_host: None,
             keep_cookies: false,
+            throw_errors: false,
+            reconnect_each_iteration: false,
         }
     }
 }
@@ -235,16 +331,61 @@ pub struct TlsConfig {
     /// Override the SNI server name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_name: Option<String>,
-    /// Minimum TLS version: `1.2` or `1.3` (default `1.2`).
+    /// Minimum TLS version, from `1.0` to `1.3` (default `1.2`).
+    /// Servers with only 1.0 or 1.1 need it to be lower than that.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_version: Option<String>,
-    /// Maximum TLS version: `1.2` or `1.3` (default: highest supported).
+    /// Maximum TLS version, from `1.0` to `1.3` (default `1.3`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_version: Option<String>,
-    /// Client certificate and key that a script gave, in PEM format. Never
-    /// written anywhere.
+    /// Password of an encrypted `key_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_password: Option<String>,
+    /// Use only these ciphers for TLS 1.2 and older, weak ones too, e.g.
+    /// `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cipher_suites: Vec<String>,
+    /// Fetch the issuer of a server's certificate, from the address in it, if the
+    /// server does not send it (default `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fetch_issuers: bool,
+    /// Client certificates for certain domains; others get `cert_file`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub client_certs: Vec<ClientCert>,
+    /// Client certificates that a script gave. Never written anywhere.
     #[serde(skip)]
-    pub identity: Option<(String, String)>,
+    pub identities: Vec<Identity>,
+}
+
+/// A client certificate in files.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct ClientCert {
+    /// `example.com`, or `*.example.com` for everything below it.
+    pub domains: Vec<String>,
+    /// PEM client certificate.
+    pub cert_file: PathBuf,
+    /// PEM client private key.
+    pub key_file: PathBuf,
+    /// Password of an encrypted `key_file`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_password: Option<String>,
+}
+
+/// A client certificate in PEM format.
+#[derive(Clone, Default)]
+pub struct Identity {
+    /// Where to use it; everywhere if empty.
+    pub domains: Vec<String>,
+    pub cert: String,
+    pub key: String,
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for Identity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Identity for {:?}", self.domains)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -404,7 +545,7 @@ pub struct ThrottleSpec {
     pub requests_per_second: f64,
 }
 
-/// Executor type, matching k6 semantics.
+/// Executor type.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "kebab-case")]
 pub enum ExecutorKind {
@@ -524,6 +665,38 @@ impl ExecutorSpec {
             ExecutorSpec::PerVuIterations { vus, .. }
             | ExecutorSpec::SharedIterations { vus, .. } => *vus,
         }
+    }
+}
+
+impl TestPlan {
+    /// How long the test runs at most, `None` if there is no limit, and how many VUs it
+    /// needs at once.
+    pub fn requirements(&self) -> Result<(Option<std::time::Duration>, u64), String> {
+        let graceful = Dur::from_secs(30);
+        let mut times = Vec::new();
+        for (name, scenario) in &self.scenarios {
+            let spec = scenario.executor_spec();
+            let spec = spec.map_err(|e| format!("scenario `{name}`: {e}"))?;
+            let start = scenario.start_time.unwrap_or(Dur::ZERO).as_duration();
+            let mut end = spec.scheduled_duration().map(|time| start + time);
+            if !matches!(spec, ExecutorSpec::ExternallyControlled { .. }) {
+                let stop = scenario.graceful_stop.unwrap_or(graceful).as_duration();
+                end = end.map(|end| end + stop);
+            }
+            times.push((start, end, spec.peak_vus()));
+        }
+        let longest = times.iter().map(|(_, end, _)| *end);
+        let longest = longest.collect::<Option<Vec<_>>>();
+        let longest = longest.map(|ends| ends.into_iter().max().unwrap_or_default());
+        // The number only grows when a scenario starts.
+        let at = |now| {
+            let running = times
+                .iter()
+                .filter(|(start, end, _)| *start <= now && end.is_none_or(|end| end > now));
+            running.map(|(_, _, vus)| vus).sum()
+        };
+        let most = times.iter().map(|(start, ..)| at(*start)).max();
+        Ok((longest, most.unwrap_or(0)))
     }
 }
 
@@ -718,7 +891,7 @@ pub enum Step {
     During(DuringStep),
     /// Retry nested steps until they succeed or an attempt budget runs out (Gatling `tryMax`).
     Retry(RetryStep),
-    /// Run nested steps concurrently within one iteration (k6 `http.batch`).
+    /// Run nested steps concurrently within one iteration.
     Parallel(ParallelStep),
     /// Synchronization barrier: hold VUs until `users` have arrived
     /// (JMeter Synchronizing Timer, Gatling `rendezVous`).
@@ -1980,7 +2153,7 @@ pub enum DataSource {
 }
 
 /// Where a secret's value comes from.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct SecretSource {
     /// Environment variable name.
@@ -1989,6 +2162,19 @@ pub struct SecretSource {
     /// File whose (trimmed) contents are the secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<PathBuf>,
+    /// The secret itself, from the command line. Never written anywhere.
+    #[serde(skip)]
+    pub value: Option<String>,
+}
+
+impl std::fmt::Debug for SecretSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SecretSource {{ env: {:?}, file: {:?} }}",
+            self.env, self.file
+        )
+    }
 }
 
 /// Kind of a custom metric.
@@ -2026,6 +2212,15 @@ pub struct JsConfig {
     /// Per-iteration wall-clock limit for JS execution (default `10s`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<Dur>,
+    /// The same limit for `setup()` (default: `timeout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_timeout: Option<Dur>,
+    /// The same limit for `teardown()` (default: `timeout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub teardown_timeout: Option<Dur>,
+    /// The same limit for `handleSummary()` (default: `timeout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_timeout: Option<Dur>,
     /// JS heap limit in MiB per VU runtime (default `64`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_limit_mb: Option<u64>,
@@ -2430,5 +2625,25 @@ flow:
         let c: Condition =
             serde_yaml::from_str("{ type: duration, max: 500ms, name: fast }").unwrap();
         assert_eq!(c.display_name(), "fast");
+    }
+
+    #[test]
+    fn requirements_count_scenarios_that_overlap() {
+        let needs = |scenarios: &str| {
+            let plan: TestPlan = serde_yaml::from_str(scenarios).expect("plan");
+            let (time, vus) = plan.requirements().expect("requirements");
+            (time.map(|time| time.as_secs()), vus)
+        };
+        let first = "{ executor: constant-vus, vus: 5, duration: 60s, graceful_stop: 10s }";
+        let second = |start: &str| {
+            format!(
+                "scenarios: {{ a: {first}, b: {{ executor: ramping-vus, start_time: {start}, \
+                 start_vus: 1, stages: [{{ duration: 10s, target: 7 }}] }} }}"
+            )
+        };
+        assert_eq!(needs(&second("69s")), (Some(109), 12));
+        assert_eq!(needs(&second("70s")), (Some(110), 7));
+        let open = "scenarios: { a: { executor: externally-controlled, max_vus: 3 } }";
+        assert_eq!(needs(open), (None, 3));
     }
 }

@@ -70,7 +70,8 @@ res.clickLink({ selector: 'a.next' });
   `clear(url)`.
 - The response also has `cookies`, `request`, `error_code`, and `timings` without
   the `_ms` endings. `headers` can be read in any case. `remote_ip`, `remote_port`,
-  `tls_version` (`http.TLS_1_3`) and `tls_cipher_suite` describe its connection.
+  `tls_version` (`http.TLS_1_3`) and `tls_cipher_suite` describe its connection. `ocsp` is
+  what the server sent about its certificate, e.g. `ocsp.status === http.OCSP_STATUS_GOOD`.
 
 ## `check(value, conditions, tags?)`
 
@@ -92,7 +93,8 @@ sleep(1.5);
 group('checkout', () => { http.post('/cart', ...); });
 ```
 
-Groups nest; samples inside carry `group="::checkout"` tags.
+Groups nest; samples inside carry `group="::checkout"` tags, and `group_duration` is the
+time each took.
 
 ## Metrics
 
@@ -100,7 +102,7 @@ Groups nest; samples inside carry `group="::checkout"` tags.
 const errors = new Counter('business_errors');
 const queue = new Gauge('queue_depth');
 const hits = new Rate('cache_hits');
-const renderTime = new Trend('render_time');
+const renderTime = new Trend('render_time', true);   // true: milliseconds, not plain numbers
 
 errors.add(1);
 queue.add(42);
@@ -141,12 +143,20 @@ crypto.randomBytes(16)             // array of bytes
 crypto.uuidv4()                    // string
 ```
 
+There are also `sha384`, `sha512`, `sha512_224`, `sha512_256`, `md4` and `ripemd160`.
+
 On V8 there is also the standard
 [`crypto.subtle`](https://developer.mozilla.org/docs/Web/API/SubtleCrypto): digests,
-HMAC, AES (CBC, CTR, GCM), ECDSA and ECDH (P-256, P-384, P-521), RSA signatures and
-RSA-OAEP, PBKDF2 and HKDF, with keys as `raw`, `jwk`, `spki` or `pkcs8`. RSA keys can be
-imported but not generated, AES-GCM tags have 128 bits, and the salt of RSA-PSS is as
-long as the hash.
+HMAC, AES (CBC, CTR, GCM), ECDSA and ECDH (P-256, P-384, P-521), Ed25519, X25519, RSA
+signatures and RSA-OAEP, PBKDF2 and HKDF, with keys as `raw`, `jwk`, `spki` or `pkcs8`.
+AES-GCM tags have 128 bits.
+
+```js
+import { parse } from 'loadr/crypto/x509';   // V8
+
+const cert = parse(open('./server.pem'));    // or getSubject, getIssuer, getAltNames
+if (new Date(cert.notAfter) < new Date()) fail(`expired: ${cert.subject.commonName}`);
+```
 
 ## `encoding`
 
@@ -171,7 +181,7 @@ const users = new SharedArray('users', () => JSON.parse(open('./users.json')));
 
 export default async function () {
   const user = users[exec.scenario.iterationInTest % users.length];
-  const key = await secrets.get('api_key');   // `secrets:` in YAML, or the environment
+  const key = await secrets.get('api_key');   // --secret(s), `secrets:` in YAML, or the environment
   exec.vu.tags.plan = user.plan;              // on everything this VU measures from now on
   if (!key) exec.test.abort('no API key');
 }
@@ -180,11 +190,52 @@ export default async function () {
 - `exec.vu`: `idInTest`, `iterationInScenario`, `iterationInInstance`, `tags`.
   `exec.scenario`: `name`, `executor`, `startTime`, `progress` (0 to 1),
   `iterationInTest`. `exec.instance`: `currentTestRunDuration`, `iterationsCompleted`,
-  `iterationsInterrupted`, `vusActive`, `vusInitialized`. `exec.test`: `abort()`,
-  `options`. In distributed runs `iterationInTest` counts per agent.
+  `iterationsInterrupted`, `vusActive`, `vusInitialized`. `exec.test`: `abort()`, `fail()`
+  (the test goes on, and fails at the end), `options`. In distributed runs `iterationInTest` counts per agent.
 - `parseHTML(text)` returns a selection with jQuery-like methods: `find`, `first`,
   `eq`, `filter`, `each`, `map`, `attr`, `text`, `html`, `val`, `children`,
   `parent`, `next`, `serializeObject` and so on.
+
+- [Where secrets come from](../getting-started/cli.md#secrets) is up to the command line.
+
+### Big files and CSV
+
+```js
+import { open as openFile } from 'loadr/fs';
+import { parse, Parser } from 'loadr/csv';
+
+const file = await openFile('./users.csv');              // one copy for all VUs
+const users = await parse(file, { asObjects: true });    // the whole file, shared as well
+
+export default async function () {
+  const user = users[exec.scenario.iterationInTest % users.length];
+  for await (const [id, name] of new Parser(file, { skipFirstLine: true })) { /* ... */ }
+}
+```
+
+A file has `read(Uint8Array)`, `seek(offset, SeekMode.Start)` and `stat()`. CSV options are
+`delimiter`, `skipFirstLine`, `fromLine`, `toLine` and `asObjects`. `loadr/streams` has the
+web's `ReadableStream`, `WritableStream` and `TransformStream`.
+
+### Redis
+
+```js
+import { Client } from 'loadr/redis';
+
+const redis = new Client('redis://localhost:6379');      // rediss:// for TLS
+
+export default async function () {
+  await redis.set('user:1', 'ada', 60);                  // seconds to live, optional
+  check(await redis.get('user:1'), { found: (name) => name === 'ada' });
+  await redis.sendCommand('GEOADD', 'towns', 13.4, 52.5, 'Berlin');   // any command
+}
+```
+
+Connections open when they are first needed. Options can also be an object with `socket`
+(`host`, `port`, `tls`, timeouts, `poolSize`), `username`, `password` and `database`; with
+`masterName` for sentinels, or `{ cluster: { nodes: [...] } }`. See
+[loadr.d.ts](https://loadr.io/docs/js/loadr.d.ts) for all commands. The
+[Redis plugin](../plugins/redis.md) does the same for YAML tests.
 
 ## WebSocket (V8)
 
@@ -202,14 +253,15 @@ export default function () {
 ```
 
 - The iteration lasts until its sockets are closed, so several can be open at once.
-- The third argument takes `headers`, `tags` and `timeout` (to connect). `ping(data)`
+- The third argument takes `headers`, `tags`, `timeout` (to connect) and
+  `compression: 'deflate'`. `ping(data)`
   sends a ping; `onping` and `onpong` listen for them.
 - `connect(url, params?, (socket) => { ... })` from `loadr/ws` runs one connection and
   returns when it is closed. `socket` has `on(event, fn)` for `open`, `message`,
   `binaryMessage`, `ping`, `pong`, `error` and `close`, and `send`, `sendBinary`,
   `ping`, `close`, `setTimeout` and `setInterval`.
 - The `name` tag is the address without its login and query, unless `tags` has one.
-- Messages are not compressed. Metrics are those of the
+- Metrics are those of the
   [`ws` protocol](../protocols/websocket.md#metrics).
 
 ## gRPC (V8)
@@ -230,8 +282,11 @@ export default function () {
 
 - `connect(address, params?)` takes `plaintext` (no TLS), `reflect` (ask the server
   instead of `load`), `reflectMetadata`, `timeout`, `authority`, `maxReceiveSize`,
-  `maxSendSize` and `tls: { cacerts, cert, key, insecureSkipVerify }` in PEM format.
-  `loadProtoset(file)` reads a compiled descriptor set.
+  `maxSendSize` and `tls: { cacerts, cert, key, password, insecureSkipVerify }` in PEM
+  format. `loadProtoset(file)` reads a compiled descriptor set. Both loads return the
+  methods they found.
+- `healthCheck(service?)` asks the server's health service:
+  `client.healthCheck().status === grpc.HealthCheckServing`.
 - A connection lasts until `client.close()` or the end of the test.
 - `invoke` returns `status`, `message`, `headers`, `trailers` and `error`.
   `asyncInvoke` takes the same arguments and returns a promise.
@@ -255,26 +310,30 @@ export default async function () {
 }
 ```
 
-Pages run in Chrome or Chromium on Linux and macOS, which you install yourself; `CHROME` in the
-environment names another program. The API follows
+Pages run in Chrome or Chromium, which you install yourself; the
+[environment](../protocols/browser.md#runtime-requirement) names another program or its flags. The API follows
 [Playwright's](https://playwright.dev/docs/api/class-page), and everything that talks to
 the page returns a promise:
 
 - `browser`: `newPage(options?)`, `newContext(options?)`, `context()`,
   `closeContext()`, `version()`. A context has its own cookies and takes `viewport`,
   `userAgent`, `locale`, `timezoneId`, `geolocation`, `permissions`, `colorScheme`,
-  `extraHTTPHeaders`, `httpCredentials`, `ignoreHTTPSErrors`, `isMobile`, `hasTouch`
-  and `offline`. Contexts close when the iteration ends. The login in `httpCredentials`
+  `extraHTTPHeaders`, `httpCredentials`, `ignoreHTTPSErrors`, `isMobile`, `hasTouch`,
+  `offline` and `proxy: { server, username, password, bypass }`. `...devices['Pixel 7']` has
+  those of a phone. Contexts close when the iteration ends. The login in `httpCredentials`
   only goes to sites you open with `goto`, or to `httpCredentials.origin` if you set it.
 - Find elements with `locator(selector)`, `getByRole`, `getByLabel`, `getByText`,
   `getByPlaceholder`, `getByAltText`, `getByTitle`, `getByTestId` and
   `frameLocator`. Selectors are CSS, `//xpath` or `text=...`, joined with `>>`.
   Actions wait until the element can be used, and fail if several match.
+- `chromium.connectOverCDP('ws://host:9222/devtools/browser/...')` uses a browser that runs
+  elsewhere. Neither that nor `proxy` works in tests that block hosts or addresses.
 - `press('ControlOrMeta+A')` uses Command on a Mac and Control elsewhere.
 - Also there: `keyboard`, `mouse`, `touchscreen`, `evaluate`, `waitForURL`,
   `waitForResponse`, `waitForFunction`, `route` (answer or change requests), `on` for
   `console`, `dialog`, `popup`, `request` and `response`, `throttleNetwork` and
-  `throttleCPU`.
+  `throttleCPU`, `emulateVisionDeficiency`, `workers`, and the headers, sizes and timings of
+  requests as they were sent.
 - `setInputFiles` takes `{ name, mimeType, buffer }`, e.g. with `open(path, 'b')`.
 - Pages cannot open `file:` addresses or save downloads, and screenshots may only be saved as `.png` or
   `.jpg` in the working directory or the test's directory.
@@ -294,6 +353,7 @@ open('./blob.bin', 'b')            // as bytes
 `open()` resolves relative to the test file's directory and refuses to read
 outside it, unless you allow more: `loadr run --allow-read ../shared test.js`. That
 works in local runs only. On V8, `open()` and `__ENV` also work at the top level of the script.
+`loadr run --no-system-env` leaves only what `-e` sets in `__ENV`.
 
 ## `console`
 

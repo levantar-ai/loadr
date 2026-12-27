@@ -40,7 +40,7 @@ use crate::proto::opentelemetry::proto::resource::v1::Resource;
 
 type Shared = Arc<RwLock<Option<Snapshot>>>;
 type GrpcClient = MetricsServiceClient<tonic::transport::Channel>;
-type GrpcHeaders = Vec<(
+pub(crate) type GrpcHeaders = Vec<(
     tonic::metadata::MetadataKey<tonic::metadata::Ascii>,
     tonic::metadata::AsciiMetadataValue,
 )>;
@@ -73,8 +73,12 @@ impl OtlpOutput {
         }
     }
 
+    pub(crate) fn protocol(&self) -> OtlpProtocol {
+        self.protocol
+    }
+
     /// Endpoint with an `http://` scheme prepended when missing (gRPC).
-    fn grpc_endpoint(&self) -> String {
+    pub(crate) fn grpc_endpoint(&self) -> String {
         if self.endpoint.contains("://") {
             self.endpoint.clone()
         } else {
@@ -82,18 +86,23 @@ impl OtlpOutput {
         }
     }
 
-    fn http_uri(&self) -> Result<Uri, EngineError> {
+    /// For `signal`, `metrics` or `traces`.
+    pub(crate) fn http_uri(&self, signal: &str) -> Result<Uri, EngineError> {
         let endpoint = if self.endpoint.contains("://") {
             self.endpoint.clone()
         } else {
             format!("http://{}", self.endpoint)
         };
-        let url = format!("{}/v1/metrics", endpoint.trim_end_matches('/'));
-        url.parse()
-            .map_err(|err| EngineError::Config(format!("otlp endpoint `{url}`: {err}")))
+        let url = format!("{}/v1/{signal}", endpoint.trim_end_matches('/'));
+        url.parse().map_err(|err| {
+            EngineError::Config(format!(
+                "otlp endpoint `{}`: {err}",
+                http_client::place(&url)
+            ))
+        })
     }
 
-    fn grpc_headers(&self) -> GrpcHeaders {
+    pub(crate) fn grpc_headers(&self) -> GrpcHeaders {
         let mut out = GrpcHeaders::new();
         for (key, value) in &self.headers {
             let parsed_key =
@@ -107,7 +116,7 @@ impl OtlpOutput {
         out
     }
 
-    fn http_headers(&self) -> Vec<(HeaderName, HeaderValue)> {
+    pub(crate) fn http_headers(&self) -> Vec<(HeaderName, HeaderValue)> {
         let mut out = vec![(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-protobuf"),
@@ -146,9 +155,7 @@ impl Output for OtlpOutput {
             OtlpProtocol::Grpc => {
                 let endpoint = self.grpc_endpoint();
                 // Validate the endpoint up front.
-                tonic::transport::Endpoint::from_shared(endpoint.clone()).map_err(|err| {
-                    EngineError::Config(format!("otlp endpoint `{endpoint}`: {err}"))
-                })?;
+                check(&endpoint)?;
                 let headers = self.grpc_headers();
                 self.task = Some(tokio::spawn(async move {
                     let mut client: Option<GrpcClient> = None;
@@ -163,7 +170,7 @@ impl Output for OtlpOutput {
                 }));
             }
             OtlpProtocol::Http => {
-                let uri = self.http_uri()?;
+                let uri = self.http_uri("metrics")?;
                 let headers = self.http_headers();
                 self.task = Some(tokio::spawn(async move {
                     let client = http_client::client();
@@ -205,13 +212,48 @@ impl Output for OtlpOutput {
                 .await;
             }
             OtlpProtocol::Http => {
-                if let Ok(uri) = self.http_uri() {
+                if let Ok(uri) = self.http_uri("metrics") {
                     let client = http_client::client();
                     export_http_once(&client, &uri, &self.http_headers(), &snapshot).await;
                 }
             }
         }
     }
+}
+
+fn endpoint(address: &str) -> Result<tonic::transport::Endpoint, tonic::transport::Error> {
+    let endpoint = tonic::transport::Endpoint::from_shared(address.to_string())?;
+    if !address.starts_with("https:") {
+        return Ok(endpoint);
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    endpoint.tls_config(tonic::transport::ClientTlsConfig::new().with_enabled_roots())
+}
+
+pub(crate) fn check(address: &str) -> Result<(), EngineError> {
+    let checked = endpoint(address);
+    checked.map_err(|e| {
+        EngineError::Config(format!(
+            "otlp endpoint `{}`: {e}",
+            http_client::place(address)
+        ))
+    })?;
+    Ok(())
+}
+
+pub(crate) async fn connect(address: &str) -> Result<tonic::transport::Channel, String> {
+    let connected = async {
+        let endpoint = endpoint(address)?.connect_timeout(Duration::from_secs(5));
+        endpoint.connect().await
+    };
+    connected.await.map_err(|e| {
+        // The outer error only says "transport error".
+        let mut cause: &dyn std::error::Error = &e;
+        while let Some(source) = cause.source() {
+            cause = source;
+        }
+        cause.to_string()
+    })
 }
 
 async fn export_grpc_once(
@@ -221,18 +263,10 @@ async fn export_grpc_once(
     snapshot: &Snapshot,
 ) {
     if client.is_none() {
-        let connected = async {
-            let channel = tonic::transport::Endpoint::from_shared(endpoint.to_string())?
-                .connect_timeout(Duration::from_secs(5))
-                .connect()
-                .await?;
-            Ok::<_, tonic::transport::Error>(MetricsServiceClient::new(channel))
-        }
-        .await;
-        match connected {
-            Ok(c) => *client = Some(c),
+        match connect(endpoint).await {
+            Ok(channel) => *client = Some(MetricsServiceClient::new(channel)),
             Err(err) => {
-                tracing::warn!(%endpoint, error = %err, "otlp grpc connect failed");
+                tracing::warn!(endpoint = %http_client::place(endpoint), error = %err, "otlp grpc connect failed");
                 return;
             }
         }
@@ -245,7 +279,7 @@ async fn export_grpc_once(
         request.metadata_mut().insert(key.clone(), value.clone());
     }
     if let Err(status) = active.export(request).await {
-        tracing::warn!(%endpoint, %status, "otlp grpc export failed");
+        tracing::warn!(endpoint = %http_client::place(endpoint), %status, "otlp grpc export failed");
         *client = None;
     }
 }
@@ -260,15 +294,15 @@ async fn export_http_once(
     match http_client::post(client, uri, headers, body).await {
         Ok(status) if status.is_success() => {}
         Ok(status) => {
-            tracing::warn!(%uri, %status, "otlp http export rejected");
+            tracing::warn!(uri = %http_client::place(uri), %status, "otlp http export rejected");
         }
         Err(err) => {
-            tracing::warn!(%uri, error = %err, "otlp http export failed");
+            tracing::warn!(uri = %http_client::place(uri), error = %err, "otlp http export failed");
         }
     }
 }
 
-fn string_attr(key: &str, value: &str) -> KeyValue {
+pub(crate) fn string_attr(key: &str, value: &str) -> KeyValue {
     KeyValue {
         key: key.to_string(),
         value: Some(AnyValue {

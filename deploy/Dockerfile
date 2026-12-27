@@ -19,7 +19,7 @@ RUN cargo build --release --locked -p loadr-cli \
 # Distroless final image: no shell, no package manager, tiny attack surface.
 FROM gcr.io/distroless/cc-debian12:nonroot
 LABEL org.opencontainers.image.title="loadr" \
-      org.opencontainers.image.description="Modern load testing platform: k6 + JMeter in one Rust binary" \
+      org.opencontainers.image.description="Modern load testing platform in one Rust binary" \
       org.opencontainers.image.source="https://loadr.io" \
       org.opencontainers.image.licenses="Elastic-2.0"
 

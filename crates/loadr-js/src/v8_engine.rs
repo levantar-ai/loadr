@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use loadr_core::error::ScriptError;
 use loadr_core::protocol::Timings;
-use loadr_core::script::{read_test_file, HostHttpRequest, HostHttpResponse, ScriptHost, VuScript};
+use loadr_core::script::{
+    env, read_test_file, shows_env, HostHttpRequest, HostHttpResponse, ScriptHost, VuScript,
+};
 use loadr_core::session::{Payload, SessionCommand};
 use parking_lot::{Mutex, MutexGuard};
 use serde_json::json;
@@ -25,6 +27,7 @@ use crate::devtools::{Attached, DevTools};
 use crate::globals;
 use crate::host_bridge::HostCell;
 use crate::node_resolve::Resolver;
+use crate::protos;
 use crate::remote;
 use crate::signing;
 use crate::source::Source;
@@ -166,6 +169,7 @@ impl Engine {
             .set_max_young_generation_size_in_bytes(3 << 19);
         let mut isolate = v8::Isolate::new(params);
         isolate.set_host_import_module_dynamically_callback(import_dynamically);
+        isolate.set_host_initialize_import_meta_object_callback(describe_module);
         isolate.set_oom_error_handler(out_of_memory);
         let natives = {
             v8::scope!(let scope, &mut isolate);
@@ -444,6 +448,11 @@ impl V8VuScript {
 }
 
 impl V8VuScript {
+    /// Replaces the time that a call may take.
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.vu.timeout = timeout;
+    }
+
     /// The module's export `name` as JSON, `Null` if there is none.
     pub fn export(&self, name: &str) -> Result<serde_json::Value, ScriptError> {
         run_guarded(&self.vu, |isolate| {
@@ -611,7 +620,7 @@ fn run_guarded<R>(
     }
     match result {
         Err(_) if out_of_memory => Err(ScriptError::OutOfMemory),
-        Err(_) if expired => Err(ScriptError::Timeout(*timeout)),
+        _ if expired => Err(ScriptError::Timeout(*timeout)),
         result => result,
     }
 }
@@ -752,7 +761,9 @@ static NODE_BUNDLE: LazyLock<Source> =
 static HTML_BUNDLE: LazyLock<Source> =
     LazyLock::new(|| Source::new(include_str!("vendor/html.js")));
 static STDLIB: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("stdlib.js")));
+static DEVICES: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("vendor/devices.js")));
 static BROWSER: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("browser.js")));
+static STREAMS: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("streams.js")));
 static WEBCRYPTO: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("webcrypto.js")));
 
 /// Every module a VU has loaded. Modules are keyed by
@@ -927,6 +938,30 @@ fn resolve_module<'s>(
     let edge = (referrer.script_id()?, specifier);
     let module = graph(|graph| graph.loaded.get(graph.edges.get(&edge)?).cloned());
     Some(v8::Local::new(scope, module.ok()??))
+}
+
+/// Fills in `import.meta` when a module first uses it.
+unsafe extern "C" fn describe_module(
+    context: v8::Local<v8::Context>,
+    module: v8::Local<v8::Module>,
+    meta: v8::Local<v8::Object>,
+) {
+    v8::callback_scope!(unsafe scope, context);
+    let mut described = || -> Result<(), Thrown> {
+        let path = graph(|graph| {
+            let mut loaded = graph.loaded.iter();
+            let (name, _) = loaded.find(|(_, known)| **known == module)?;
+            Some(graph.resolver.path_of(name))
+        })?;
+        let global = scope.get_current_context().global(scope);
+        let describe = get(scope, global, "__loadr_describe_module")?;
+        let describe = describe.cast::<v8::Function>();
+        let path = string(scope, &path.unwrap_or_default())?;
+        describe.call(scope, global.into(), &[meta.into(), path]);
+        Ok(())
+    };
+    // A script that asks for more than there is gets `undefined`.
+    let _ = described();
 }
 
 /// `import(specifier)`.
@@ -1262,6 +1297,8 @@ const NATIVES: &[&str] = &[
     "__loadr_metric_add",
     "__loadr_log",
     "__loadr_env",
+    "__loadr_env_names",
+    "__loadr_protos",
     "__loadr_open",
     "__loadr_get_var",
     "__loadr_set_var",
@@ -1288,11 +1325,18 @@ const NATIVES: &[&str] = &[
     "__loadr_shared_length",
     "__loadr_shared_store",
     "__loadr_shared_item",
+    "__loadr_file_open",
+    "__loadr_file_read",
+    "__loadr_csv_read",
+    "__loadr_error_code",
+    "__loadr_fail_test",
+    "__loadr_test_options",
     "__loadr_execution",
     "__loadr_set_vu_tag",
     "__loadr_abort",
     "__loadr_secret",
     "__loadr_key_info",
+    "__loadr_certificate",
     "__loadr_sign",
     "__loadr_pause",
     "__loadr_buffer_source",
@@ -1333,10 +1377,25 @@ fn native<'s>(
 ) -> Result<Value<'s>, Thrown> {
     let cell = running(|vu| vu.host.clone()).unwrap_or_default();
     let no_host = |_| Thrown::Error(globals::NO_HOST.to_string());
+    let not_open = || Thrown::Error("the file is not open".to_string());
     match name {
         "__loadr_sleep" => {
             let seconds = args.get(0).number_value(scope).ok_or(Thrown::Pending)?;
-            unlocked(|| cell.with_host(|h| h.sleep(seconds))).map_err(no_host)?;
+            let left = running(|vu| {
+                let at = vu.watch.deadline.lock().at;
+                at.map_or(0.0, |at| {
+                    at.saturating_duration_since(Instant::now()).as_secs_f64()
+                })
+            });
+            let nap = left.map_or(seconds, |left| seconds.min(left));
+            unlocked(|| cell.with_host(|h| h.sleep(nap))).map_err(no_host)?;
+            if nap < seconds {
+                running(|vu| {
+                    vu.watch.deadline.lock().expired = true;
+                    vu.watch.handle.terminate_execution();
+                });
+                return Err(Thrown::Pending);
+            }
         }
         "__loadr_check" => {
             let name = to_string(scope, args.get(0))?;
@@ -1369,9 +1428,21 @@ fn native<'s>(
             // Without a host the module itself is being evaluated.
             let name = to_string(scope, args.get(0))?;
             let value = cell.with_host(|h| h.env_var(&name));
-            if let Some(value) = value.unwrap_or_else(|_| std::env::var(&name).ok()) {
+            let own = || env().remove(&name).filter(|_| shows_env(&name));
+            if let Some(value) = value.unwrap_or_else(|_| own()) {
                 return string(scope, &value);
             }
+        }
+        "__loadr_env_names" => {
+            let own = || env().into_keys().filter(|name| shows_env(name));
+            let names = cell.with_host(|h| h.env_names());
+            let names = names.unwrap_or_else(|_| own().collect::<Vec<_>>());
+            return json_to_js(scope, &names.into());
+        }
+        "__loadr_protos" => {
+            let wanted = to_string(scope, args.get(0))?;
+            let methods = protos::methods(&modules()?.base_dir, &wanted).map_err(Thrown::Error)?;
+            return json_to_js(scope, &methods);
         }
         "__loadr_open" => {
             let path = to_string(scope, args.get(0))?;
@@ -1514,7 +1585,9 @@ fn native<'s>(
                 "html" => &HTML_BUNDLE,
                 "stdlib" => &STDLIB,
                 "browser" => &BROWSER,
+                "devices" => &DEVICES,
                 "webcrypto" => &WEBCRYPTO,
+                "streams" => &STREAMS,
                 _ => return Err(Thrown::Error(format!("unknown bundle {name}"))),
             };
             let parameters = ["exports", "require", "module"];
@@ -1529,7 +1602,8 @@ fn native<'s>(
         "__loadr_declare_metric" => {
             let name = to_string(scope, args.get(0))?;
             let kind = to_string(scope, args.get(1))?;
-            modules()?.metrics.lock().insert(name, kind);
+            let time = args.get(2).boolean_value(scope);
+            modules()?.metrics.lock().insert(name, (kind, time));
         }
         "__loadr_http_batch" => {
             let calls = args.get(0).cast::<v8::Array>();
@@ -1606,6 +1680,42 @@ fn native<'s>(
                 return string(scope, item);
             }
         }
+        "__loadr_file_open" => {
+            let path = to_string(scope, args.get(0))?;
+            let modules = modules()?;
+            return json_to_js(scope, &modules.files.open(&modules.base_dir, &path));
+        }
+        "__loadr_file_read" => {
+            let path = to_string(scope, args.get(0))?;
+            let [offset, length] = [1, 2].map(|i| args.get(i).integer_value(scope).unwrap_or(0));
+            let bytes = modules()?
+                .files
+                .read(&path, offset as usize, length as usize);
+            return from_bytes(scope, bytes.ok_or_else(not_open)?);
+        }
+        "__loadr_csv_read" => {
+            let path = to_string(scope, args.get(0))?;
+            let [offset, delimiter, width, count] =
+                [1, 2, 3, 4].map(|i| args.get(i).integer_value(scope).unwrap_or(0) as usize);
+            let files = &modules()?.files;
+            let records = files.records(&path, offset, delimiter as u8, width, count);
+            return json_to_js(scope, &records.ok_or_else(not_open)?);
+        }
+        "__loadr_error_code" => {
+            let status = args.get(0).integer_value(scope).unwrap_or(0);
+            let error = args.get(1).to_rust_string_lossy(scope);
+            let error = args.get(1).is_string().then_some(error);
+            let code = loadr_core::protocol::error_code(status, error.as_deref());
+            return Ok(v8::Number::new(scope, code as f64).into());
+        }
+        "__loadr_fail_test" => {
+            let reason = to_string(scope, args.get(0))?;
+            cell.with_host(|h| h.fail_test(&reason)).map_err(no_host)?;
+        }
+        "__loadr_test_options" => {
+            let options = cell.with_host(|h| h.test_options()).map_err(no_host)?;
+            return json_to_js(scope, &options);
+        }
         "__loadr_execution" => {
             let info = cell.with_host(|h| h.execution()).map_err(no_host)?;
             return json_to_js(scope, &info);
@@ -1622,8 +1732,8 @@ fn native<'s>(
         }
         "__loadr_secret" => {
             let name = to_string(scope, args.get(0))?;
-            let secret = cell.with_host(|h| h.secret(&name).or_else(|| h.env_var(&name)));
-            if let Some(secret) = secret.map_err(no_host)? {
+            let secret = cell.with_host(|h| Ok(h.secret(&name)?.or_else(|| h.env_var(&name))));
+            if let Some(secret) = secret.map_err(no_host)?.map_err(Thrown::Error)? {
                 return string(scope, &secret);
             }
         }
@@ -1682,6 +1792,11 @@ fn native<'s>(
             cell.with_host(|h| h.save_image(&path, &data))
                 .map_err(no_host)?
                 .map_err(Thrown::Error)?;
+        }
+        "__loadr_certificate" => {
+            let pem = to_bytes(scope, args.get(0))?;
+            let about = crate::x509::parse(&pem).map_err(Thrown::Error)?;
+            return json_to_js(scope, &about);
         }
         "__loadr_key_info" => {
             let pem = to_bytes(scope, args.get(0))?;

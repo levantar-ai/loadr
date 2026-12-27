@@ -279,7 +279,13 @@ fn limits_statistics_and_tls_options_carry_over() {
         "rps": 50, "batch": 5, "batchPerHost": 2, "noCookiesReset": true,
         "minIterationDuration": "2s", "summaryTrendStats": ["avg", "p(99.9)", "nonsense"],
         "tlsVersion": { "min": "tls1.2", "max": "tls1.3" },
-        "tlsAuth": [{ "cert": "CERT", "key": "KEY" }],
+        "tlsAuth": [
+            { "cert": "CERT", "key": "KEY" },
+            { "cert": "C2", "key": "K2", "password": "pw", "domains": ["*.a.test"] },
+        ],
+        "noVUConnectionReuse": true, "blockHostnames": ["*.b.test"],
+        "blacklistIPs": ["10.0.0.0/8"], "localIPs": "10.1.0.1, 10.1.0.4-10.1.0.9",
+        "dns": { "ttl": 1500, "select": "roundRobin", "policy": "onlyIPv4" },
         "scenarios": {
             "a": { "executor": "constant-vus", "vus": 1, "duration": "1s", "env": { "N": 1 } },
         },
@@ -291,7 +297,32 @@ fn limits_statistics_and_tls_options_carry_over() {
     assert!(http.keep_cookies);
     assert_eq!(http.tls.min_version.as_deref(), Some("1.2"));
     assert_eq!(http.tls.max_version.as_deref(), Some("1.3"));
-    assert_eq!(http.tls.identity, Some(("CERT".into(), "KEY".into())));
+    for (version, min, max) in [
+        (serde_json::json!("tls1.0"), Some("1.0"), Some("1.0")),
+        (serde_json::json!({ "min": "tls1.1" }), Some("1.1"), None),
+    ] {
+        let options = serde_json::json!({ "tlsVersion": version });
+        let (old, warnings) = loadr_convert::plan_from_options(options.as_object());
+        let tls = &old.defaults.http.tls;
+        assert_eq!(tls.min_version.as_deref(), min);
+        assert_eq!(tls.max_version.as_deref(), max);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    let certs = &http.tls.identities;
+    assert_eq!(
+        (certs[0].cert.as_str(), certs[0].key.as_str()),
+        ("CERT", "KEY")
+    );
+    assert_eq!(certs[1].domains, ["*.a.test"]);
+    assert_eq!(certs[1].password.as_deref(), Some("pw"));
+    assert!(http.reconnect_each_iteration && http.keep_alive);
+    assert_eq!(http.block_hosts, ["*.b.test"]);
+    assert_eq!(http.block_ips, ["10.0.0.0/8"]);
+    assert_eq!(http.local_ips, ["10.1.0.1", "10.1.0.4-10.1.0.9"]);
+    let dns = http.dns.as_ref().expect("dns");
+    assert_eq!(dns.ttl.as_deref(), Some("1500ms"));
+    assert_eq!(dns.select, loadr_config::DnsSelect::RoundRobin);
+    assert_eq!(dns.policy, loadr_config::DnsPolicy::OnlyIpv4);
     assert_eq!(plan.summary_trend_stats, ["avg", "p(99.9)"]);
     let scenario = &plan.scenarios["a"];
     assert_eq!(scenario.env["N"], "1");

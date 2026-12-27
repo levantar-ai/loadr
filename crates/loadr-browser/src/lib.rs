@@ -20,12 +20,11 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use chromiumoxide::browser::{Browser, BrowserConfig};
+use chromiumoxide::browser::Browser;
 use chromiumoxide::cdp::browser_protocol::network::{
     EventResponseReceived, ResourceType, Response,
 };
-use chromiumoxide::error::CdpError;
-use chromiumoxide::handler::{Handler, HandlerConfig};
+use chromiumoxide::handler::HandlerConfig;
 use chromiumoxide::page::Page;
 use futures::future::BoxFuture;
 use futures::{FutureExt as _, StreamExt};
@@ -36,12 +35,14 @@ use tracing::{debug, warn};
 use loadr_config::HttpDefaults;
 use loadr_core::error::ProtocolError;
 use loadr_core::protocol::{
-    PreparedRequest, PrivatePort, ProtocolHandler, ProtocolRegistry, ProtocolResponse, Timings,
+    PreparedRequest, ProtocolHandler, ProtocolRegistry, ProtocolResponse, Timings,
 };
 use loadr_core::session::SessionIo;
 use loadr_core::vu::VuContext;
+use loadr_protocols::Network;
 
 mod chrome;
+mod filter;
 
 /// Chrome or Chromium: `CHROME` from the environment, or where it is usually
 /// installed.
@@ -181,7 +182,7 @@ fn non_neg(v: f64) -> f64 {
 /// clone-share behind an `Arc` (as the registry stores it).
 pub struct BrowserHandler {
     /// The shared Chrome process, launched on first use.
-    browser: OnceCell<(Browser, Option<PrivatePort>)>,
+    browser: OnceCell<Browser>,
     chrome: chrome::SharedChrome,
     /// One open tab per VU id, reused across `execute` calls.
     pages: Mutex<HashMap<u64, Page>>,
@@ -209,11 +210,8 @@ impl BrowserHandler {
         }
     }
 
-    /// Create a handler, taking the navigation timeout from HTTP defaults.
-    ///
-    /// Only the `timeout` is consulted; other HTTP options do not apply to the
-    /// browser protocol. Kept fallible/with this signature so the CLI can build
-    /// every protocol uniformly.
+    /// Create a handler, taking the navigation timeout and the hosts to replace
+    /// or block from HTTP defaults. Other HTTP options do not apply to Chrome.
     pub fn from_config(config: &HttpDefaults) -> Result<Self, ProtocolError> {
         let timeout = config.timeout.as_duration();
         let default_timeout = if timeout.is_zero() {
@@ -221,20 +219,21 @@ impl BrowserHandler {
         } else {
             timeout
         };
+        let network = Arc::new(Network::new(config)?);
+        let chrome = || Arc::new(chrome::Launcher::new(network.clone()));
         Ok(BrowserHandler {
             browser: OnceCell::new(),
             pages: Mutex::new(HashMap::new()),
             default_timeout,
-            chrome: Default::default(),
-            script_chrome: Default::default(),
+            chrome: chrome(),
+            script_chrome: chrome(),
         })
     }
 
     /// Get (launching on first call) the shared headless Chrome browser.
     async fn browser(&self) -> Result<&Browser, ProtocolError> {
         let launch = || launch_browser(&self.chrome);
-        let (browser, _) = self.browser.get_or_try_init(launch).await?;
-        Ok(browser)
+        self.browser.get_or_try_init(launch).await
     }
 
     /// Get or open the page (tab) dedicated to `vu_id`, reusing it if present.
@@ -277,44 +276,17 @@ fn unique_user_data_dir() -> std::path::PathBuf {
     ))
 }
 
-async fn launch_with_port() -> Result<(Browser, Handler, Option<PrivatePort>), CdpError> {
-    let config = BrowserConfig::builder()
-        .chrome_executable(chrome_executable().map_err(CdpError::msg)?)
-        .user_data_dir(unique_user_data_dir())
-        .arg("--no-sandbox")
-        .arg("--headless=new")
-        .arg("--disable-gpu")
-        .arg("--disable-dev-shm-usage")
-        .build()
-        .map_err(CdpError::msg)?;
-    let (browser, handler) = Browser::launch(config).await?;
-    let port = browser.websocket_address().split([':', '/']).nth(4);
-    let port = port.and_then(|port| port.parse().ok());
-    let port = port.ok_or_else(|| CdpError::msg("its port is unknown"))?;
-    Ok((browser, handler, Some(PrivatePort::new(port))))
-}
-
 /// Launch the shared headless Chrome process and spawn its CDP event pump.
-async fn launch_browser(
-    chrome: &chrome::SharedChrome,
-) -> Result<(Browser, Option<PrivatePort>), ProtocolError> {
-    let failed = |e| ProtocolError::Connect(format!("failed to launch chrome: {e}"));
-    let (browser, mut handler, port) = if cfg!(unix) {
-        let address = chrome::address(chrome)
-            .await
-            .map_err(ProtocolError::Connect)?;
-        let config = HandlerConfig {
-            viewport: Some(Default::default()),
-            ..Default::default()
-        };
-        let connected = Browser::connect_with_config(address, config).await;
-        let (browser, handler) = connected.map_err(failed)?;
-        (browser, handler, None)
-    } else {
-        // shortcut: other users of this machine can reach this port, which has no login;
-        // use `chrome::address` once `chrome::launch` works on Windows.
-        launch_with_port().await.map_err(failed)?
+async fn launch_browser(chrome: &chrome::SharedChrome) -> Result<Browser, ProtocolError> {
+    let address = chrome::address(chrome).await;
+    let config = HandlerConfig {
+        viewport: Some(Default::default()),
+        ..Default::default()
     };
+    let connected = Browser::connect_with_config(address.map_err(ProtocolError::Connect)?, config);
+    let (browser, mut handler) = connected
+        .await
+        .map_err(|e| ProtocolError::Connect(format!("failed to launch chrome: {e}")))?;
 
     // The CDP handler stream MUST be polled for the browser to make progress.
     // Detach it onto the runtime; it ends when the browser is dropped/closed.
@@ -328,7 +300,7 @@ async fn launch_browser(
     });
 
     debug!("launched shared headless chrome");
-    Ok((browser, port))
+    Ok(browser)
 }
 
 #[async_trait]
@@ -375,11 +347,14 @@ impl ProtocolHandler for BrowserHandler {
 
     fn session(
         &self,
-        _ctx: &mut VuContext,
-        _options: serde_json::Value,
+        ctx: &mut VuContext,
+        options: serde_json::Value,
         io: SessionIo,
     ) -> Result<BoxFuture<'static, ()>, ProtocolError> {
-        Ok(Box::pin(chrome::session(self.script_chrome.clone(), io)))
+        let connect = serde_json::from_value(options)
+            .map_err(|e| ProtocolError::InvalidRequest(e.to_string()))?;
+        let chrome = self.script_chrome.clone();
+        Ok(Box::pin(chrome::session(chrome, connect, ctx.vu_id, io)))
     }
 }
 

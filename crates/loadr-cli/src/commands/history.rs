@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::color::Colorize as _;
 use clap::{Args, Subcommand};
-use owo_colors::OwoColorize;
 
 use loadr_core::Summary;
 use loadr_history::{check, plan_id_from_summary, Store};

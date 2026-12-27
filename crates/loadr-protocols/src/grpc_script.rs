@@ -2,7 +2,7 @@
 //! message by message.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -18,7 +18,7 @@ use tonic::transport::{Channel, Endpoint};
 use tonic::{Code, Status};
 
 use super::{cache_get, cache_put, reflect, DynamicCodec, GrpcHandler};
-use crate::net::{ms_since, IoStream};
+use crate::net::{ms_since, IoStream, Network};
 use crate::tls::ScriptTls;
 
 /// What `loadr-js/src/stdlib.js` asks for.
@@ -94,11 +94,11 @@ pub(super) fn session(
             }))
         }
         Options::Connect(options) => {
-            let handler = handler.clone();
+            let (handler, user) = (handler.clone(), ctx.vu_id);
             Ok(Box::pin(async move {
                 let timeout = duration(options.timeout_ms);
                 let id = options.client;
-                let connecting = tokio::time::timeout(timeout, connect(&handler, *options));
+                let connecting = tokio::time::timeout(timeout, connect(&handler, *options, user));
                 let client = connecting
                     .await
                     .unwrap_or_else(|_| Err(format!("connecting timed out after {timeout:?}")));
@@ -135,6 +135,7 @@ pub(super) fn session(
             let method = client
                 .pool
                 .get_service_by_name(service)
+                .or_else(|| STANDARD.get_service_by_name(service))
                 .ok_or_else(|| invalid(format!("no service `{service}` in the loaded protos")))?
                 .methods()
                 .find(|m| m.name() == name)
@@ -170,7 +171,7 @@ fn metadata_pairs(metadata: MetadataMap) -> Vec<(String, String)> {
     pairs.collect()
 }
 
-async fn connect(handler: &GrpcHandler, options: Connect) -> Result<Client, String> {
+async fn connect(handler: &GrpcHandler, options: Connect, user: u64) -> Result<Client, String> {
     let file = |path: &String| {
         test_file(&handler.base_dir, path).map_err(|e| format!("cannot load {path}: {e}"))
     };
@@ -218,8 +219,19 @@ async fn connect(handler: &GrpcHandler, options: Connect) -> Result<Client, Stri
         }
         format!("cannot connect to {}: {cause}", options.address)
     };
+    let network = handler.network.clone();
     let channel = if options.plaintext {
-        endpoint.connect().await.map_err(failed)?
+        let connector = tower::service_fn(move |uri: http::Uri| {
+            let network = network.clone();
+            async move {
+                let (_, tcp) = dial(&network, user, &uri).await?;
+                std::io::Result::Ok(hyper_util::rt::TokioIo::new(tcp))
+            }
+        });
+        endpoint
+            .connect_with_connector(connector)
+            .await
+            .map_err(failed)?
     } else {
         let alpn = vec![b"h2".to_vec()];
         let config = crate::tls::client_config_for(
@@ -232,7 +244,8 @@ async fn connect(handler: &GrpcHandler, options: Connect) -> Result<Client, Stri
         let name = handler.script_tls.server_name.clone();
         let connector = tower::service_fn(move |uri: http::Uri| {
             let (config, name) = (Arc::clone(&config), name.clone());
-            async move { connect_tls(&uri, config, name.as_deref()).await }
+            let network = network.clone();
+            async move { connect_tls(&uri, &network, user, config, name.as_deref()).await }
         });
         endpoint
             .connect_with_connector(connector)
@@ -265,20 +278,37 @@ async fn connect(handler: &GrpcHandler, options: Connect) -> Result<Client, Stri
     })
 }
 
+/// Connects for tonic, which only knows plain sockets.
+pub(super) async fn dial(
+    network: &Network,
+    user: u64,
+    uri: &http::Uri,
+) -> std::io::Result<(url::Url, tokio::net::TcpStream)> {
+    let url = url::Url::parse(&uri.to_string()).map_err(std::io::Error::other)?;
+    let (tcp, _) = network
+        .dial(&url, user, &mut Default::default())
+        .await
+        .map_err(std::io::Error::other)?;
+    Ok((url, tcp))
+}
+
 async fn connect_tls(
     uri: &http::Uri,
-    config: Arc<rustls::ClientConfig>,
+    network: &Network,
+    user: u64,
+    connector: Arc<crate::tls::Connector>,
     server_name: Option<&str>,
 ) -> std::io::Result<hyper_util::rt::TokioIo<Box<dyn IoStream>>> {
-    let url = url::Url::parse(&uri.to_string()).map_err(std::io::Error::other)?;
-    let name = crate::tls::server_name(server_name, &url).map_err(std::io::Error::other)?;
-    let (host, port) = crate::net::host_port(&url).map_err(std::io::Error::other)?;
-    let tcp = loadr_core::protocol::connect((host.trim_matches(['[', ']']), port)).await?;
-    tcp.set_nodelay(true)?;
-    let stream = tokio_rustls::TlsConnector::from(config)
-        .connect(name, tcp)
-        .await?;
-    Ok(hyper_util::rt::TokioIo::new(Box::new(stream)))
+    loop {
+        let known = crate::certs::known_issuers();
+        let (url, tcp) = dial(network, user, uri).await?;
+        let name = crate::tls::server_name(server_name, &url).map_err(std::io::Error::other)?;
+        match connector.connect(name, Box::new(tcp)).await {
+            Ok(tls) => return Ok(hyper_util::rt::TokioIo::new(tls.stream)),
+            Err(_) if crate::certs::found_issuers(known, network, user).await => {}
+            Err(e) => return Err(std::io::Error::other(e)),
+        }
+    }
 }
 
 /// How a call ended.
@@ -428,6 +458,7 @@ async fn call(
     let end = json!({
         "status": status.code() as i32,
         "message": status.message(),
+        "details": details(&status, method.parent_pool()),
         "trailers": metadata_pairs(trailers),
     });
     let mut event = SessionEvent::new("end", Payload::Json(end));
@@ -449,6 +480,61 @@ fn failed(status: Status) -> End {
     End::Status(status, trailers)
 }
 
+/// The health service and what servers attach to errors.
+static STANDARD: LazyLock<DescriptorPool> = LazyLock::new(|| {
+    struct Embedded;
+    impl protox::file::FileResolver for Embedded {
+        fn open_file(&self, name: &str) -> Result<protox::file::File, protox::Error> {
+            let source = match name {
+                "health.proto" => include_str!("proto/health.proto"),
+                "errors.proto" => include_str!("proto/errors.proto"),
+                _ => return protox::file::GoogleFileResolver::new().open_file(name),
+            };
+            protox::file::File::from_source(name, source)
+        }
+    }
+    let mut compiler = protox::Compiler::with_file_resolver(Embedded);
+    let compiled = compiler.open_files(["health.proto", "errors.proto"]);
+    debug_assert!(compiled.is_ok(), "{:?}", compiled.err());
+    compiler.descriptor_pool()
+});
+
+/// The messages in a server's `grpc-status-details-bin`, `{}` for unknown types.
+fn details(status: &Status, pool: &DescriptorPool) -> Vec<serde_json::Value> {
+    let options = SerializeOptions::new()
+        .skip_default_fields(false)
+        .use_proto_field_name(true);
+    let decode = |name: &str, bytes: &[u8]| {
+        let kind = STANDARD
+            .get_message_by_name(name)
+            .or_else(|| pool.get_message_by_name(name))?;
+        DynamicMessage::decode(kind, bytes).ok()
+    };
+    let Some(whole) = decode("google.rpc.Status", status.details()) else {
+        return Vec::new();
+    };
+    let list = whole.get_field_by_name("details");
+    let list = list.as_deref().and_then(|list| list.as_list());
+    let detail = |any: &prost_reflect::Value| {
+        let any = any.as_message()?.transcode_to::<prost_types::Any>().ok()?;
+        let name = any.type_url.rsplit('/').next()?;
+        let message = decode(name, &any.value)?;
+        let json = message
+            .serialize_with_options(serde_json::value::Serializer, &options)
+            .ok()?;
+        // A well-known type, such as a duration, is not an object in JSON.
+        let mut json = match json {
+            serde_json::Value::Object(fields) => fields,
+            value => serde_json::Map::from_iter([("value".to_string(), value)]),
+        };
+        json.insert("@type".to_string(), any.type_url.into());
+        Some(json.into())
+    };
+    let list = list.unwrap_or_default().iter();
+    list.map(|any| detail(any).unwrap_or_else(|| json!({})))
+        .collect()
+}
+
 /// Unlike in YAML tests, fields that have their default value are listed too, so
 /// that scripts can compare them.
 fn to_json(message: &DynamicMessage) -> serde_json::Value {
@@ -456,4 +542,49 @@ fn to_json(message: &DynamicMessage) -> serde_json::Value {
     message
         .serialize_with_options(serde_json::value::Serializer, &options)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_details_are_decoded() {
+        let message = |name: &str, json: serde_json::Value| {
+            let kind = STANDARD.get_message_by_name(name).expect(name);
+            DynamicMessage::deserialize(kind, json).expect("message")
+        };
+        let violation = json!({ "fieldViolations": [{ "field": "a", "description": "short" }] });
+        let bad = message("google.rpc.BadRequest", violation);
+        let any = |url: &str, value: Vec<u8>| prost_types::Any {
+            type_url: url.to_string(),
+            value,
+        };
+        let mut whole = message("google.rpc.Status", json!({ "code": 3 }));
+        let list = [
+            any("x/google.rpc.BadRequest", bad.encode_to_vec()),
+            any("x/no.Such", vec![1]),
+            // Two seconds, which is the string "2s" in JSON.
+            any("x/google.protobuf.Duration", vec![8, 2]),
+        ];
+        let list = list.map(|any| {
+            let kind = STANDARD.get_message_by_name("google.protobuf.Any");
+            let mut message = DynamicMessage::new(kind.expect("any"));
+            message.transcode_from(&any).expect("transcode");
+            prost_reflect::Value::Message(message)
+        });
+        whole.set_field_by_name("details", prost_reflect::Value::List(list.to_vec()));
+        let status =
+            Status::with_details(Code::InvalidArgument, "bad", whole.encode_to_vec().into());
+
+        let details = details(&status, &DescriptorPool::new());
+        assert_eq!(details[0]["field_violations"][0]["field"], "a");
+        assert_eq!(details[0]["@type"], "x/google.rpc.BadRequest");
+        assert_eq!(details[1], json!({}));
+        assert_eq!(details[2]["value"], "2s");
+        assert!(super::details(&Status::internal("x"), &DescriptorPool::new()).is_empty());
+        assert!(STANDARD
+            .get_service_by_name("grpc.health.v1.Health")
+            .is_some());
+    }
 }

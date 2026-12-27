@@ -102,6 +102,9 @@ const CURVES = {
   "P-384": { size: 48, oid: "2b81040022" },
   "P-521": { size: 66, oid: "2b81040023" },
 };
+// These are types of keys themselves, and have public keys without a second half.
+const PLAIN_CURVES = { Ed25519: "2b6570", X25519: "2b656e" };
+const plainCurve = (oid) => Object.keys(PLAIN_CURVES).find((name) => PLAIN_CURVES[name] === oid);
 const EC_OID = "2a8648ce3d0201";
 const RSA_OID = "2a864886f70d010101";
 const hexOf = (bytes) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -134,12 +137,14 @@ const readKey = {
     const [algorithm, key] = readDer(bytes)[0].items;
     const [type, curve] = algorithm.items.map(({ body }) => hexOf(body));
     const body = key.body.slice(1);
+    if (plainCurve(type)) return ec.fromPoint(plainCurve(type), body);
     if (type === RSA_OID) return readKey.rsa(readDer(body)[0].items);
     return ec.fromPoint(readKey.curve(type, curve), body);
   },
   pkcs8(bytes) {
     const [, algorithm, key] = readDer(bytes)[0].items;
     const [type, curve] = algorithm.items.map(({ body }) => hexOf(body));
+    if (plainCurve(type)) return ec.fromPrivate(plainCurve(type), readDer(key.body)[0].body);
     const [, ...parts] = readDer(key.body)[0].items;
     if (type === RSA_OID) return readKey.rsa(parts);
     return ec.fromPrivate(readKey.curve(type, curve), parts[0].body);
@@ -156,10 +161,11 @@ const readKey = {
       const names = jwk.d === undefined ? ["n", "e"] : RSA_PARTS;
       return Object.fromEntries(names.map((name) => [name, unUrl64(jwk[name])]));
     }
-    if (jwk.kty !== "EC" || !Object.hasOwn(CURVES, jwk.crv)) {
+    const plain = jwk.kty === "OKP" && Object.hasOwn(PLAIN_CURVES, jwk.crv);
+    if (!plain && (jwk.kty !== "EC" || !Object.hasOwn(CURVES, jwk.crv))) {
       throw fault("NotSupportedError", `a JWK of type ${jwk.kty} ${jwk.crv ?? ""}`);
     }
-    const point = concat(Uint8Array.of(4), unUrl64(jwk.x), unUrl64(jwk.y));
+    const point = plain ? unUrl64(jwk.x) : concat(Uint8Array.of(4), unUrl64(jwk.x), unUrl64(jwk.y));
     if (jwk.d === undefined) return ec.fromPoint(jwk.crv, point);
     const key = ec.fromPrivate(jwk.crv, unUrl64(jwk.d));
     if (!same(key.point, point)) throw fault("DataError", "the parts of the JWK do not match");
@@ -168,13 +174,15 @@ const readKey = {
 };
 const oid = (hex) => der(6, fromHex(hex));
 const bits = (tag, body) => der(tag, Uint8Array.of(0), body);
-const algorithmId = ({ curve }) =>
-  curve ? der(48, oid(EC_OID), oid(CURVES[curve].oid)) : der(48, oid(RSA_OID), der(5));
+const algorithmId = ({ curve }) => {
+  if (PLAIN_CURVES[curve]) return der(48, oid(PLAIN_CURVES[curve]));
+  return curve ? der(48, oid(EC_OID), oid(CURVES[curve].oid)) : der(48, oid(RSA_OID), der(5));
+};
 const writeKey = {
   spki: (key) =>
     der(48, algorithmId(key), bits(3, key.curve ? key.point : der(48, derNumber(key.n), derNumber(key.e)))),
   pkcs8: (key) => {
-    const own = key.curve
+    const own = PLAIN_CURVES[key.curve] ? der(4, key.d) : key.curve
       ? der(48, der(2, Uint8Array.of(1)), der(4, key.d), der(0xa1, bits(3, key.point)))
       : der(48, der(2, Uint8Array.of(0)), ...RSA_PARTS.map((name) => derNumber(key[name])));
     return der(48, der(2, Uint8Array.of(0)), algorithmId(key), der(4, own));
@@ -185,6 +193,9 @@ const writeKey = {
       const parts = RSA_PARTS.filter((name) => key[name]).map((name) => [name, url64(key[name])]);
       return { kty: "RSA", ...Object.fromEntries(parts) };
     }
+    if (PLAIN_CURVES[key.curve]) {
+      return { kty: "OKP", crv: key.curve, x: url64(key.point), ...(key.d && { d: url64(key.d) }) };
+    }
     const { size } = CURVES[key.curve];
     const [x, y] = [key.point.slice(1, 1 + size), key.point.slice(1 + size)].map(url64);
     return { kty: "EC", crv: key.curve, x, y, ...(key.d && { d: url64(key.d) }) };
@@ -194,17 +205,41 @@ const toPem = (label, bytes) =>
   `-----BEGIN ${label}-----\n${__loadr_b64encode(bytes).replace(/.{1,64}/g, "$&\n")}-----END ${label}-----\n`;
 
 // ----- RSA -----
+// `pss` is the length of the salt, `true` for that of the hash, or `false`.
+const isUsual = (n, hash, pss) =>
+  n.length >= 256 && n.length <= 512 && hash.id !== "sha1" && (pss === hash.size || pss === !!pss);
+const saltOf = (hash, pss) => (pss === false ? 0 : 1 + (pss === true ? hash.size : pss));
 const rsa = {
+  generate: ({ modulusLength, publicExponent }) => {
+    if (!(modulusLength >= 1024 && modulusLength <= 16384 && modulusLength % 8 === 0)) {
+      throw fault("OperationError", "RSA keys have between 1024 and 16384 bits, in whole bytes");
+    }
+    const e = trim(bytesOf(publicExponent));
+    // The search for a key with another one would never end.
+    if (!(e.at(-1) & 1) || (e.length === 1 && e[0] < 3) || e.length > 4) {
+      throw fault("OperationError", "the public exponent must be odd, and between 3 and 2^32");
+    }
+    return readKey.pkcs8(native("rsa-generate", "", modulusLength, e));
+  },
   sign: (key, hash, pss, data) => {
+    if (hash.size + saltOf(hash, pss) + 1 > key.n.length) {
+      throw fault("OperationError", "the salt is too long for this key");
+    }
+    if (!isUsual(key.n, hash, pss)) {
+      return native("rsa-sign", hash.id, saltOf(hash, pss), writeKey.pkcs8(key), data);
+    }
     const pem = __loadr_utf8_encode(toPem("PRIVATE KEY", writeKey.pkcs8(key)));
     try {
-      return __loadr_sign(hash.id, pem, data, pss);
+      return __loadr_sign(hash.id, pem, data, pss !== false);
     } catch (error) {
       throw fault("OperationError", error.message);
     }
   },
   verify: ({ n, e }, hash, pss, data, signature) =>
-    native("rsa-verify", hash.id, Number(pss), n, e, data, signature)[0] === 1,
+    (isUsual(n, hash, pss)
+      ? native("rsa-verify", hash.id, Number(pss !== false), n, e, data, signature)
+      : native("rsa-check", hash.id, saltOf(hash, pss), writeKey.spki({ n, e }), data, signature)
+    )[0] === 1,
   mask: (hash, seed, length) => {
     const blocks = [];
     for (let i = 0; i * hash.size < length; i++) {
@@ -276,6 +311,8 @@ const ALGORITHMS = {
   PBKDF2: { public: ["deriveKey", "deriveBits"] },
   ECDSA: { public: ["verify"], private: ["sign"], pair: "curve" },
   ECDH: { public: [], private: ["deriveKey", "deriveBits"], pair: "curve" },
+  Ed25519: { public: ["verify"], private: ["sign"], pair: "curve", curve: "Ed25519" },
+  X25519: { public: [], private: ["deriveKey", "deriveBits"], pair: "curve", curve: "X25519" },
   "RSASSA-PKCS1-v1_5": { public: ["verify"], private: ["sign"], pair: "rsa" },
   "RSA-PSS": { public: ["verify"], private: ["sign"], pair: "rsa" },
   "RSA-OAEP": { public: ["encrypt", "wrapKey"], private: ["decrypt", "unwrapKey"], pair: "rsa" },
@@ -318,8 +355,10 @@ const makeKey = (algorithm, parts, extractable, usages) => {
     about.hash = { name: hashOf(algorithm.hash).name };
     about.length = parts.secret.length * 8;
     if (!about.length) throw fault("DataError", "the key is empty");
+  } else if (rules.curve) {
+    if (parts.curve !== rules.curve) throw fault("DataError", `this is not a key for ${name}`);
   } else if (rules.pair === "curve") {
-    if (!parts.curve || (algorithm.namedCurve ?? parts.curve) !== parts.curve) {
+    if (!CURVES[parts.curve] || (algorithm.namedCurve ?? parts.curve) !== parts.curve) {
       throw fault("DataError", `this is not a ${algorithm.namedCurve} key`);
     }
     about.namedCurve = parts.curve;
@@ -358,16 +397,18 @@ const withHash = (key) => {
 
 const derive = (algorithm, key, length) => {
   const parts = material(key);
-  if (length !== undefined && length !== null && length % 8) {
-    throw fault("OperationError", "the length must be a multiple of 8 bits");
-  }
-  if (algorithm.name === "ECDH") {
+  if (algorithm.name === "ECDH" || algorithm.name === "X25519") {
     const other = material(algorithm.public);
     if (other.curve !== parts.curve) throw fault("InvalidAccessError", "the keys' curves differ");
     const shared = ec.shared(parts, other);
     if ((length ?? 0) > shared.length * 8) throw fault("OperationError", "the length is too large");
-    return length ? shared.slice(0, length / 8) : shared;
+    if (!length) return shared;
+    const some = shared.slice(0, Math.ceil(length / 8));
+    // The bits that are left over in the last byte are 0.
+    if (length % 8) some[some.length - 1] &= 0xff << (8 - (length % 8));
+    return some;
   }
+  if (length % 8) throw fault("OperationError", "the length must be a multiple of 8 bits");
   if (!length) throw fault("OperationError", "deriveBits() needs a length");
   const hash = hashOf(algorithm.hash);
   const salt = bytesOf(algorithm.salt);
@@ -391,12 +432,12 @@ const importKey = (format, data, algorithm, extractable, usages) => {
     parts = readKey.jwk(data ?? {});
   } else if (format === "raw") {
     const bytes = bytesOf(data);
-    const { pair } = ALGORITHMS[algorithm.name];
+    const { pair, curve } = ALGORITHMS[algorithm.name];
     if (pair === "rsa") throw fault("NotSupportedError", "RSA keys have no raw format");
-    if (pair && !Object.hasOwn(CURVES, algorithm.namedCurve)) {
+    if (pair && !curve && !Object.hasOwn(CURVES, algorithm.namedCurve)) {
       throw fault("NotSupportedError", `unknown curve "${algorithm.namedCurve}"`);
     }
-    parts = pair ? ec.fromPoint(algorithm.namedCurve, bytes) : { secret: bytes };
+    parts = pair ? ec.fromPoint(curve ?? algorithm.namedCurve, bytes) : { secret: bytes };
   } else if (format === "spki" || format === "pkcs8") {
     try {
       parts = readKey[format](bytesOf(data));
@@ -419,14 +460,17 @@ const exportKey = (format, key) => {
   if (format === "raw" && key.type === "public" && parts.point) return parts.point.slice().buffer;
   if (format === "spki" && key.type === "public") return writeKey.spki(parts).buffer;
   if (format === "pkcs8" && key.type === "private") return writeKey.pkcs8(parts).buffer;
-  throw fault("NotSupportedError", `a ${key.type} ${key.algorithm.name} key has no format "${format}"`);
+  const wrongKey = /^(raw|spki|pkcs8)$/.test(format) && !parts.secret;
+  const name = wrongKey ? "InvalidAccessError" : "NotSupportedError";
+  throw fault(name, `a ${key.type} ${key.algorithm.name} key has no format "${format}"`);
 };
 
-const pssSalt = (algorithm, hash) => {
-  if (algorithm.name === "RSA-PSS" && algorithm.saltLength !== hash.size) {
-    throw fault("NotSupportedError", `RSA-PSS needs a saltLength of ${hash.size} with ${hash.name}`);
+const pssSalt = ({ name, saltLength }) => {
+  if (name !== "RSA-PSS") return false;
+  if (!Number.isInteger(saltLength) || saltLength < 0) {
+    throw new TypeError("RSA-PSS needs a saltLength");
   }
-  return algorithm.name === "RSA-PSS";
+  return saltLength;
 };
 
 const subtle = {
@@ -448,18 +492,22 @@ const subtle = {
     const parts = use(algorithm, key, "sign");
     const bytes = bytesOf(data);
     if (algorithm.name === "ECDSA") return ec.sign(parts, hashOf(algorithm.hash), bytes).buffer;
+    if (algorithm.name === "Ed25519") return native("ec", "Ed25519", 3, parts.d, bytes).buffer;
     const hash = hashOf(key.algorithm.hash);
     if (algorithm.name === "HMAC") return hmac(hash, parts.secret, bytes).buffer;
-    return rsa.sign(parts, hash, pssSalt(algorithm, hash), bytes).buffer;
+    return rsa.sign(parts, hash, pssSalt(algorithm), bytes).buffer;
   },
   async verify(algorithm, key, signature, data) {
     algorithm = algorithmOf(algorithm);
     const parts = use(algorithm, key, "verify");
     const [given, bytes] = [bytesOf(signature), bytesOf(data)];
     if (algorithm.name === "ECDSA") return ec.verify(parts, hashOf(algorithm.hash), bytes, given);
+    if (algorithm.name === "Ed25519") {
+      return native("ec", "Ed25519", 4, parts.point, bytes, given)[0] === 1;
+    }
     const hash = hashOf(key.algorithm.hash);
     if (algorithm.name === "HMAC") return same(hmac(hash, parts.secret, bytes), given);
-    return rsa.verify(parts, hash, pssSalt(algorithm, hash), bytes, given);
+    return rsa.verify(parts, hash, pssSalt(algorithm), bytes, given);
   },
   async generateKey(algorithm, extractable, usages) {
     algorithm = algorithmOf(algorithm);
@@ -468,19 +516,21 @@ const subtle = {
     if (length) {
       return makeKey(algorithm, { secret: random(length / 8) }, extractable, usages);
     }
-    if (rules.pair !== "curve") {
-      const hint = rules.pair ? "; import one instead" : "";
-      throw fault("NotSupportedError", `${algorithm.name} keys cannot be generated${hint}`);
+    if (!rules.pair) {
+      throw fault("NotSupportedError", `${algorithm.name} keys cannot be generated`);
     }
-    if (!Object.hasOwn(CURVES, algorithm.namedCurve)) {
+    if (rules.pair === "curve" && !rules.curve && !Object.hasOwn(CURVES, algorithm.namedCurve)) {
       throw fault("NotSupportedError", `unknown curve "${algorithm.namedCurve}"`);
     }
     checkUsages(usages, [...rules.public, ...rules.private], true);
-    const { d, ...open } = ec.generate(algorithm.namedCurve);
+    if (rules.pair === "rsa") hashOf(algorithm.hash);
+    const own = rules.pair === "rsa" ? rsa.generate(algorithm) : ec.generate(rules.curve ?? algorithm.namedCurve);
+    const { d, point, curve, n, e } = own;
+    const open = curve ? { curve, point } : { n, e };
     const only = (allowed) => [...usages].filter((usage) => allowed.includes(usage));
     return {
       publicKey: makeKey(algorithm, open, true, only(rules.public)),
-      privateKey: makeKey(algorithm, { ...open, d }, extractable, only(rules.private)),
+      privateKey: makeKey(algorithm, own, extractable, only(rules.private)),
     };
   },
   async importKey(format, data, algorithm, extractable, usages) {

@@ -11,6 +11,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "proto/opentelemetry/proto/resource/v1/resource.proto",
         "proto/opentelemetry/proto/metrics/v1/metrics.proto",
         "proto/opentelemetry/proto/collector/metrics/v1/metrics_service.proto",
+        "proto/opentelemetry/proto/trace/v1/trace.proto",
+        "proto/opentelemetry/proto/collector/trace/v1/trace_service.proto",
     ];
     for proto in &protos {
         println!("cargo:rerun-if-changed={proto}");

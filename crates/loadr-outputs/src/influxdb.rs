@@ -83,9 +83,12 @@ impl InfluxdbOutput {
             }
             None => format!("{base}/write?db={}", query_encode(&self.database)),
         };
-        let uri: Uri = url
-            .parse()
-            .map_err(|err| EngineError::Config(format!("influxdb url `{url}`: {err}")))?;
+        let uri: Uri = url.parse().map_err(|err| {
+            EngineError::Config(format!(
+                "influxdb url `{}`: {err}",
+                http_client::place(&url)
+            ))
+        })?;
         headers.push((
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("text/plain; charset=utf-8"),
@@ -154,10 +157,10 @@ async fn push_once(client: &http_client::HttpClient, target: &Target, latest: &S
     match http_client::post(client, &target.uri, &target.headers, body.into_bytes()).await {
         Ok(status) if status.is_success() => {}
         Ok(status) => {
-            tracing::warn!(uri = %target.uri, %status, "influxdb write rejected");
+            tracing::warn!(uri = %http_client::place(&target.uri), %status, "influxdb write rejected");
         }
         Err(err) => {
-            tracing::warn!(uri = %target.uri, error = %err, "influxdb write failed");
+            tracing::warn!(uri = %http_client::place(&target.uri), error = %err, "influxdb write failed");
         }
     }
 }
@@ -342,7 +345,7 @@ mod tests {
         let (addr, mut rx) = spawn_capture_server().await;
         let mut out = InfluxdbOutput::new(
             format!("http://{addr}/"),
-            "k6 db".to_string(),
+            "my db".to_string(),
             None,
             None,
             Duration::from_millis(50),
@@ -354,7 +357,7 @@ mod tests {
             .await
             .expect("push within timeout")
             .expect("captured request");
-        assert_eq!(captured.path_and_query, "/write?db=k6%20db");
+        assert_eq!(captured.path_and_query, "/write?db=my%20db");
         assert!(captured.headers.get("authorization").is_none());
 
         out.finish(&fixture_summary()).await;
@@ -364,6 +367,6 @@ mod tests {
     fn escaping() {
         assert_eq!(escape_measurement("a b,c"), "a\\ b\\,c");
         assert_eq!(escape_tag("a=b c"), "a\\=b\\ c");
-        assert_eq!(query_encode("k6 db"), "k6%20db");
+        assert_eq!(query_encode("my db"), "my%20db");
     }
 }

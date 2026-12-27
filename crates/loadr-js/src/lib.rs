@@ -9,17 +9,18 @@
 //! Scripts get loadr's built-in standard library (`http`, `check`, `sleep`,
 //! `group`, metric classes, `crypto`, `encoding`, `__ENV`, `open`,
 //! `console`, `session`) as globals and as `loadr`, `loadr/http`,
-//! `loadr/metrics`, `loadr/crypto` and `loadr/encoding` modules. The `k6/*`
-//! names resolve to the same modules as a migration-compatibility alias. All
+//! `loadr/metrics`, `loadr/crypto` and `loadr/encoding` modules. All
 //! side effects are routed through the [`ScriptHost`] passed to each call via
 //! the host bridge.
 
 mod convert;
 mod devtools;
+mod files;
 mod globals;
 mod host_bridge;
 mod modules;
 mod node_resolve;
+mod protos;
 mod remote;
 mod ship;
 mod signing;
@@ -27,6 +28,7 @@ mod source;
 mod typescript;
 mod v8_engine;
 mod webcrypto;
+mod x509;
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -47,7 +49,8 @@ use rquickjs::{
 use host_bridge::HostCell;
 
 pub use devtools::{DevTools, Inspector, Profile};
-pub use ship::imported_files;
+pub use remote::{fetched, provide};
+pub use ship::{builtin_imports, imported_files, shipped};
 
 /// JS prelude evaluated in every context before the user module.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -73,6 +76,8 @@ pub struct JsEngine {
     v8_source: Arc<source::Source>,
     module_name: String,
     timeout: Duration,
+    /// For `setup`, `teardown` and `handleSummary`.
+    lifecycle_timeouts: [Duration; 3],
     memory_limit: usize,
     /// `None` when the plan limits each VU's memory (V8 only).
     isolates: Option<v8_engine::Isolates>,
@@ -106,6 +111,15 @@ impl JsEngine {
             .map(|d| d.as_duration())
             .filter(|d| !d.is_zero())
             .unwrap_or(DEFAULT_TIMEOUT);
+        let own = |limit: Option<loadr_config::Dur>| {
+            let limit = limit.map(|d| d.as_duration()).filter(|d| !d.is_zero());
+            limit.unwrap_or(timeout)
+        };
+        let lifecycle_timeouts = [
+            own(config.setup_timeout),
+            own(config.teardown_timeout),
+            own(config.summary_timeout),
+        ];
         let memory_limit_mb = match config.memory_limit_mb {
             Some(0) | None => DEFAULT_MEMORY_LIMIT_MB,
             Some(mb) => mb,
@@ -118,6 +132,7 @@ impl JsEngine {
             source,
             module_name,
             timeout,
+            lifecycle_timeouts,
             memory_limit,
             isolates: match config.memory_limit_mb {
                 Some(0) | None => Some(Default::default()),
@@ -147,16 +162,24 @@ impl JsEngine {
         &self.options
     }
 
-    /// Name and kind (`counter`, `gauge`, `rate` or `trend`) of every metric
-    /// the script creates at its top level.
-    pub fn metrics(&self) -> Vec<(String, String)> {
+    /// Every metric that the script creates at its top level, with its kind (`counter`,
+    /// `gauge`, `rate` or `trend`) and whether its values are times.
+    pub fn metrics(&self) -> Vec<(String, (String, bool))> {
         self.resolver.metrics.lock().clone().into_iter().collect()
     }
 
-    fn build_vu(&self) -> Result<Box<dyn VuScript>, ScriptError> {
+    fn build_vu(&self, timeout: Duration) -> Result<Box<dyn VuScript>, ScriptError> {
         Ok(match self.runtime {
-            JsRuntime::Quickjs => Box::new(self.build_quickjs()?),
-            JsRuntime::V8 => Box::new(self.build_v8(None)?),
+            JsRuntime::Quickjs => {
+                let mut vu = self.build_quickjs()?;
+                vu.timeout = timeout;
+                Box::new(vu)
+            }
+            JsRuntime::V8 => {
+                let mut vu = self.build_v8(None)?;
+                vu.set_timeout(timeout);
+                Box::new(vu)
+            }
         })
     }
 
@@ -225,7 +248,7 @@ impl ScriptEngine for JsEngine {
         if !self.functions.contains("setup") {
             return Ok(serde_json::Value::Null);
         }
-        let mut vu = self.build_vu()?;
+        let mut vu = self.build_vu(self.lifecycle_timeouts[0])?;
         vu.call_function(host, "setup", &[])
     }
 
@@ -237,7 +260,7 @@ impl ScriptEngine for JsEngine {
         if !self.functions.contains("teardown") {
             return Ok(());
         }
-        let mut vu = self.build_vu()?;
+        let mut vu = self.build_vu(self.lifecycle_timeouts[1])?;
         vu.call_function(host, "teardown", std::slice::from_ref(&setup_data))
             .map(|_| ())
     }
@@ -247,7 +270,11 @@ impl ScriptEngine for JsEngine {
             let devtools = self.devtools.lock().take();
             return Ok(Box::new(self.build_v8(devtools)?));
         }
-        self.build_vu()
+        self.build_vu(self.timeout)
+    }
+
+    fn instantiate_summary(&self) -> Result<Box<dyn VuScript>, ScriptError> {
+        self.build_vu(self.lifecycle_timeouts[2])
     }
 
     fn has_function(&self, name: &str) -> bool {
@@ -271,6 +298,9 @@ fn load_source(config: &JsConfig, base_dir: &Path) -> Result<(String, String), S
                 path.display()
             ))
         })?;
+        if let Ok(path) = path.canonicalize() {
+            loadr_core::script::needs_file(&path);
+        }
         let name = file
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -540,6 +570,7 @@ mod tests {
             memory_limit_mb: None,
             engine: None,
             standalone: false,
+            ..Default::default()
         };
         let err = load_source(&config, Path::new(".")).expect_err("must fail");
         assert!(matches!(err, ScriptError::Runtime(_)));
@@ -554,6 +585,7 @@ mod tests {
             timeout: None,
             memory_limit_mb: None,
             engine: None,
+            ..Default::default()
         };
         let (source, name) = load_source(&config, Path::new(".")).expect("inline source");
         assert_eq!(name, "test.js");
@@ -569,6 +601,7 @@ mod tests {
             memory_limit_mb: None,
             engine: None,
             standalone: false,
+            ..Default::default()
         };
         let err = JsEngine::new(&config, Path::new("/nonexistent-dir")).expect_err("must fail");
         let text = err.to_string();
@@ -587,6 +620,7 @@ mod tests {
             memory_limit_mb: None,
             engine: None,
             standalone: false,
+            ..Default::default()
         };
         let err = JsEngine::new(&config, Path::new(".")).expect_err("syntax error");
         assert!(

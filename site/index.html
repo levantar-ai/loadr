@@ -319,7 +319,7 @@
     <div class="mt-12 grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
 
       <a href="/docs/yaml/scenarios-executors.html" class="fcard rounded-xl border border-edge bg-panel p-6">
-        <h3 class="font-bold text-white">All 7 k6 executors</h3>
+        <h3 class="font-bold text-white">All 7 executors</h3>
         <p class="mt-2 text-sm text-smoke"><code>constant-vus</code>, <code>ramping-vus</code>, <code>constant-arrival-rate</code>, <code>ramping-arrival-rate</code>, <code>per-vu-iterations</code>, <code>shared-iterations</code>, <code>externally-controlled</code> — identical semantics, open and closed models.</p>
       </a>
       <a href="/docs/yaml/scenarios-executors.html" class="fcard rounded-xl border border-edge bg-panel p-6">
@@ -408,7 +408,7 @@
       </a>
       <a href="/docs/protocols/http.html#tls--mtls" class="fcard rounded-xl border border-edge bg-panel p-6">
         <h3 class="font-bold text-white">TLS, mTLS, proxies, HTTP/2+ </h3>
-        <p class="mt-2 text-sm text-smoke">Custom CAs, client certificates, SNI override, insecure mode for staging, HTTP/HTTPS proxies (CONNECT), ALPN negotiation with version forcing — all rustls, no OpenSSL.</p>
+        <p class="mt-2 text-sm text-smoke">Custom CAs, client certificates, SNI override, insecure mode for staging, HTTP/HTTPS proxies (CONNECT), ALPN negotiation with version forcing — rustls built in, TLS 1.0 and old ciphers for legacy servers when a test asks for them.</p>
       </a>
       <a href="/docs/yaml/environments.html" class="fcard rounded-xl border border-edge bg-panel p-6">
         <h3 class="font-bold text-white">Environment overlays</h3>

@@ -164,7 +164,9 @@ async fn prometheus_range(
         end = end_ms / 1000,
         step = step_secs.max(1),
     );
-    let uri: Uri = url.parse().map_err(|e| format!("bad url {url}: {e}"))?;
+    let uri: Uri = url
+        .parse()
+        .map_err(|e| format!("bad url {}: {e}", http_client::place(&url)))?;
 
     let mut headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
     if let Some(tok) = token {
@@ -791,9 +793,15 @@ mod tests {
             thresholds: vec![],
             thresholds_passed: true,
             aborted: None,
+            cause: None,
             snapshot: Default::default(),
             timeline: vec![tp(0.0), tp(1.0), tp(2.0)],
             trend_stats: Default::default(),
+            time_unit: None,
+            sections: Vec::new(),
+            numbers: Default::default(),
+            selected: Vec::new(),
+            no_color: false,
         };
         let series = vec![ObservedSeries {
             name: "system_cpu".into(),
@@ -1087,9 +1095,15 @@ mod tests {
             thresholds: vec![],
             thresholds_passed: true,
             aborted: None,
+            cause: None,
             snapshot: Default::default(),
             timeline,
             trend_stats: Default::default(),
+            time_unit: None,
+            sections: Vec::new(),
+            numbers: Default::default(),
+            selected: Vec::new(),
+            no_color: false,
         }
     }
 

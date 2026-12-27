@@ -52,6 +52,8 @@ message RunEvent {
   string detail = 3;
   // serde_json encoding of loadr_core::Summary (finished/aborted only).
   bytes summary_json = 4;
+  // serde name of the loadr_core::Cause (failed only), if there is one.
+  string cause = 5;
 }
 
 message ControllerMessage {

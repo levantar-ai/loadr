@@ -24,7 +24,8 @@ use loadr_core::protocol::{PreparedRequest, ProtocolHandler, ProtocolResponse, T
 use loadr_core::vu::VuContext;
 use url::Url;
 
-use crate::net::{host_port, ms_since, resolve, IoStream};
+use crate::net::{host_port, ms_since, IoStream, Network};
+use crate::tls::Tls;
 
 /// Maximum number of parsed events retained in `extras.events`.
 const EVENTS_CAP: usize = 100;
@@ -191,18 +192,20 @@ impl SseParser {
 
 /// Server-Sent Events protocol handler.
 pub struct SseHandler {
-    tls: Arc<rustls::ClientConfig>,
+    tls: Arc<Tls>,
     server_name: Option<String>,
+    network: Arc<Network>,
 }
 
 impl SseHandler {
     /// Build the handler. The rustls config (HTTP/1.1 ALPN) is built once from
     /// `defaults.tls`; `base_dir` resolves relative TLS file paths.
     pub fn new(defaults: &HttpDefaults, base_dir: &std::path::Path) -> Result<Self, ProtocolError> {
-        let tls = crate::tls::client_config(&defaults.tls, base_dir, vec![b"http/1.1".to_vec()])?;
+        let tls = Tls::new(&defaults.tls, base_dir, &[b"http/1.1"])?;
         Ok(SseHandler {
             tls: Arc::new(tls),
             server_name: defaults.tls.server_name.clone(),
+            network: Arc::new(Network::new(defaults)?),
         })
     }
 }
@@ -254,35 +257,25 @@ impl SseHandler {
 
         // --- Connect: DNS → TCP → (TLS) ---
         let (host, port) = host_port(url).map_err(|e| transport(e, timings))?;
-        let url_host = url.host().ok_or_else(|| {
-            StreamError::Invalid(ProtocolError::InvalidRequest(format!(
-                "url `{url}` has no host"
-            )))
-        })?;
-        let addr = resolve(&url_host, port, &mut timings)
+        let (tcp, _) = self
+            .network
+            .dial(url, ctx.vu_id, &mut timings)
             .await
             .map_err(|e| transport(e, timings))?;
 
-        let connect_start = Instant::now();
-        let tcp = loadr_core::protocol::connect(addr)
-            .await
-            .map_err(|e| transport(format!("connection to {addr} failed: {e}"), timings))?;
-        let _ = tcp.set_nodelay(true);
-        timings.connect_ms = ms_since(connect_start);
-
         let stream: Box<dyn IoStream> = if url.scheme() == "https" {
             let tls_start = Instant::now();
-            let connector = tokio_rustls::TlsConnector::from(self.tls.clone());
+            let connector = self.tls.for_url(url);
             let sni = crate::tls::server_name(self.server_name.as_deref(), url)
                 .map_err(StreamError::Invalid)?;
-            let tls = connector.connect(sni, tcp).await.map_err(|e| {
+            let tls = connector.connect(sni, Box::new(tcp)).await.map_err(|e| {
                 transport(
                     format!("tls handshake with {host}:{port} failed: {e}"),
                     timings,
                 )
             })?;
             timings.tls_ms = ms_since(tls_start);
-            Box::new(tls)
+            tls.stream
         } else {
             Box::new(tcp)
         };

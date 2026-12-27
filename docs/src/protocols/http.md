@@ -45,15 +45,15 @@ defaults:
       max_version: "1.3"                # pin the highest TLS version offered
 ```
 
-Roots default to the bundled Mozilla store (webpki-roots). Everything is
-rustls — no OpenSSL dependency.
+Roots default to the bundled Mozilla store (webpki-roots) and those of this machine.
+TLS is rustls, built in; so is OpenSSL for [old servers](#old-servers). Nothing has to be
+installed.
 
 ### TLS version pinning
 
 `tls.min_version` and `tls.max_version` constrain which TLS versions the
-handshake may negotiate. Both are strings and accept only `"1.2"` or `"1.3"`
-(the `1.` prefix and a `TLSv1.` prefix are both tolerated, so `"TLSv1.3"`
-works too). When neither is set the client offers TLS 1.2 and 1.3 and lets the
+handshake may negotiate. Both are strings from `"1.0"` to `"1.3"`
+(`"TLSv1.3"` works too). When neither is set the client offers TLS 1.2 and 1.3 and lets the
 server pick the highest.
 
 ```yaml
@@ -67,6 +67,34 @@ Pinning is useful for proving a server has dropped legacy TLS, or for forcing a
 specific version while profiling. A configuration whose `min_version` is higher
 than its `max_version` (so no version remains) is rejected at startup.
 
+### Old servers
+
+Servers that only have TLS 1.0 or 1.1 need a lower `min_version`:
+
+```yaml
+defaults:
+  http:
+    tls:
+      min_version: "1.0"
+```
+
+Newer versions are still preferred. `cipher_suites` lists the only ciphers to offer for TLS
+1.2 and older, by their standard names. Weak ones, such as RC4 and 3DES, are only offered if
+they are in it:
+
+```yaml
+defaults:
+  http:
+    tls:
+      min_version: "1.0"
+      cipher_suites: [TLS_RSA_WITH_RC4_128_SHA, TLS_RSA_WITH_3DES_EDE_CBC_SHA]
+```
+
+Certificates are checked as for other servers, so one with a SHA-1 signature needs
+`insecure_skip_verify`. These connections are made with OpenSSL. They work for HTTP,
+WebSocket, SSE and the Redis client of scripts; gRPC needs TLS 1.2 or later anyway. SSL 3.0
+is not supported.
+
 ## Redirects, compression, proxies
 
 - A redirect to another scheme, host or port drops the request's `Authorization`,
@@ -77,7 +105,9 @@ than its `max_version` (so no version remains) is rejected at startup.
 - `compression: true` sends `Accept-Encoding: gzip, deflate, br` and
   transparently decompresses. `data_received` counts wire (compressed) bytes.
 - `proxy: http://host:3128` routes plaintext requests via absolute-form and
-  HTTPS via `CONNECT`.
+  HTTPS via `CONNECT`. The address may start with `https://` and have a login. Behind a proxy,
+  `block_hosts` still applies; `block_ips` checks the addresses that this machine sees, which
+  can differ from the proxy's.
 
 ## Cookies
 

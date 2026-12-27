@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use loadr_core::{
-    Aggregator, Engine, EngineOptions, Output, ProtocolRegistry, RunHandle, RunStatus, Sample,
-    ScriptEngine, Snapshot, Summary, Tags,
+    Aggregator, Cause, Engine, EngineOptions, Output, ProtocolRegistry, RunHandle, RunStatus,
+    Sample, ScriptEngine, Snapshot, Summary, Tags,
 };
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
@@ -46,7 +46,12 @@ pub type ScriptFactory = Arc<
 pub struct RunnerDeps {
     pub protocols: ProtocolFactory,
     pub script: Option<ScriptFactory>,
+    /// Adds what the plan's text leaves out, given the directory of the test's files.
+    pub complete: Option<PlanHook>,
 }
+
+pub type PlanHook =
+    Arc<dyn Fn(&mut loadr_config::TestPlan, &Path) -> Result<(), String> + Send + Sync>;
 
 /// TLS settings for the agent → controller channel.
 #[derive(Debug, Clone, Default)]
@@ -299,7 +304,7 @@ async fn handle_controller_message(
             if let Err(detail) = handle_assignment(a, config, current, uplink_tx) {
                 tracing::warn!(run_id = %run_id, error = %detail, "assignment failed");
                 let _ = uplink_tx
-                    .send(run_event(&run_id, "failed", detail, Vec::new()))
+                    .send(failed_event(&run_id, detail, Some(Cause::Config)))
                     .await;
             }
         }
@@ -380,8 +385,12 @@ fn handle_assignment(
     }
     let loaded = loadr_config::load_str_with_base(yaml, &run_dir, &load_opts)
         .map_err(|e| format!("invalid plan: {e}"))?;
-    let plan = loaded.plan;
+    let mut plan = loaded.plan;
+    if let Some(complete) = &config.deps.complete {
+        complete(&mut plan, &run_dir)?;
+    }
 
+    loadr_core::engine::resolve_settings(&mut plan)?;
     let protocols = (config.deps.protocols)(&plan.defaults.http, &run_dir)?;
     let script = match (&plan.js, &config.deps.script) {
         (Some(js), Some(factory)) => Some(factory(js, &run_dir)?),
@@ -407,9 +416,13 @@ fn handle_assignment(
             protocols,
             script,
             outputs: vec![Box::new(output)],
-            partition: Some((a.partition_index, a.partition_count)),
+            partition: Some(loadr_core::Partition::one(
+                a.partition_index,
+                a.partition_count,
+            )),
             extra_tags,
             snapshot_interval: Duration::from_millis(500),
+            ..Default::default()
         },
     )
     .map_err(|e| format!("engine setup failed: {e}"))?;
@@ -472,7 +485,7 @@ fn spawn_run(
             }
             Err(e) => {
                 let _ = uplink
-                    .send(run_event(&run_id, "failed", e.to_string(), Vec::new()))
+                    .send(failed_event(&run_id, e.to_string(), e.cause()))
                     .await;
             }
         }
@@ -487,6 +500,20 @@ fn run_event(run_id: &str, kind: &str, detail: String, summary_json: Vec<u8>) ->
             kind: kind.to_string(),
             detail,
             summary_json,
+            cause: String::new(),
+        })),
+    }
+}
+
+fn failed_event(run_id: &str, detail: String, cause: Option<Cause>) -> pb::AgentMessage {
+    let cause = serde_json::to_value(cause).unwrap_or_default();
+    pb::AgentMessage {
+        msg: Some(AgentMsg::Event(pb::RunEvent {
+            run_id: run_id.to_string(),
+            kind: "failed".to_string(),
+            detail,
+            summary_json: Vec::new(),
+            cause: cause.as_str().unwrap_or_default().to_string(),
         })),
     }
 }

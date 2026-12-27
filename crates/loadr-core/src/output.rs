@@ -26,6 +26,23 @@ pub trait Output: Send {
     async fn finish(&mut self, _summary: &Summary) {}
 }
 
+/// An iteration that has ended, for tracing.
+#[derive(Debug, Clone)]
+pub struct IterationSpan {
+    pub scenario: std::sync::Arc<str>,
+    pub vu: u64,
+    /// Number among the VU's iterations, from 0.
+    pub iteration: u64,
+    /// Number among the scenario's iterations, from 0.
+    pub scenario_iteration: u64,
+    /// Milliseconds since the UNIX epoch.
+    pub end_ms: u64,
+    pub duration: std::time::Duration,
+    pub error: Option<String>,
+    /// Cut short by the end of the test.
+    pub interrupted: bool,
+}
+
 /// An output that fans samples out to a tokio channel — used to bridge
 /// metrics into the web UI and the agent's controller stream.
 pub struct ChannelOutput {

@@ -21,6 +21,7 @@ pub mod prometheus;
 pub mod statsd;
 #[cfg(test)]
 mod test_support;
+mod traces;
 
 pub use csv_out::CsvOutput;
 pub use influxdb::InfluxdbOutput;
@@ -28,6 +29,9 @@ pub use json::JsonOutput;
 pub use otlp::OtlpOutput;
 pub use prometheus::PrometheusOutput;
 pub use statsd::StatsdOutput;
+pub use traces::TracesOutput;
+
+pub use http_client::{client as http_client, HttpClient};
 
 /// Default push interval for the interval-driven outputs.
 pub const DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
@@ -151,7 +155,22 @@ pub mod proto {
                     ));
                 }
             }
+            pub mod trace {
+                pub mod v1 {
+                    #![allow(clippy::doc_markdown, clippy::doc_lazy_continuation)]
+                    include!(concat!(env!("OUT_DIR"), "/opentelemetry.proto.trace.v1.rs"));
+                }
+            }
             pub mod collector {
+                pub mod trace {
+                    pub mod v1 {
+                        #![allow(clippy::doc_markdown, clippy::doc_lazy_continuation)]
+                        include!(concat!(
+                            env!("OUT_DIR"),
+                            "/opentelemetry.proto.collector.trace.v1.rs"
+                        ));
+                    }
+                }
                 pub mod metrics {
                     pub mod v1 {
                         #![allow(clippy::doc_markdown, clippy::doc_lazy_continuation)]

@@ -71,7 +71,11 @@ impl ScriptHost for MockHost {
             error: None,
             url,
             protocol_version: "HTTP/1.1".to_string(),
-            connection: Some("10.0.0.7\n443\ntls1.3\nTLS_AES_128_GCM_SHA256".into()),
+            connection: Some(
+                "10.0.0.7\n443\ntls1.3\nTLS_AES_128_GCM_SHA256\nrevoked\n\
+                 {\"status\":\"revoked\",\"revocation_reason\":\"superseded\",\"revoked_at\":7}"
+                    .into(),
+            ),
         }
     }
 
@@ -178,6 +182,7 @@ fn engine(script: &str) -> JsEngine {
         memory_limit_mb: None,
         engine: Some(ENGINE),
         standalone: false,
+        ..Default::default()
     };
     JsEngine::new(&config, Path::new(".")).expect("engine builds")
 }
@@ -654,7 +659,7 @@ export default function () {
 }
 
 #[test]
-fn k6_style_imports_work() {
+fn aliased_imports_work() {
     let engine = engine(
         r#"
 import http from 'k6/http';
@@ -677,7 +682,7 @@ export default function () {
 }
 
 #[test]
-fn k6_metrics_and_crypto_imports_work() {
+fn aliased_metrics_and_crypto_imports_work() {
     let mut host = MockHost::new();
     let engine = engine(
         r#"
@@ -712,6 +717,7 @@ fn unknown_import_is_a_clean_error() {
         timeout: None,
         memory_limit_mb: None,
         engine: Some(ENGINE),
+        ..Default::default()
     };
     let err = JsEngine::new(&config, Path::new(".")).expect_err("unknown module");
     let text = err.to_string();
@@ -778,6 +784,7 @@ fn infinite_loop_times_out() {
         timeout: Some(loadr_config::Dur::from_millis(200)),
         memory_limit_mb: None,
         engine: Some(ENGINE),
+        ..Default::default()
     };
     let engine = JsEngine::new(&config, Path::new(".")).expect("engine");
     let mut vu = engine.instantiate().expect("instantiate");
@@ -804,6 +811,7 @@ fn runaway_allocation_errors() {
         timeout: Some(loadr_config::Dur::from_secs(10)),
         memory_limit_mb: Some(8),
         engine: Some(ENGINE),
+        ..Default::default()
     };
     let engine = JsEngine::new(&config, Path::new(".")).expect("engine");
     let mut vu = engine.instantiate().expect("instantiate");

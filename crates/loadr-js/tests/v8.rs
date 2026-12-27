@@ -12,6 +12,7 @@ fn engine_with(script: &str, timeout_ms: u64, memory_mb: u64) -> JsEngine {
         memory_limit_mb: Some(memory_mb),
         engine: Some(ENGINE),
         standalone: false,
+        ..Default::default()
     };
     JsEngine::new(&config, Path::new(".")).expect("engine")
 }
@@ -454,6 +455,7 @@ fn node_buffer_can_be_imported_and_required() {
         timeout: None,
         memory_limit_mb: None,
         engine: Some(ENGINE),
+        ..Default::default()
     };
     let engine = JsEngine::new(&config, dir.path()).expect("engine");
     let mut vu = engine.instantiate().expect("instantiate");
@@ -489,6 +491,7 @@ fn typescript_runs_and_imports_typescript() {
         memory_limit_mb: None,
         engine: Some(ENGINE),
         standalone: false,
+        ..Default::default()
     };
     let engine = JsEngine::new(&config, dir.path()).expect("engine");
     let mut vu = engine.instantiate().expect("instantiate");
@@ -539,6 +542,7 @@ fn node_modules_can_be_imported_and_required() {
         timeout: None,
         memory_limit_mb: None,
         engine: Some(ENGINE),
+        ..Default::default()
     };
     let engine = JsEngine::new(&config, dir.path()).expect("engine");
     let mut vu = engine.instantiate().expect("instantiate");
@@ -558,6 +562,7 @@ fn devtools_engine(script: &str, devtools: loadr_js::DevTools) -> JsEngine {
         memory_limit_mb: None,
         engine: Some(ENGINE),
         standalone: false,
+        ..Default::default()
     };
     JsEngine::new(&config, std::path::Path::new("."))
         .expect("engine")
@@ -804,7 +809,7 @@ export default async function () {
             "cookies": [true, "/x", "2, 3"],
             "timing": true,
             "size": true,
-            "json": "body,cookies,duration_ms,error,error_code,headers,protocol,remote_ip,\
+            "json": "body,cookies,duration_ms,error,error_code,headers,ocsp,protocol,remote_ip,\
                      remote_port,request,status,status_text,timings,tls_cipher_suite,\
                      tls_version,url",
             "changed": { "a": 1 },
@@ -891,7 +896,7 @@ fn module_top_level_sees_files_environment_and_options() {
             r#"
 import { Rate } from 'loadr/metrics';
 new Rate('failures');
-export const options = { vus: Number(__ENV.PATH ? 3 : 0), limit: open('rate.txt') };
+export const options = { vus: Number(__ENV.PATH || __ENV.Path ? 3 : 0), limit: open('rate.txt') };
 let escaped = false;
 try { open('../outside.txt'); } catch { escaped = true; }
 export default () => [escaped, __VU, __ITER];
@@ -903,7 +908,10 @@ export default () => [escaped, __VU, __ITER];
     };
     let engine = JsEngine::new(&config, dir.path()).expect("engine");
     assert_eq!(engine.options(), &json!({ "vus": 3, "limit": "0.05" }));
-    assert_eq!(engine.metrics(), [("failures".into(), "rate".into())]);
+    assert_eq!(
+        engine.metrics(),
+        [("failures".into(), ("rate".into(), false))]
+    );
     let mut vu = engine.instantiate().expect("instantiate");
     let result = vu.call_function(&mut MockHost::new(), "default", &[]);
     assert_eq!(result.expect("runs"), json!([true, 7, 3]));
@@ -1134,12 +1142,23 @@ export default function () {
   let unknown;
   try { http.post('http://t/', 'x', { compression: 'lzma' }); } catch (e) { unknown = e.message; }
   return [r.remote_ip, r.remote_port, r.tls_version === http.TLS_1_3, r.tls_cipher_suite,
-    JSON.parse(JSON.stringify(r)).remote_port, /lzma/.test(unknown)];
+    JSON.parse(JSON.stringify(r)).remote_port, /lzma/.test(unknown),
+    r.ocsp.status === http.OCSP_STATUS_REVOKED, r.ocsp.revocation_reason, r.ocsp.revoked_at];
 }
 "#,
         &mut host,
     );
-    let expected = json!(["10.0.0.7", 443, true, "TLS_AES_128_GCM_SHA256", 443, true]);
+    let expected = json!([
+        "10.0.0.7",
+        443,
+        true,
+        "TLS_AES_128_GCM_SHA256",
+        443,
+        true,
+        true,
+        "superseded",
+        7
+    ]);
     assert_eq!(result, expected);
     let [request] = host.requests.as_slice() else {
         panic!("{} requests", host.requests.len());
@@ -1155,4 +1174,57 @@ export default function () {
     let mut gzip = flate2::read::GzDecoder::new(&gzip[..]);
     std::io::Read::read_to_string(&mut gzip, &mut text).expect("gzip");
     assert_eq!(text, "x".repeat(5000));
+}
+
+#[test]
+fn certificates_are_read() {
+    let data = |name: &str| std::path::Path::new("tests/data").join(name).canonicalize();
+    let [rsa, ec] = ["rsa.pem", "ec.pem"].map(|name| {
+        let pem = std::fs::read_to_string(data(name).expect("fixture"));
+        serde_json::to_string(&pem.expect("read")).expect("json")
+    });
+    let script = format!(
+        "import x509, {{ getAltNames, getIssuer }} from 'loadr/crypto/x509';
+         export default () => {{
+           const [rsa, ec] = [x509.parse({rsa}), x509.parse({ec})];
+           const fails = (pem) => {{ try {{ x509.parse(pem); }} catch (e) {{ return true; }} }};
+           return [
+             rsa.subject.organizationalUnitName.join(), rsa.subject.streetAddress,
+             rsa.subject.names.length, 'streetAddress' in getIssuer({rsa}),
+             getAltNames({rsa}).join(), rsa.signatureAlgorithm, rsa.notBefore.length,
+             String(rsa.publicKey.key.n).slice(0, 9), rsa.publicKey.key.e,
+             rsa.fingerPrint.slice(0, 4).join(), rsa.fingerPrint.length,
+             ec.publicKey.algorithm, ec.publicKey.key.curve,
+             String(ec.publicKey.key.x).slice(0, 9), String(ec.publicKey.key.y).slice(0, 9),
+             ec.altNames.length, ec.subject.country, fails('x'), fails(undefined),
+             fails('-----BEGIN CERTIFICATE-----\\nMCow\\n-----END CERTIFICATE-----'),
+           ];
+         }};"
+    );
+    let dir = tempfile::tempdir().expect("dir");
+    assert_eq!(
+        run_in(dir.path(), &script).expect("run"),
+        serde_json::json!([
+            "Ops,Dev",
+            "1 High St",
+            10,
+            false,
+            "acme.test,*.acme.test,x@acme.test,10.0.0.1,::1,https://acme.test/x",
+            "SHA256-RSA",
+            20,
+            "156471678",
+            65537,
+            "10,231,212,199",
+            20,
+            "ECDSA",
+            "P-256",
+            "442088135",
+            "794121526",
+            0,
+            "",
+            true,
+            true,
+            true,
+        ])
+    );
 }

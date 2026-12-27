@@ -10,6 +10,7 @@ Kinds: **Counter** (sum), **Gauge** (last/min/max), **Rate** (pass fraction),
 | `iterations` | Counter | completed iterations |
 | `iteration_duration` | Trend | full iteration time (ms) |
 | `dropped_iterations` | Counter | arrival-rate starts skipped (no free VU at `max_vus`) |
+| `group_duration` | Trend | time in each group, with everything in it (tag `group`) |
 | `vus` | Gauge | active virtual users |
 | `vus_max` | Gauge | peak VUs |
 | `checks` | Rate | check pass rate (tag `check` = name) |
@@ -65,3 +66,6 @@ metrics:
 new Counter('carts_created').add(1);
 session.trendAdd('render_time', 16.6);
 ```
+
+The values of a declared trend are plain numbers unless it has `time: true` (in a
+script `new Trend('render_time', true)`).

@@ -149,11 +149,22 @@
   };
 
   // ----- environment, files ------------------------------------------------------
+  // What the script has set; `undefined` if deleted.
+  const written = new Map();
+  const env = (name) => (written.has(name) ? written.get(name) : __loadr_env(name));
+  const isSet = (name) => typeof name === "string" && env(name) !== undefined;
   globalThis.__ENV = new Proxy(
     {},
     {
-      get: (_t, p) => (typeof p === "string" ? __loadr_env(p) : undefined),
-      has: (_t, p) => typeof p === "string" && __loadr_env(p) !== undefined,
+      get: (target, name) => (isSet(name) ? env(name) : target[name]),
+      has: (target, name) => isSet(name) || name in target,
+      set: (_, name, value) => !!written.set(name, value),
+      deleteProperty: (_, name) => !!written.set(name, undefined),
+      ownKeys: () => [...new Set([...__loadr_env_names(), ...written.keys()])].filter(isSet),
+      getOwnPropertyDescriptor: (_, name) =>
+        isSet(name)
+          ? { value: env(name), writable: true, enumerable: true, configurable: true }
+          : undefined,
     }
   );
 

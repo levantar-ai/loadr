@@ -30,9 +30,11 @@ pub const BUILTIN_METRICS: &[&str] = &[
     "iterations",
     "iteration_duration",
     "dropped_iterations",
+    "group_duration",
     "vus",
     "vus_max",
     "checks",
+    "vu_exceptions",
     "faults_injected",
     "data_sent",
     "data_received",
@@ -51,8 +53,11 @@ pub const BUILTIN_METRICS: &[&str] = &[
     "tcp_req_duration",
     "udp_reqs",
     "udp_req_duration",
+    "redis_reqs",
+    "redis_req_duration",
     "graphql_reqs",
     "graphql_req_duration",
+    "graphql_errors",
     "browser_web_vital_ttfb",
     "browser_web_vital_fcp",
     "browser_web_vital_lcp",
@@ -200,7 +205,7 @@ pub fn validate(plan: &TestPlan, source: Option<&str>, opts: &ValidateOptions) -
         ctx.check_think_time("defaults.think_time".to_string(), tt);
     }
     if let Some(proxy) = &plan.defaults.http.proxy {
-        if url::Url::parse(proxy).is_err() {
+        if invalid_url(proxy) {
             ctx.error(
                 "defaults.http.proxy",
                 format!("invalid proxy URL `{proxy}`"),
@@ -347,12 +352,12 @@ pub fn validate(plan: &TestPlan, source: Option<&str>, opts: &ValidateOptions) -
                         "prometheus output needs `listen` and/or `remote_write_url`",
                     );
                 } else if let Some(rw) = remote_write_url {
-                    if url::Url::parse(rw).is_err() {
+                    if invalid_url(rw) {
                         ctx.error(format!("{path}.remote_write_url"), "invalid URL");
                     }
                 }
             }
-            OutputConfig::Influxdb { url: u, .. } if url::Url::parse(u).is_err() => {
+            OutputConfig::Influxdb { url: u, .. } if invalid_url(u) => {
                 ctx.error(format!("{path}.url"), "invalid URL");
             }
             _ => {}
@@ -361,6 +366,11 @@ pub fn validate(plan: &TestPlan, source: Option<&str>, opts: &ValidateOptions) -
 
     // Locate all diagnostics.
     diags.into_iter().map(|d| d.locate(&index)).collect()
+}
+
+/// Addresses with `${env.NAME}` in them are only known when the test runs.
+fn invalid_url(text: &str) -> bool {
+    !Template::parse(text).is_ok_and(|t| !t.is_literal()) && url::Url::parse(text).is_err()
 }
 
 fn step_uses_js(step: &Step) -> bool {

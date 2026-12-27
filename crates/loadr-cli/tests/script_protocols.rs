@@ -957,3 +957,33 @@ fn a_signal_ends_the_run_with_a_summary() {
         std::fs::remove_file(dir.path().join("out.json")).expect("remove");
     }
 }
+
+#[test]
+fn errors_of_scripts_do_not_show_secrets() {
+    let script = "import secrets from 'loadr/secrets';
+        export const options = { iterations: 1 };
+        async function at(place) {
+            if (__ENV.AT === place) throw new Error('refused ' + await secrets.get('pw'));
+        }
+        export const setup = () => at('setup');
+        export default () => at('default');
+        export const teardown = () => at('teardown');
+        export const handleSummary = () => at('summary');";
+    for (place, code) in [
+        ("setup", 107),
+        ("default", 0),
+        ("teardown", 107),
+        ("summary", 0),
+    ] {
+        let dir = tempfile::tempdir().expect("tmp");
+        let at = format!("AT={place}");
+        let files = ["--summary-export=out.json", "-o", "json=samples.jsonl"];
+        let flags = [&["--secret=pw=hunter2", "-e", &at][..], &files].concat();
+        let (got, text) = run(script, dir.path(), &flags);
+        assert_eq!(got, Some(code), "{text}");
+        assert!(text.contains("refused ***"), "{place}: {text}");
+        let written = ["out.json", "samples.jsonl"].map(|name| dir.path().join(name));
+        let written = written.map(|file| std::fs::read_to_string(file).unwrap_or_default());
+        assert!(!(text + &written.concat()).contains("hunter2"), "{place}");
+    }
+}

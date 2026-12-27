@@ -10,7 +10,7 @@ use loadr_config::{
 };
 
 use crate::conditions::{CompiledCondition, ConditionResult};
-use crate::error::EngineError;
+use crate::error::{EngineError, ScriptError};
 use crate::extract::{CompiledExtractor, ExtractError};
 use crate::metrics::{BuiltinMetrics, MetricKind, RequestSamples, Tags};
 use crate::pacing::sample_think_time;
@@ -1888,12 +1888,13 @@ enum ScriptInvocation {
     Eval(String),
 }
 
-/// Build a `ScriptHost` bridge for lifecycle calls (setup/teardown).
+/// Call a script with a `ScriptHost` bridge. Its errors end up in logs, metrics and
+/// reports, so there are no secrets in them.
 pub fn with_host<R>(
     runner: &FlowRunner,
     vu: &mut VuContext,
-    f: impl FnOnce(&mut dyn ScriptHost) -> R,
-) -> R {
+    f: impl FnOnce(&mut dyn ScriptHost) -> Result<R, ScriptError>,
+) -> Result<R, ScriptError> {
     let handle = tokio::runtime::Handle::current();
     let mut host = HostBridge {
         vu,
@@ -1905,7 +1906,12 @@ pub fn with_host<R>(
     tokio::task::block_in_place(|| {
         let result = f(&mut host);
         host.sessions_close();
-        result
+        let hide = |text: String| host.vu.run.redact(&text).into_owned();
+        result.map_err(|e| match e {
+            ScriptError::Exception(text) => ScriptError::Exception(hide(text)),
+            ScriptError::Runtime(text) => ScriptError::Runtime(hide(text)),
+            other => other,
+        })
     })
 }
 
@@ -2038,22 +2044,10 @@ fn run_script(
     vu: &mut VuContext,
     script: &mut dyn VuScript,
     invocation: ScriptInvocation,
-) -> Result<serde_json::Value, crate::error::ScriptError> {
-    let handle = tokio::runtime::Handle::current();
-    let mut host = HostBridge {
-        vu,
-        protocols: runner.protocols.clone(),
-        program: runner.program.clone(),
-        builtins: runner.builtins.clone(),
-        handle,
-    };
-    tokio::task::block_in_place(|| {
-        let result = match invocation {
-            ScriptInvocation::Call(name, args) => script.call_function(&mut host, &name, &args),
-            ScriptInvocation::Eval(code) => script.eval(&mut host, &code),
-        };
-        host.sessions_close();
-        result
+) -> Result<serde_json::Value, ScriptError> {
+    with_host(runner, vu, |host| match invocation {
+        ScriptInvocation::Call(name, args) => script.call_function(host, &name, &args),
+        ScriptInvocation::Eval(code) => script.eval(host, &code),
     })
 }
 

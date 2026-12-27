@@ -642,10 +642,7 @@ impl Engine {
             });
             if let Err(e) = result {
                 tracing::error!(error = %e, "teardown() failed");
-                let text = self
-                    .run_ctx
-                    .redact(&format!("teardown() failed: {e}"))
-                    .into_owned();
+                let text = format!("teardown() failed: {e}");
                 aborted = aborted.or(Some(match (vu.abort.take(), e) {
                     (Some(reason), _) => (Cause::Aborted, reason),
                     (None, ScriptError::Timeout(_)) => (Cause::TeardownTimeout, text),

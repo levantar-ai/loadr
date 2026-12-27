@@ -2688,6 +2688,16 @@ impl ScriptHost for HostBridge<'_> {
         self.vu.abort = Some(reason.to_string());
     }
 
+    fn fail_test(&mut self, reason: &str) {
+        let mut failed = self.vu.run.counts.failed.lock();
+        failed.get_or_insert_with(|| reason.to_string());
+    }
+
+    fn test_options(&self) -> serde_json::Value {
+        let options = self.vu.run.counts.options.get();
+        options.cloned().unwrap_or_else(|| serde_json::json!({}))
+    }
+
     fn secret(&self, name: &str) -> Option<String> {
         self.vu.run.secrets.get(name).cloned()
     }

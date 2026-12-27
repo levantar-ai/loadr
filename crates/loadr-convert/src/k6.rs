@@ -417,6 +417,17 @@ impl K6Converter {
                 ),
             }
         }
+        // One user and one iteration, unless the script says more.
+        let counts = matches!(
+            s.executor,
+            ExecutorKind::PerVuIterations | ExecutorKind::SharedIterations
+        );
+        if counts || s.executor == ExecutorKind::ConstantVus {
+            s.vus.get_or_insert(1);
+        }
+        if counts {
+            s.iterations.get_or_insert(1);
+        }
         s
     }
 

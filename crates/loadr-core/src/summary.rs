@@ -167,6 +167,9 @@ pub struct Summary {
     pub trend_stats: BTreeMap<String, Vec<(String, f64)>>,
 }
 
+/// How `aborted` starts if the test ran to its end, but a script said that it failed.
+pub const MARKED_FAILED: &str = "marked as failed by the script: ";
+
 impl Summary {
     /// Build the summary from the final aggregator state.
     #[allow(clippy::too_many_arguments)]
@@ -363,7 +366,12 @@ impl Summary {
             self.duration_secs
         ));
         if let Some(reason) = &self.aborted {
-            out.push_str(&format!("  ! run aborted: {reason}\n\n"));
+            let what = if reason.starts_with(MARKED_FAILED) {
+                "run"
+            } else {
+                "run aborted:"
+            };
+            out.push_str(&format!("  ! {what} {reason}\n\n"));
         }
 
         // Checks first.

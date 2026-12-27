@@ -16,6 +16,7 @@
 
 mod convert;
 mod devtools;
+mod files;
 mod globals;
 mod host_bridge;
 mod modules;

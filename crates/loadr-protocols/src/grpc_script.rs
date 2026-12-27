@@ -2,7 +2,7 @@
 //! message by message.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
@@ -135,6 +135,7 @@ pub(super) fn session(
             let method = client
                 .pool
                 .get_service_by_name(service)
+                .or_else(|| STANDARD.get_service_by_name(service))
                 .ok_or_else(|| invalid(format!("no service `{service}` in the loaded protos")))?
                 .methods()
                 .find(|m| m.name() == name)
@@ -428,6 +429,7 @@ async fn call(
     let end = json!({
         "status": status.code() as i32,
         "message": status.message(),
+        "details": details(&status, method.parent_pool()),
         "trailers": metadata_pairs(trailers),
     });
     let mut event = SessionEvent::new("end", Payload::Json(end));
@@ -449,6 +451,56 @@ fn failed(status: Status) -> End {
     End::Status(status, trailers)
 }
 
+/// The health service and what servers attach to errors.
+static STANDARD: LazyLock<DescriptorPool> = LazyLock::new(|| {
+    struct Embedded;
+    impl protox::file::FileResolver for Embedded {
+        fn open_file(&self, name: &str) -> Result<protox::file::File, protox::Error> {
+            let source = match name {
+                "health.proto" => include_str!("proto/health.proto"),
+                "errors.proto" => include_str!("proto/errors.proto"),
+                _ => return protox::file::GoogleFileResolver::new().open_file(name),
+            };
+            protox::file::File::from_source(name, source)
+        }
+    }
+    let mut compiler = protox::Compiler::with_file_resolver(Embedded);
+    let compiled = compiler.open_files(["health.proto", "errors.proto"]);
+    debug_assert!(compiled.is_ok(), "{:?}", compiled.err());
+    compiler.descriptor_pool()
+});
+
+/// The messages in a server's `grpc-status-details-bin`, `{}` for unknown types.
+fn details(status: &Status, pool: &DescriptorPool) -> Vec<serde_json::Value> {
+    let options = SerializeOptions::new()
+        .skip_default_fields(false)
+        .use_proto_field_name(true);
+    let decode = |name: &str, bytes: &[u8]| {
+        let kind = STANDARD
+            .get_message_by_name(name)
+            .or_else(|| pool.get_message_by_name(name))?;
+        DynamicMessage::decode(kind, bytes).ok()
+    };
+    let Some(whole) = decode("google.rpc.Status", status.details()) else {
+        return Vec::new();
+    };
+    let list = whole.get_field_by_name("details");
+    let list = list.as_deref().and_then(|list| list.as_list());
+    let detail = |any: &prost_reflect::Value| {
+        let any = any.as_message()?.transcode_to::<prost_types::Any>().ok()?;
+        let name = any.type_url.rsplit('/').next()?;
+        let message = decode(name, &any.value)?;
+        let mut json = message
+            .serialize_with_options(serde_json::value::Serializer, &options)
+            .ok()?;
+        json["@type"] = any.type_url.into();
+        Some(json)
+    };
+    let list = list.unwrap_or_default().iter();
+    list.map(|any| detail(any).unwrap_or_else(|| json!({})))
+        .collect()
+}
+
 /// Unlike in YAML tests, fields that have their default value are listed too, so
 /// that scripts can compare them.
 fn to_json(message: &DynamicMessage) -> serde_json::Value {
@@ -456,4 +508,46 @@ fn to_json(message: &DynamicMessage) -> serde_json::Value {
     message
         .serialize_with_options(serde_json::value::Serializer, &options)
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_details_are_decoded() {
+        let message = |name: &str, json: serde_json::Value| {
+            let kind = STANDARD.get_message_by_name(name).expect(name);
+            DynamicMessage::deserialize(kind, json).expect("message")
+        };
+        let violation = json!({ "fieldViolations": [{ "field": "a", "description": "short" }] });
+        let bad = message("google.rpc.BadRequest", violation);
+        let any = |url: &str, value: Vec<u8>| prost_types::Any {
+            type_url: url.to_string(),
+            value,
+        };
+        let mut whole = message("google.rpc.Status", json!({ "code": 3 }));
+        let list = [
+            any("x/google.rpc.BadRequest", bad.encode_to_vec()),
+            any("x/no.Such", vec![1]),
+        ];
+        let list = list.map(|any| {
+            let kind = STANDARD.get_message_by_name("google.protobuf.Any");
+            let mut message = DynamicMessage::new(kind.expect("any"));
+            message.transcode_from(&any).expect("transcode");
+            prost_reflect::Value::Message(message)
+        });
+        whole.set_field_by_name("details", prost_reflect::Value::List(list.to_vec()));
+        let status =
+            Status::with_details(Code::InvalidArgument, "bad", whole.encode_to_vec().into());
+
+        let details = details(&status, &DescriptorPool::new());
+        assert_eq!(details[0]["field_violations"][0]["field"], "a");
+        assert_eq!(details[0]["@type"], "x/google.rpc.BadRequest");
+        assert_eq!(details[1], json!({}));
+        assert!(super::details(&Status::internal("x"), &DescriptorPool::new()).is_empty());
+        assert!(STANDARD
+            .get_service_by_name("grpc.health.v1.Health")
+            .is_some());
+    }
 }

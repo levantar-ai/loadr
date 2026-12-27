@@ -8,6 +8,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde_json::Value;
 
+use crate::files::Files;
 use crate::source::Sources;
 
 /// Built-ins that exist inside Node only, to explain why an import failed.
@@ -70,6 +71,8 @@ pub struct Resolver {
     pub sources: Sources,
     /// `SharedArray` items as JSON, by name.
     pub arrays: Mutex<HashMap<String, Arc<[String]>>>,
+    /// Files that scripts opened to read in parts.
+    pub files: Files,
     /// Kinds of the metrics that scripts created, by name.
     pub metrics: Mutex<BTreeMap<String, String>>,
 }
@@ -92,8 +95,19 @@ impl Resolver {
             base_dir: base_dir.to_path_buf(),
             sources: Sources::default(),
             arrays: Mutex::default(),
+            files: Files::default(),
             metrics: Mutex::default(),
         }
+    }
+
+    /// The path of a module, which for the entry script is only a name.
+    pub fn path_of(&self, module: &str) -> String {
+        let path = Path::new(module);
+        if path.is_absolute() || crate::remote::is_remote(module) {
+            return module.to_string();
+        }
+        let name = path.file_name().unwrap_or(path.as_os_str());
+        self.entry_dir.join(name).to_string_lossy().into_owned()
     }
 
     /// Resolve `specifier` as written in the module `referrer` (an absolute

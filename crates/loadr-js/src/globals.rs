@@ -9,12 +9,14 @@ use base64::Engine as _;
 use hmac::{KeyInit as _, Mac as _, SimpleHmac};
 use loadr_core::metrics::MetricKind;
 use loadr_core::script::{HostHttpRequest, HostHttpResponse, ScriptHost, ScriptLogLevel};
+use md4::Md4;
 use md5::Md5;
 use rand::Rng as _;
+use ripemd::Ripemd160;
 use rquickjs::function::{Func, Opt};
 use rquickjs::{ArrayBuffer, Coerced, Ctx, Exception, FromJs, Object, TypedArray, Value};
 use sha1::Sha1;
-use sha2::{Digest as _, Sha256, Sha384, Sha512};
+use sha2::{Digest as _, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 
 use crate::host_bridge::HostCell;
 
@@ -523,7 +525,11 @@ pub(crate) fn digest_bytes(algo: &str, data: &[u8]) -> Option<Vec<u8>> {
         "sha384" => Some(Sha384::digest(data).to_vec()),
         "sha512" => Some(Sha512::digest(data).to_vec()),
         "sha1" => Some(Sha1::digest(data).to_vec()),
+        "sha512_224" => Some(Sha512_224::digest(data).to_vec()),
+        "sha512_256" => Some(Sha512_256::digest(data).to_vec()),
+        "ripemd160" => Some(Ripemd160::digest(data).to_vec()),
         "md5" => Some(Md5::digest(data).to_vec()),
+        "md4" => Some(Md4::digest(data).to_vec()),
         _ => None,
     }
 }
@@ -541,7 +547,11 @@ pub(crate) fn hmac_bytes(algo: &str, key: &[u8], data: &[u8]) -> Option<Vec<u8>>
         "sha384" => mac!(Sha384),
         "sha512" => mac!(Sha512),
         "sha1" => mac!(Sha1),
+        "sha512_224" => mac!(Sha512_224),
+        "sha512_256" => mac!(Sha512_256),
+        "ripemd160" => mac!(Ripemd160),
         "md5" => mac!(Md5),
+        "md4" => mac!(Md4),
         _ => None,
     }
 }

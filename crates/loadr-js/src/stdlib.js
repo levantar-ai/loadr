@@ -568,31 +568,7 @@ const makeHttp = (alias) => {
 
 // NTLM version 2, from Microsoft's specification [MS-NLMP].
 const ntlm = {
-  // RFC 1320, which no current crypto library has: only NTLM still needs it.
-  md4(data) {
-    const words = new Uint32Array((((data.length + 8) >> 6) + 1) * 16);
-    data.forEach((byte, i) => (words[i >> 2] |= byte << ((i % 4) * 8)));
-    words[data.length >> 2] |= 0x80 << ((data.length % 4) * 8);
-    words[words.length - 2] = data.length * 8;
-    const rounds = [
-      [(x, y, z) => (x & y) | (~x & z), 0, [3, 7, 11, 19], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]],
-      [(x, y, z) => (x & y) | (x & z) | (y & z), 0x5a827999, [3, 5, 9, 13], [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]],
-      [(x, y, z) => x ^ y ^ z, 0x6ed9eba1, [3, 9, 11, 15], [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]],
-    ];
-    const state = Uint32Array.of(0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476);
-    for (let at = 0; at < words.length; at += 16) {
-      let [a, b, c, d] = state;
-      for (const [mix, constant, shifts, order] of rounds) {
-        order.forEach((word, i) => {
-          const sum = (a + mix(b, c, d) + words[at + word] + constant) | 0;
-          const shift = shifts[i % 4];
-          [a, b, c, d] = [d, (sum << shift) | (sum >>> (32 - shift)), b, c];
-        });
-      }
-      [a, b, c, d].forEach((value, i) => (state[i] += value));
-    }
-    return new Uint8Array(state.buffer);
-  },
+  md4: (data) => new Uint8Array(fromHex(__loadr_digest("md4", data, "hex"))),
   utf16: (text) => new Uint8Array(Uint16Array.from(text, (unit) => unit.charCodeAt(0)).buffer),
   hmac: (key, ...parts) => new Uint8Array(fromHex(__loadr_hmac("md5", key, ntlm.join(...parts), "hex"))),
   join: (...parts) => Uint8Array.from(parts.flatMap((part) => [...part])),
@@ -693,6 +669,7 @@ const digestAuth = (challenge, [user, password], method, url) => {
 };
 
 // ----- html -----------------------------------------------------------------------
+const splitWords = (text) => String(text).split(/\s+/).filter(Boolean);
 const html = once(() => {
   const module = { exports: {} };
   __loadr_bundle("html", module.exports, undefined, module);
@@ -767,6 +744,111 @@ const html = once(() => {
     querySelectorAll(selector) {
       return this.selection().find(selector).toArray();
     }
+    getElementsByTagName(name) {
+      return this.querySelectorAll(String(name));
+    }
+    getElementsByClassName(names) {
+      const wanted = splitWords(names);
+      return this.querySelectorAll("*").filter((element) =>
+        wanted.every((name) => element.classList().includes(name))
+      );
+    }
+    matches(selector) {
+      return this.selection().is(selector);
+    }
+    contains(other) {
+      let node = other && Element.node(other);
+      while (node && node !== this.#node) node = node.parent;
+      return !!node;
+    }
+    isSameNode(other) {
+      return !!other && Element.node(other) === this.#node;
+    }
+    isEqualNode(other) {
+      const text = (element) => element.#$.html(element.#node);
+      return !!other && this.nodeType() === other.nodeType() && text(this) === text(other);
+    }
+    classList() {
+      return splitWords(this.className());
+    }
+    relList() {
+      return splitWords(this.rel());
+    }
+    hasAttributes() {
+      return Object.keys(this.#node.attribs ?? {}).length > 0;
+    }
+    getAttributeNode(name) {
+      return this.attributes()[name];
+    }
+    childNodes() {
+      return (this.#node.children ?? []).map((node) => this.#wrap(node));
+    }
+    hasChildNodes() {
+      return this.childNodes().length > 0;
+    }
+    firstChild() {
+      return this.childNodes()[0];
+    }
+    lastChild() {
+      return this.childNodes().at(-1);
+    }
+    childElementCount() {
+      return this.children().length;
+    }
+    firstElementChild() {
+      return this.children()[0];
+    }
+    lastElementChild() {
+      return this.children().at(-1);
+    }
+    nextSibling() {
+      return this.#wrap(this.#node.next);
+    }
+    previousSibling() {
+      return this.#wrap(this.#node.prev);
+    }
+    parentNode() {
+      return this.#wrap(this.#node.parent);
+    }
+    ownerDocument() {
+      return new Element(this.#$, this.#$.root().get(0));
+    }
+    namespaceURI() {
+      return this.#node.namespace ?? "http://www.w3.org/1999/xhtml";
+    }
+    isDefaultNamespace(uri = this.namespaceURI()) {
+      return uri === this.namespaceURI();
+    }
+    text() {
+      return this.textContent();
+    }
+    // The address of a link: whole if it can be, else as it is written.
+    #address(part) {
+      const link = this.getAttribute("href") ?? "";
+      const base = Selection.base(this.#$);
+      if (URL.canParse(link, base)) return new URL(link, base)[part];
+      const [, pathname, search, hash] = /^([^?#]*)(\?[^#]*)?(#.*)?$/s.exec(link);
+      return { href: link, pathname, search, hash }[part] ?? "";
+    }
+    static {
+      const parts = [
+        "hash", "host", "hostname", "href", "origin", "password", "pathname", "port", "protocol",
+        "search", "username",
+      ];
+      for (const part of parts) {
+        Element.prototype[part] = function () {
+          return this.#address(part);
+        };
+      }
+      const attributes = [
+        "accessKey", "download", "hrefLang", "lang", "referrerPolicy", "rel", "target", "type",
+      ];
+      for (const name of attributes) {
+        Element.prototype[name] = function () {
+          return this.getAttribute(name.toLowerCase()) ?? "";
+        };
+      }
+    }
   }
 
   const unwrap = (value) =>
@@ -786,11 +868,29 @@ const html = once(() => {
     static inner(selection) {
       return selection.#inner;
     }
+    static #bases = new WeakMap();
+    static base($) {
+      return Selection.#bases.get($);
+    }
+    static whole($, url) {
+      Selection.#bases.set($, url);
+      return new Selection($, $.root());
+    }
+    // Of the page, if it came from a response.
+    get url() {
+      return Selection.base(this.#$) ?? "";
+    }
+    single(selector) {
+      return this.find(selector).first();
+    }
+    index(of) {
+      return this.#inner.index(unwrap(of));
+    }
     static {
       const chained = [
-        "children", "closest", "contents", "end", "eq", "find", "first", "has", "last", "next",
+        "add", "children", "closest", "contents", "end", "eq", "find", "first", "has", "last", "next",
         "nextAll", "nextUntil", "parent", "parents", "parentsUntil", "prev", "prevAll",
-        "prevUntil", "slice",
+        "prevUntil", "siblings", "slice",
       ];
       for (const name of chained) {
         Selection.prototype[name] = function (...args) {
@@ -848,9 +948,9 @@ const html = once(() => {
   }
 
   return {
-    parseHTML(source) {
+    parseHTML(source, url) {
       const $ = load(isBytes(source) ? __loadr_utf8_decode(source) : String(source));
-      return new Selection($, $.root());
+      return Selection.whole($, url);
     },
     Selection,
     Element,
@@ -893,6 +993,137 @@ class SharedArray {
     });
   }
 }
+
+// ----- files ------------------------------------------------------------------------
+const files = once(() => {
+  const SeekMode = { Start: 0, Current: 1, End: 2 };
+  class File {
+    #size;
+    #at = 0;
+    constructor(path, size) {
+      this.path = path;
+      this.#size = size;
+    }
+    static position(file) {
+      if (!(file instanceof File)) throw new TypeError("needs a file from open() of loadr/fs");
+      return file.#at;
+    }
+    // Fills `into` and gives the number of bytes; null at the end of the file.
+    async read(into) {
+      if (!(into instanceof Uint8Array)) throw new TypeError("read() takes a Uint8Array");
+      if (!into.length) return 0;
+      if (this.#at >= this.#size) return null;
+      const bytes = __loadr_file_read(this.path, this.#at, into.length);
+      into.set(bytes);
+      this.#at += bytes.length;
+      return bytes.length;
+    }
+    async seek(offset, whence = SeekMode.Start) {
+      const from = [0, this.#at, this.#size][whence];
+      if (from === undefined) throw new TypeError("seek() takes a SeekMode");
+      if (!Number.isInteger(offset)) throw new TypeError("seek() takes a whole number of bytes");
+      const at = from + offset;
+      if (at < 0 || at > this.#size) throw new RangeError("seek() to outside of the file");
+      return (this.#at = at);
+    }
+    async stat() {
+      return { name: this.path.split(/[\\/]/).at(-1), size: this.#size };
+    }
+  }
+  // All VUs share one copy of the contents, which later changes to the file do not reach.
+  const open = async (path) => {
+    const { error, kind, path: real, size } = __loadr_file_open(String(path));
+    if (error) throw Object.assign(new Error(`open(${path}): ${error}`), { name: kind });
+    return new File(real, size);
+  };
+  return { open, File, SeekMode };
+});
+
+const csv = once(() => {
+  const { File } = files();
+  // Records of `file` from where it was read to, `count` at a time.
+  class Records {
+    #file;
+    #at;
+    #left;
+    #width = 0;
+    #delimiter;
+    #columns;
+    #ready = [];
+    #failure;
+    constructor(file, options, count) {
+      const {
+        delimiter = ",", skipFirstLine = false, fromLine = 0, toLine = 0, asObjects = false,
+      } = options ?? {};
+      const whole = (value) => Number.isInteger(value) && value >= 0;
+      const need = (condition, message) => {
+        if (!condition) throw new TypeError(`csv: ${message}`);
+      };
+      need(/^[\x01-\x7f]$/.test(delimiter), "`delimiter` must be a single ASCII character");
+      need(whole(fromLine ?? 0), "`fromLine` must be a whole number");
+      need(whole(toLine ?? 0), "`toLine` must be a whole number");
+      need(!toLine || fromLine <= toLine, "`fromLine` must not be after `toLine`");
+      need(!asObjects || (!skipFirstLine && !fromLine), "`asObjects` needs the first line");
+      this.#at = File.position(file);
+      this.#file = file.path;
+      this.#delimiter = delimiter.charCodeAt(0);
+      this.#left = toLine ? toLine + 1 : Infinity;
+      this.count = count;
+      const skip = Math.max(fromLine ?? 0, skipFirstLine ? 1 : 0);
+      for (let i = 0; i < skip; i++) this.#record();
+      if (asObjects) this.#columns = this.#record() ?? [];
+    }
+    #record() {
+      if (!this.#ready.length && !this.#failure && this.#left > 0) {
+        const { records, next, error } = __loadr_csv_read(
+          this.#file, this.#at, this.#delimiter, this.#width, this.count
+        );
+        this.#ready = records.reverse();
+        this.#at = next;
+        this.#width ||= records[0]?.length ?? 0;
+        this.#failure = error;
+      }
+      if (this.#left > 0 && this.#ready.length) {
+        this.#left--;
+        return this.#ready.pop();
+      }
+      if (this.#left > 0 && this.#failure) {
+        this.#left = 0;
+        throw new Error(`${this.#file}: a record has ${this.#failure}`);
+      }
+      return undefined;
+    }
+    next() {
+      const record = this.#record();
+      if (!record || !this.#columns) return record;
+      return Object.fromEntries(this.#columns.map((name, i) => [name, record[i]]));
+    }
+  }
+  class Parser {
+    #records;
+    constructor(file, options) {
+      this.#records = new Records(file, options, 100);
+    }
+    async next() {
+      const value = this.#records.next();
+      return { done: value === undefined, value };
+    }
+    async *[Symbol.asyncIterator]() {
+      for (let value; (value = this.#records.next()) !== undefined; ) yield value;
+    }
+  }
+  // The whole file, once for all VUs.
+  const parse = async (file, options) => {
+    const records = new Records(file, options, 10_000);
+    const name = `csv:${JSON.stringify([file.path, File.position(file), options ?? {}])}`;
+    return new SharedArray(name, () => {
+      const all = [];
+      for (let value; (value = records.next()) !== undefined; ) all.push(value);
+      return all;
+    });
+  };
+  return { parse, Parser };
+});
 
 // ----- execution --------------------------------------------------------------------
 const execution = once(() => {
@@ -978,9 +1209,13 @@ const execution = once(() => {
       __loadr_abort(String(reason));
       throw new Error(String(reason));
     },
-    // What the script exports as `options`.
+    // The test goes on, but it will not have passed.
+    fail(reason = "") {
+      __loadr_fail_test(String(reason));
+    },
+    // What the script exports as `options`, with what the command line changed.
     get options() {
-      return globalThis.__loadr_script?.options ?? {};
+      return { ...globalThis.__loadr_script?.options, ...__loadr_test_options() };
     },
   };
   return { vu, scenario, instance, test };
@@ -1026,10 +1261,14 @@ const cryptoModule = (alias) => {
       digest: (encoding) => finish(data, encoding),
     };
   };
-  const names = ["md5", "sha1", "sha256", "sha384", "sha512"];
+  const names = [
+    "md4", "md5", "ripemd160", "sha1", "sha256", "sha384", "sha512", "sha512_224", "sha512_256",
+  ];
   return {
     ...Object.fromEntries(names.map((name) => [name, digest(name)])),
     hmac,
+    hexEncode: (data) =>
+      Array.from(toBytes(data), (byte) => byte.toString(16).padStart(2, "0")).join(""),
     createHash: (algorithm) => hasher(digest(String(algorithm))),
     createHMAC: (algorithm, secret) =>
       hasher((data, encoding) => hmac(algorithm, secret, data, encoding)),
@@ -1107,7 +1346,8 @@ const listed = (pairs) => {
 };
 
 // ----- WebSocket ----------------------------------------------------------------------
-const ws = once(() => {
+// `blobs`: binary messages are Blobs unless the script asks for ArrayBuffers.
+const ws = (blobs) => {
   const { connect, nextOf } = connections();
   const openSocket = (url, protocols, params, handler) => {
     if (params?.compression) {
@@ -1122,9 +1362,11 @@ const ws = once(() => {
     };
     return connect("ws", options, { ...tags, name, method: "GET" }, true, handler);
   };
+  const { Blob } = g.__loadr_streams();
   const sendable = (data) => {
     if (typeof data === "string" || isBytes(data)) return data;
-    throw new TypeError("WebSocket: send() takes a string, an ArrayBuffer or a typed array");
+    if (data instanceof Blob) return g.__loadr_streams.bytes(data);
+    throw new TypeError("WebSocket: send() takes a string, a Blob, an ArrayBuffer or a typed array");
   };
   const sizeOf = (data) =>
     typeof data === "string" ? __loadr_utf8_encode(data).length : data.byteLength;
@@ -1140,6 +1382,7 @@ const ws = once(() => {
   class WebSocket extends EventTarget {
     #id;
     #handlers = {};
+    #binaryType;
     constructor(url, protocols, params) {
       super();
       const parsed = new URL(String(url));
@@ -1149,10 +1392,18 @@ const ws = once(() => {
       this.protocol = "";
       this.extensions = "";
       this.bufferedAmount = 0;
-      // There is no Blob: binary messages are always ArrayBuffers.
-      this.binaryType = "arraybuffer";
+      this.#binaryType = blobs ? "blob" : "arraybuffer";
       const wanted = defined(protocols) ? [protocols].flat().map(String) : [];
       this.#id = openSocket(this.url, wanted, params, (kind, value) => this.#on(kind, value));
+    }
+    get binaryType() {
+      return this.#binaryType;
+    }
+    set binaryType(type) {
+      if (type !== "blob" && type !== "arraybuffer") {
+        throw new TypeError('WebSocket: `binaryType` must be "blob" or "arraybuffer"');
+      }
+      this.#binaryType = type;
     }
     #emit(type, fields) {
       this.dispatchEvent(Object.assign(new Event(type), { timestamp: Date.now() }, fields));
@@ -1173,7 +1424,10 @@ const ws = once(() => {
         case "text":
           return this.#emit("message", { data: value, origin: new URL(this.url).origin });
         case "binary":
-          return this.#emit("message", { data: value.buffer, origin: new URL(this.url).origin });
+          return this.#emit("message", {
+            data: this.#binaryType === "blob" ? new Blob([value]) : value.buffer,
+            origin: new URL(this.url).origin,
+          });
         case "ping":
         case "pong":
           return this.#emit(kind, { data: value.buffer });
@@ -1190,7 +1444,7 @@ const ws = once(() => {
       if (this.readyState === CONNECTING) {
         throw new Error("WebSocket: send() before the connection is open");
       }
-      sendable(data);
+      data = sendable(data);
       this.bufferedAmount += sizeOf(data);
       if (this.readyState === OPEN) __loadr_session_send(this.#id, "send", data);
     }
@@ -1294,17 +1548,19 @@ const ws = once(() => {
     }
     return response;
   };
-  return { WebSocket, connect: run };
-});
+  return { WebSocket, connect: run, Blob };
+};
+const sockets = { true: once(() => ws(true)), false: once(() => ws(false)) };
 
 // ----- gRPC -----------------------------------------------------------------------------
-const grpc = once(() => {
+const grpc = (alias) => {
   const { connect, nextOf } = connections();
   const statuses = [
     "OK", "Canceled", "Unknown", "InvalidArgument", "DeadlineExceeded", "NotFound",
     "AlreadyExists", "PermissionDenied", "ResourceExhausted", "FailedPrecondition", "Aborted",
     "OutOfRange", "Unimplemented", "Internal", "Unavailable", "DataLoss", "Unauthenticated",
   ];
+  const healths = ["UNKNOWN", "SERVING", "NOT_SERVING", "SERVICE_UNKNOWN"];
   // Values of `-bin` keys are bytes, which travel in base64.
   const metadataPairs = (metadata) =>
     Object.entries(metadata ?? {}).flatMap(([name, value]) => {
@@ -1383,12 +1639,12 @@ const grpc = once(() => {
         headers: (pairs) => void (result.headers = listed(pairs)),
         message: (value) => void (result.message = value),
         invalid: (text) => fail(new Error(`${method}: ${text}`)),
-        end({ status, message, trailers }) {
+        end({ status, message, trailers, details }) {
           result.status = status;
           result.trailers = listed(trailers);
           if (status) {
             result.message = null;
-            result.error = { code: status, message, details: [] };
+            result.error = { code: status, message, details };
           }
           settle(result);
         },
@@ -1406,6 +1662,12 @@ const grpc = once(() => {
       while (!result && !failure) nextOf(id, 1000);
       if (failure) throw failure;
       return result;
+    }
+    // Whether the server, or one of its services, says that it is well.
+    healthCheck(service = "", params) {
+      const answer = this.invoke("grpc.health.v1.Health/Check", { service: String(service) }, params);
+      if (answer.error) throw new Error(`health check: ${answer.error.message}`);
+      return { status: healths.indexOf(answer.message.status) };
     }
     asyncInvoke(method, message, params) {
       return new Promise((resolve, reject) => this.#call(method, message, params, resolve, reject));
@@ -1430,8 +1692,8 @@ const grpc = once(() => {
         headers: (pairs) => void (headers = listed(pairs)),
         message: (value) => this.#emit("data", value, headers),
         invalid: (message) => finish({ code: 3, message, details: [] }),
-        end: ({ status, message }) =>
-          finish(status ? { code: status, message, details: [] } : undefined),
+        end: ({ status, message, details }) =>
+          finish(status ? { code: status, message, details } : undefined),
       });
     }
     #emit(name, ...args) {
@@ -1460,8 +1722,14 @@ const grpc = once(() => {
     Client,
     Stream,
     ...Object.fromEntries(statuses.map((name, code) => [`Status${name}`, code])),
+    HealthCheckUnknown: 0,
+    HealthCheckServing: 1,
+    HealthCheckNotServing: 2,
+    HealthCheckServiceUnknown: 3,
+    ...(alias && { HealthCheckServiceUnkown: 3 }),
   };
-});
+};
+const clients = { true: once(() => grpc(true)), false: once(() => grpc(false)) };
 
 // ----- modules ----------------------------------------------------------------------
 const fail = (message) => {
@@ -1499,13 +1767,19 @@ const modules = {
   "/data": () => ({ SharedArray }),
   "/execution": execution,
   "/html": html,
-  "/ws": ws,
-  "/grpc": grpc,
+  "/ws": (alias) => sockets[alias](),
+  "/grpc": (alias) => clients[alias](),
   "/browser": once(() => {
     const module = {};
     __loadr_bundle("browser", { connect: connections().connect, milliseconds, publicPart }, undefined, module);
     return module.exports;
   }),
+  "/fs": files,
+  "/csv": csv,
+  "/streams": () => {
+    const { Blob: _, ...streams } = g.__loadr_streams();
+    return streams;
+  },
   "/timers": () => ({ setTimeout, clearTimeout, setInterval, clearInterval }),
   "/secrets": () => ({
     get: async (name) => secretFrom(name),
@@ -1517,6 +1791,9 @@ module.exports = (name) => {
   const [, tool, path] = /^(\w+)(.*)$/.exec(name);
   const others = {
     "/experimental/timers": "/timers",
+    "/experimental/fs": "/fs",
+    "/experimental/csv": "/csv",
+    "/experimental/streams": "/streams",
     "/websockets": "/ws",
     "/experimental/browser": "/browser",
     "/experimental/webcrypto": "/webcrypto",

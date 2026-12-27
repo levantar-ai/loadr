@@ -3534,6 +3534,7 @@ dependencies = [
  "base64 0.22.1",
  "brotli",
  "bytes",
+ "csv",
  "flate2",
  "hmac 0.13.0",
  "http-body-util",
@@ -3543,6 +3544,7 @@ dependencies = [
  "loadr-config",
  "loadr-core",
  "md-5 0.11.0",
+ "md4",
  "num-bigint",
  "p256",
  "p384",
@@ -3552,6 +3554,7 @@ dependencies = [
  "rcgen",
  "regex",
  "ring",
+ "ripemd",
  "rquickjs",
  "rustls",
  "serde",
@@ -4398,6 +4401,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
 dependencies = [
  "cfg-if",
+ "digest 0.11.3",
+]
+
+[[package]]
+name = "md4"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bd76fb0fd6b2e4be62a73f8e0858ca97f81babcb1af322dcaca196f735f17f80"
+dependencies = [
  "digest 0.11.3",
 ]
 
@@ -5703,6 +5715,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "ripemd"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4dd4211456b4172d7e44261920c25acf07367c4f04bb5f5d54fc21b090d9b159"
+dependencies = [
+ "digest 0.11.3",
 ]
 
 [[package]]

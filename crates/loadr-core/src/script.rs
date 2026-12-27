@@ -164,6 +164,12 @@ pub trait ScriptHost {
     fn set_vu_tag(&mut self, _name: &str, _value: Option<&str>) {}
     /// Stop the whole test once the current script call returns.
     fn abort(&mut self, _reason: &str) {}
+    /// Let the test go on, but not pass.
+    fn fail_test(&mut self, _reason: &str) {}
+    /// Scenarios, thresholds and tags as they are run.
+    fn test_options(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
     /// A value from the plan's `secrets:`.
     fn secret(&self, _name: &str) -> Option<String> {
         None
@@ -267,8 +273,14 @@ pub fn read_test_file(base_dir: &std::path::Path, path: &str) -> Result<Vec<u8>,
 
 /// The real path of `path`, which scripts may only use below `base_dir`.
 pub fn test_file(base_dir: &std::path::Path, path: &str) -> Result<std::path::PathBuf, String> {
+    let given = std::path::Path::new(path);
     let real = |path: &std::path::Path| path.canonicalize().map_err(|e| e.to_string());
-    let file = real(&base_dir.join(path))?;
+    // What `import.meta.resolve()` gives.
+    let url = url::Url::parse(path)
+        .ok()
+        .filter(|url| url.scheme() == "file");
+    let path = url.and_then(|url| url.to_file_path().ok());
+    let file = real(&base_dir.join(path.as_deref().unwrap_or(given)))?;
     let extra = READABLE.get().into_iter().flatten();
     if !file.starts_with(real(base_dir)?) && !extra.into_iter().any(|dir| file.starts_with(dir)) {
         return Err(

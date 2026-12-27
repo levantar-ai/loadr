@@ -55,6 +55,35 @@ async fn grpc_script_with_files_and_with_reflection() {
     passes(script, dir.path(), &["-e", &address, "-e", "REFLECT=1"]);
 }
 
+#[test]
+fn library_script() {
+    let root = tempfile::tempdir().expect("tmp");
+    // Two levels below, so that the test can try to leave its own directory.
+    let dir = root.path().join("a/b");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let outside = dir.join("../../Cargo.toml");
+    std::fs::write(outside, "").expect("write");
+    std::fs::write(dir.join("people.csv"), include_str!("scripts/people.csv")).expect("write");
+    let script = include_str!("scripts/library.js").replace("library.js'", "test.js'");
+    let output = passes(&script, &dir, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("✓ options (1 / 1)"), "{stdout}");
+
+    // The test runs to its end, but does not pass.
+    let failed = Command::new(env!("CARGO_BIN_EXE_loadr"))
+        .current_dir(&dir)
+        .args(["run", "-e", "FAIL=bad data", "test.js"])
+        .output()
+        .expect("run loadr");
+    let stdout = String::from_utf8_lossy(&failed.stdout);
+    assert_eq!(failed.status.code(), Some(99), "{stdout}");
+    assert!(
+        stdout.contains("run marked as failed by the script: bad data"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("✓ options (1 / 1)"), "{stdout}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn script_options_take_effect() {
     let server = loadr_testserver::HttpTestServer::spawn()

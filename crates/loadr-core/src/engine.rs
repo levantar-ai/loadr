@@ -19,7 +19,7 @@ use crate::metrics::{BuiltinMetrics, Emission, MetricRegistry, MetricsBus, Sampl
 use crate::output::Output;
 use crate::protocol::ProtocolRegistry;
 use crate::script::ScriptEngine;
-use crate::summary::{Summary, TimelinePoint};
+use crate::summary::{Summary, TimelinePoint, MARKED_FAILED};
 use crate::thresholds::{compile_thresholds, evaluate_all, CompiledThreshold, ThresholdStatus};
 use crate::vu::{RunContext, VuContext};
 
@@ -252,6 +252,8 @@ impl Engine {
             started: parking_lot::RwLock::new(std::time::Instant::now()),
             counts: Default::default(),
         });
+
+        let _ = run_ctx.counts.options.set(script_options(&plan));
 
         // Thresholds.
         let thresholds = compile_thresholds(&plan.thresholds).map_err(EngineError::Config)?;
@@ -559,6 +561,10 @@ impl Engine {
             let reason = abort_rx.try_recv().ok();
             aborted = reason.or_else(|| self.handle.stop_reason.lock().clone());
         }
+        if aborted.is_none() {
+            let failed = self.run_ctx.counts.failed.lock();
+            aborted = failed.as_ref().map(|why| format!("{MARKED_FAILED}{why}"));
+        }
 
         // teardown()
         if let Some(script) = &self.script {
@@ -668,6 +674,48 @@ impl Engine {
             summary_files,
         })
     }
+}
+
+/// Scenarios, thresholds and tags in the names and values that scripts use.
+fn script_options(plan: &TestPlan) -> serde_json::Value {
+    let camel = |name: &str| {
+        let mut words = name.split('_');
+        let mut out = words.next().unwrap_or_default().to_string();
+        for word in words {
+            if word == "vus" {
+                out.push_str("VUs");
+                continue;
+            }
+            out.push_str(&word[..1].to_uppercase());
+            out.push_str(&word[1..]);
+        }
+        out
+    };
+    let scenario = |scenario: &loadr_config::Scenario| {
+        let fields = serde_json::to_value(scenario).unwrap_or_default();
+        let fields = fields.as_object().cloned().unwrap_or_default();
+        fields
+            .into_iter()
+            .filter(|(name, _)| name != "flow")
+            .map(|(name, value)| match value.as_str() {
+                Some(kind) if name == "executor" => (name, kind.replace('_', "-").into()),
+                _ => (camel(&name), value),
+            })
+            .collect::<serde_json::Map<_, _>>()
+    };
+    let scenarios: serde_json::Map<_, _> = plan
+        .scenarios
+        .iter()
+        .map(|(name, it)| (name.clone(), scenario(it).into()))
+        .collect();
+    let mut options = serde_json::json!({ "scenarios": scenarios });
+    if !plan.thresholds.is_empty() {
+        options["thresholds"] = serde_json::json!(plan.thresholds);
+    }
+    if !plan.defaults.tags.is_empty() {
+        options["tags"] = serde_json::json!(plan.defaults.tags);
+    }
+    options
 }
 
 fn record(

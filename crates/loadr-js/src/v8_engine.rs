@@ -166,6 +166,7 @@ impl Engine {
             .set_max_young_generation_size_in_bytes(3 << 19);
         let mut isolate = v8::Isolate::new(params);
         isolate.set_host_import_module_dynamically_callback(import_dynamically);
+        isolate.set_host_initialize_import_meta_object_callback(describe_module);
         isolate.set_oom_error_handler(out_of_memory);
         let natives = {
             v8::scope!(let scope, &mut isolate);
@@ -753,6 +754,7 @@ static HTML_BUNDLE: LazyLock<Source> =
     LazyLock::new(|| Source::new(include_str!("vendor/html.js")));
 static STDLIB: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("stdlib.js")));
 static BROWSER: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("browser.js")));
+static STREAMS: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("streams.js")));
 static WEBCRYPTO: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("webcrypto.js")));
 
 /// Every module a VU has loaded. Modules are keyed by
@@ -927,6 +929,30 @@ fn resolve_module<'s>(
     let edge = (referrer.script_id()?, specifier);
     let module = graph(|graph| graph.loaded.get(graph.edges.get(&edge)?).cloned());
     Some(v8::Local::new(scope, module.ok()??))
+}
+
+/// Fills in `import.meta` when a module first uses it.
+unsafe extern "C" fn describe_module(
+    context: v8::Local<v8::Context>,
+    module: v8::Local<v8::Module>,
+    meta: v8::Local<v8::Object>,
+) {
+    v8::callback_scope!(unsafe scope, context);
+    let mut described = || -> Result<(), Thrown> {
+        let path = graph(|graph| {
+            let mut loaded = graph.loaded.iter();
+            let (name, _) = loaded.find(|(_, known)| **known == module)?;
+            Some(graph.resolver.path_of(name))
+        })?;
+        let global = scope.get_current_context().global(scope);
+        let describe = get(scope, global, "__loadr_describe_module")?;
+        let describe = describe.cast::<v8::Function>();
+        let path = string(scope, &path.unwrap_or_default())?;
+        describe.call(scope, global.into(), &[meta.into(), path]);
+        Ok(())
+    };
+    // A script that asks for more than there is gets `undefined`.
+    let _ = described();
 }
 
 /// `import(specifier)`.
@@ -1288,6 +1314,11 @@ const NATIVES: &[&str] = &[
     "__loadr_shared_length",
     "__loadr_shared_store",
     "__loadr_shared_item",
+    "__loadr_file_open",
+    "__loadr_file_read",
+    "__loadr_csv_read",
+    "__loadr_fail_test",
+    "__loadr_test_options",
     "__loadr_execution",
     "__loadr_set_vu_tag",
     "__loadr_abort",
@@ -1333,6 +1364,7 @@ fn native<'s>(
 ) -> Result<Value<'s>, Thrown> {
     let cell = running(|vu| vu.host.clone()).unwrap_or_default();
     let no_host = |_| Thrown::Error(globals::NO_HOST.to_string());
+    let not_open = || Thrown::Error("the file is not open".to_string());
     match name {
         "__loadr_sleep" => {
             let seconds = args.get(0).number_value(scope).ok_or(Thrown::Pending)?;
@@ -1515,6 +1547,7 @@ fn native<'s>(
                 "stdlib" => &STDLIB,
                 "browser" => &BROWSER,
                 "webcrypto" => &WEBCRYPTO,
+                "streams" => &STREAMS,
                 _ => return Err(Thrown::Error(format!("unknown bundle {name}"))),
             };
             let parameters = ["exports", "require", "module"];
@@ -1605,6 +1638,35 @@ fn native<'s>(
             if let Some(item) = array.as_ref().and_then(|a| a.get(index as usize)) {
                 return string(scope, item);
             }
+        }
+        "__loadr_file_open" => {
+            let path = to_string(scope, args.get(0))?;
+            let modules = modules()?;
+            return json_to_js(scope, &modules.files.open(&modules.base_dir, &path));
+        }
+        "__loadr_file_read" => {
+            let path = to_string(scope, args.get(0))?;
+            let [offset, length] = [1, 2].map(|i| args.get(i).integer_value(scope).unwrap_or(0));
+            let bytes = modules()?
+                .files
+                .read(&path, offset as usize, length as usize);
+            return from_bytes(scope, bytes.ok_or_else(not_open)?);
+        }
+        "__loadr_csv_read" => {
+            let path = to_string(scope, args.get(0))?;
+            let [offset, delimiter, width, count] =
+                [1, 2, 3, 4].map(|i| args.get(i).integer_value(scope).unwrap_or(0) as usize);
+            let files = &modules()?.files;
+            let records = files.records(&path, offset, delimiter as u8, width, count);
+            return json_to_js(scope, &records.ok_or_else(not_open)?);
+        }
+        "__loadr_fail_test" => {
+            let reason = to_string(scope, args.get(0))?;
+            cell.with_host(|h| h.fail_test(&reason)).map_err(no_host)?;
+        }
+        "__loadr_test_options" => {
+            let options = cell.with_host(|h| h.test_options()).map_err(no_host)?;
+            return json_to_js(scope, &options);
         }
         "__loadr_execution" => {
             let info = cell.with_host(|h| h.execution()).map_err(no_host)?;

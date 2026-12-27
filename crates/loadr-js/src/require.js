@@ -19,4 +19,22 @@
     return module.exports;
   };
   globalThis.__loadr_require = load;
+  const toUrl = (path) =>
+    /^https?:/.test(path)
+      ? path
+      : `file://${encodeURI(path.replaceAll("\\", "/").replace(/^(?=[a-z]:)/i, "/"))}`
+          .replaceAll("?", "%3F")
+          .replaceAll("#", "%23");
+  globalThis.__loadr_describe_module = (meta, path) => {
+    meta.url = toUrl(path);
+    if (meta.url !== path) {
+      meta.filename = path;
+      meta.dirname = path.replace(/[\\/][^\\/]*$/, "");
+    }
+    meta.resolve = (name) => {
+      name = String(name);
+      if (/^\.{0,2}\//.test(name) || URL.canParse(name)) return new URL(name, meta.url).href;
+      return __loadr_node_module(name) ? name : toUrl(__loadr_resolve(name, path));
+    };
+  };
 })();

@@ -73,6 +73,10 @@ pub struct RunCounts {
     pub interrupted: AtomicU64,
     /// VUs whose script is loaded.
     pub initialized: AtomicU64,
+    /// Why a script says that the test failed.
+    pub failed: parking_lot::Mutex<Option<String>>,
+    /// The test's settings, in the names that scripts use.
+    pub options: std::sync::OnceLock<serde_json::Value>,
     /// Running VUs of each scenario.
     pub active: parking_lot::Mutex<Vec<Arc<AtomicU64>>>,
 }

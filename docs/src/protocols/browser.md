@@ -37,8 +37,10 @@ a page, run scripts, or fetch subresources.
 
 ## Runtime requirement
 
-Chrome or Chromium must be installed on the runner; `CHROME` in the environment names
-another program. It runs headless, without its sandbox only where that does not work, such
+Chrome or Chromium must be installed on the runner. In the environment, `CHROME` names
+another program, `LOADR_BROWSER_HEADLESS=false` shows the window, `LOADR_BROWSER_ARGS` adds
+Chrome flags (`window-size=800,600 lang=de`) and `LOADR_BROWSER_WITHOUT_ARGS` leaves out some of
+loadr's. It runs headless, without its sandbox only where that does not work, such
 as in most containers. Files that pages offer for download are not saved. Chrome is launched **lazily** — only on the first
 browser request — so tests that never reach a browser step pay nothing.
 
@@ -96,9 +98,8 @@ the trend breakdown alongside other protocols.
 
 ## Security
 
-On Linux and macOS, loadr controls Chrome through a private pipe. On Windows, Chrome opens a
-port on localhost that has no login: tests cannot connect to it, but other users of the
-machine can, and could read your files that way.
+loadr controls Chrome through a private pipe, so no other program can. Pages follow the test's
+`hosts`, `block_hosts` and `block_ips`.
 
 ## From a script
 

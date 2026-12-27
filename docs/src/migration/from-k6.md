@@ -30,6 +30,7 @@ Two paths, freely mixed:
 | exit code 99 on threshold failure | identical |
 | `--out junit` / xk6-output-junit | `--junit` (built in) + [GitHub Action](../ci/github-actions.md) |
 | k6 Cloud / dashboards | built-in web UI + Prometheus/Grafana outputs |
+| `K6_VUS`, `K6_DURATION`, ... | `LOADR_VUS`, `LOADR_DURATION`, ... |
 | xk6 extensions | WASM / native plugins (no rebuild) |
 
 ## What the converter handles
@@ -50,22 +51,20 @@ the `js:` block and listed as a warning, so the converted test **always runs**.
 
 - **Trend values**: loadr's `res.duration_ms` ≈ k6's `res.timings.duration`.
   The converter rewrites the common forms; review custom timing math.
-- **Modules**: `k6`, `k6/http`, `k6/ws`, `k6/websockets`, `k6/net/grpc`,
-  `k6/browser`, `k6/metrics`, `k6/crypto`, `k6/encoding`, `k6/data`, `k6/execution`,
-  `k6/html`, `k6/timers`, `k6/secrets` and `crypto.subtle` work. Not available:
-  `k6/experimental/redis`, `fs`, `csv` and `streams`.
-- **Browser**: there is no `devices` list; pass `viewport` and `userAgent` yourself.
-  Close the page to record its web vitals.
-- **`http`**: `compression: 'zstd'` is an error, and responses have no `ocsp`.
-- **gRPC and `tlsAuth`** keys must not be encrypted, and only the first certificate in
-  `tlsAuth` is used. WebSocket messages are not compressed.
-- **WebCrypto** cannot generate RSA keys.
-- **Secrets** come from the YAML `secrets:` block or environment variables;
-  `--secret-source` does not exist.
-- **Options**: loadr warns about those it ignores: `blockHostnames`, `blacklistIPs`,
-  `dns`, `localIPs`, `tlsCipherSuites`, `systemTags` and `httpDebug`.
-- **`open()` and imports** cannot leave the test's directory (or its npm
-  project, for imports). `--allow-read <DIR>` lets `open()` read another one.
+- **Modules**: all of k6's own modules work, those in `k6/experimental` included.
+- **Browser**: close the page to record its web vitals. Tests that block hosts or
+  addresses can use neither a context's `proxy` nor `connectOverCDP()`.
+- **TLS** is 1.2 or 1.3 with modern ciphers. Of several certificates in `tlsAuth` without
+  `domains`, the first is used.
+- **`http`**: `compression: 'zstd'` is an error.
+- **Secrets**: `--secret-source` is [`--secret` and `--secrets`](../getting-started/cli.md#secrets).
+- **Other flags**: `--out` works; `k6 new`, `archive`, `deps` and `inspect` are `loadr new`,
+  `archive`, `deps` and `inspect`. k6's archives and its REST API are not supported, nor
+  is Grafana Cloud.
+- **Exit code**: 99 for every failed test, whatever the reason.
+- **`open()` and imports** cannot leave the test's directory (or its npm project or git
+  repository, for imports). `--allow-read <DIR>` allows another one.
+- **`maxVUs`** in `loadr inspect` adds up the peaks of scenarios that overlap.
 - **`check()`** records a failure when a condition throws, instead of stopping the
   iteration.
 - **HTML** is parsed as written; missing tags are not repaired as in a browser.

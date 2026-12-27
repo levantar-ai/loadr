@@ -54,7 +54,8 @@ interface LoadrHttp {
 }
 
 declare class LoadrMetric<V> {
-  constructor(name: string);
+  /** `isTime`: a trend of milliseconds, not of plain numbers. */
+  constructor(name: string, isTime?: boolean);
   readonly name: string;
   add(value: V, tags?: LoadrTags): this;
 }
@@ -65,6 +66,10 @@ interface LoadrCrypto {
   sha512(data: LoadrBytes, encoding?: LoadrDigestEncoding): string;
   sha1(data: LoadrBytes, encoding?: LoadrDigestEncoding): string;
   md5(data: LoadrBytes, encoding?: LoadrDigestEncoding): string;
+  sha512_224(data: LoadrBytes, encoding?: LoadrDigestEncoding): string;
+  sha512_256(data: LoadrBytes, encoding?: LoadrDigestEncoding): string;
+  md4(data: LoadrBytes, encoding?: LoadrDigestEncoding): string;
+  ripemd160(data: LoadrBytes, encoding?: LoadrDigestEncoding): string;
   hmac(
     algorithm: string,
     secret: LoadrBytes,
@@ -197,6 +202,16 @@ interface LoadrClientResponse extends Omit<LoadrResponse, "json" | "timings"> {
   /** Such as `tls1.3`; empty without TLS. */
   tls_version: string;
   tls_cipher_suite: string;
+  /** What the server sent about its certificate; `status` is empty if nothing. */
+  ocsp: {
+    status: "" | "good" | "revoked" | "unknown" | "server_failed";
+    /** Seconds since 1970, as are the others. */
+    produced_at: number;
+    this_update: number;
+    next_update: number;
+    revoked_at: number;
+    revocation_reason: string;
+  };
 }
 
 type LoadrBatchItem =
@@ -264,6 +279,10 @@ interface LoadrClient {
   readonly TLS_1_1: string;
   readonly TLS_1_2: string;
   readonly TLS_1_3: string;
+  readonly OCSP_STATUS_GOOD: string;
+  readonly OCSP_STATUS_REVOKED: string;
+  readonly OCSP_STATUS_UNKNOWN: string;
+  readonly OCSP_STATUS_SERVER_FAILED: string;
 }
 
 declare module "loadr" {
@@ -298,7 +317,12 @@ declare module "loadr/crypto" {
   export const sha512: LoadrCrypto["sha512"];
   export const sha1: LoadrCrypto["sha1"];
   export const md5: LoadrCrypto["md5"];
+  export const sha512_224: LoadrCrypto["sha512_224"];
+  export const sha512_256: LoadrCrypto["sha512_256"];
+  export const md4: LoadrCrypto["md4"];
+  export const ripemd160: LoadrCrypto["ripemd160"];
   export const hmac: LoadrCrypto["hmac"];
+  export function hexEncode(data: LoadrBytes): string;
   export const randomBytes: LoadrCrypto["randomBytes"];
   interface Hasher {
     update(data: string | ArrayBuffer | ArrayBufferView): this;
@@ -307,6 +331,170 @@ declare module "loadr/crypto" {
   }
   export function createHash(algorithm: string): Hasher;
   export function createHMAC(algorithm: string, secret: LoadrBytes): Hasher;
+}
+
+declare module "loadr/crypto/x509" {
+  interface Issuer {
+    commonName: string;
+    country: string;
+    stateOrProvinceName: string;
+    localityName: string;
+    organizationName: string;
+    names: { type: string; value: string }[];
+  }
+  interface Subject extends Issuer {
+    postalCode: string;
+    streetAddress: string;
+    organizationalUnitName: string[];
+  }
+  interface Certificate {
+    subject: Subject;
+    issuer: Issuer;
+    notBefore: string;
+    notAfter: string;
+    /** Host names, mail and IP addresses, and URIs. */
+    altNames: string[];
+    /** Such as `SHA256-RSA`. */
+    signatureAlgorithm: string;
+    /** SHA-1 of the certificate. */
+    fingerPrint: number[];
+    publicKey: { algorithm: string; key: any };
+  }
+  /** Certificates are PEM text. */
+  export function parse(certificate: string): Certificate;
+  export function getAltNames(certificate: string): string[];
+  export function getIssuer(certificate: string): Issuer;
+  export function getSubject(certificate: string): Subject;
+}
+
+declare module "loadr/fs" {
+  export const SeekMode: { readonly Start: 0; readonly Current: 1; readonly End: 2 };
+  export interface File {
+    readonly path: string;
+    /** Fills `into`; returns how many bytes, or null at the end of the file. */
+    read(into: Uint8Array): Promise<number | null>;
+    seek(offset: number, whence?: 0 | 1 | 2): Promise<number>;
+    stat(): Promise<{ name: string; size: number }>;
+  }
+  /** All VUs share one copy of the contents. */
+  export function open(path: string): Promise<File>;
+}
+
+declare module "loadr/csv" {
+  import type { File } from "loadr/fs";
+  interface Options {
+    /** One character, a comma by default. */
+    delimiter?: string;
+    skipFirstLine?: boolean;
+    /** Lines count from 0; `toLine` is read too. */
+    fromLine?: number;
+    toLine?: number;
+    /** Records are objects with the names in the first line. */
+    asObjects?: boolean;
+  }
+  /** The whole file, shared by all VUs. */
+  export function parse<T = string[]>(file: File, options?: Options): Promise<T[]>;
+  /** One record after the other. */
+  export class Parser<T = string[]> {
+    constructor(file: File, options?: Options);
+    next(): Promise<{ done: boolean; value: T | undefined }>;
+    [Symbol.asyncIterator](): AsyncIterator<T>;
+  }
+}
+
+declare module "loadr/streams" {
+  const ReadableStream: typeof globalThis.ReadableStream;
+  const WritableStream: typeof globalThis.WritableStream;
+  const TransformStream: typeof globalThis.TransformStream;
+  const CountQueuingStrategy: typeof globalThis.CountQueuingStrategy;
+  const ByteLengthQueuingStrategy: typeof globalThis.ByteLengthQueuingStrategy;
+  export {
+    ReadableStream,
+    WritableStream,
+    TransformStream,
+    CountQueuingStrategy,
+    ByteLengthQueuingStrategy,
+  };
+}
+
+declare module "loadr/redis" {
+  type Value = string | number | boolean;
+  interface Socket {
+    host?: string;
+    port?: number;
+    /** In PEM format; `{}` for TLS with the usual authorities. */
+    tls?: {
+      ca?: string | string[];
+      cert?: string;
+      key?: string;
+      password?: string;
+      insecureSkipVerify?: boolean;
+    };
+    /** Milliseconds, or text such as "5s". */
+    dialTimeout?: number | string;
+    readTimeout?: number | string;
+    writeTimeout?: number | string;
+    poolSize?: number;
+  }
+  interface Options {
+    socket?: Socket;
+    username?: string;
+    password?: string;
+    clientName?: string;
+    database?: number;
+    /** With sentinels at `socket`: the name of the server that they watch. */
+    masterName?: string;
+    sentinelUsername?: string;
+    sentinelPassword?: string;
+  }
+  interface Cluster {
+    cluster: { nodes: (string | Options)[]; maxRedirects?: number; readOnly?: boolean };
+  }
+  export class Client {
+    /** `redis://user:password@host:6379/0`, `rediss://` for TLS, or options. */
+    constructor(options: string | Options | Cluster);
+    isConnected(): boolean;
+    sendCommand<T = any>(command: string, ...args: Value[]): Promise<T>;
+    set(key: string, value: Value, seconds?: number): Promise<string>;
+    get(key: string): Promise<string | null>;
+    getSet(key: string, value: Value): Promise<string | null>;
+    getDel(key: string): Promise<string | null>;
+    del(...keys: string[]): Promise<number>;
+    exists(...keys: string[]): Promise<number>;
+    incr(key: string): Promise<number>;
+    incrBy(key: string, by: number): Promise<number>;
+    decr(key: string): Promise<number>;
+    decrBy(key: string, by: number): Promise<number>;
+    randomKey(): Promise<string | null>;
+    mget(...keys: string[]): Promise<(string | null)[]>;
+    expire(key: string, seconds: number): Promise<boolean>;
+    ttl(key: string): Promise<number>;
+    persist(key: string): Promise<boolean>;
+    lpush(key: string, ...values: Value[]): Promise<number>;
+    rpush(key: string, ...values: Value[]): Promise<number>;
+    lpop(key: string): Promise<string | null>;
+    rpop(key: string): Promise<string | null>;
+    lrange(key: string, start: number, stop: number): Promise<string[]>;
+    lindex(key: string, index: number): Promise<string | null>;
+    lset(key: string, index: number, value: Value): Promise<string>;
+    lrem(key: string, count: number, value: Value): Promise<number>;
+    llen(key: string): Promise<number>;
+    hset(key: string, field: string, value: Value): Promise<number>;
+    hsetnx(key: string, field: string, value: Value): Promise<boolean>;
+    hget(key: string, field: string): Promise<string | null>;
+    hdel(key: string, ...fields: string[]): Promise<number>;
+    hgetall(key: string): Promise<Record<string, string>>;
+    hkeys(key: string): Promise<string[]>;
+    hvals(key: string): Promise<string[]>;
+    hlen(key: string): Promise<number>;
+    hincrby(key: string, field: string, by: number): Promise<number>;
+    sadd(key: string, ...members: Value[]): Promise<number>;
+    srem(key: string, ...members: Value[]): Promise<number>;
+    sismember(key: string, member: Value): Promise<boolean>;
+    smembers(key: string): Promise<string[]>;
+    srandmember(key: string): Promise<string | null>;
+    spop(key: string): Promise<string | null>;
+  }
 }
 
 declare module "loadr/encoding" {
@@ -346,12 +534,17 @@ declare module "loadr/execution" {
     readonly vusActive: number;
     readonly vusInitialized: number;
   };
-  export const test: { abort(reason?: string): never; readonly options: Record<string, any> };
+  export const test: {
+    abort(reason?: string): never;
+    /** The test goes on, and fails at the end. */
+    fail(reason?: string): void;
+    readonly options: Record<string, any>;
+  };
   const exec: {
     vu: typeof vu;
     scenario: typeof scenario;
     instance: typeof instance;
-    test: { abort(reason?: string): never; readonly options: Record<string, any> };
+    test: typeof test;
   };
   export default exec;
 }
@@ -416,6 +609,27 @@ declare module "loadr/html" {
     previousElementSibling(): Element | undefined;
     querySelector(selector: string): Element | undefined;
     querySelectorAll(selector: string): Element[];
+    getElementsByTagName(name: string): Element[];
+    getElementsByClassName(names: string): Element[];
+    matches(selector: string): boolean;
+    contains(other: Element): boolean;
+    isSameNode(other: Element): boolean;
+    isEqualNode(other: Element): boolean;
+    classList(): string[];
+    hasAttributes(): boolean;
+    childNodes(): Element[];
+    hasChildNodes(): boolean;
+    firstChild(): Element | undefined;
+    lastChild(): Element | undefined;
+    childElementCount(): number;
+    firstElementChild(): Element | undefined;
+    lastElementChild(): Element | undefined;
+    nextSibling(): Element | undefined;
+    previousSibling(): Element | undefined;
+    parentNode(): Element | undefined;
+    ownerDocument(): Element | undefined;
+    /** And those of links and forms: `href()`, `hostname()`, `type()`, ... */
+    [property: string]: any;
   }
 }
 
@@ -438,6 +652,7 @@ declare module "loadr/timers" {
 declare module "loadr/ws" {
   interface Params {
     headers?: Record<string, string>;
+    compression?: "deflate";
     tags?: LoadrTags;
     /** To connect: milliseconds, or text such as "10s". */
     timeout?: number | string;
@@ -524,12 +739,29 @@ declare module "loadr/grpc" {
     maxReceiveSize?: number;
     maxSendSize?: number;
     /** In PEM format. */
-    tls?: { cacerts?: string | string[]; cert?: string; key?: string; insecureSkipVerify?: boolean };
+    tls?: {
+      cacerts?: string | string[];
+      cert?: string;
+      key?: string;
+      /** Of an encrypted `key`. */
+      password?: string;
+      insecureSkipVerify?: boolean;
+    };
+  }
+  interface MethodInfo {
+    package: string;
+    service: string;
+    full_method: string;
+    name: string;
+    is_client_stream: boolean;
+    is_server_stream: boolean;
   }
   export class Client {
-    /** Directories to search, then `.proto` files. */
-    load(includes: string[] | null, ...files: string[]): void;
-    loadProtoset(file: string): void;
+    /** Directories to search, then `.proto` files. Returns their methods. */
+    load(includes: string[] | null, ...files: string[]): MethodInfo[];
+    loadProtoset(file: string): MethodInfo[];
+    /** Compare `status` with the `HealthCheck...` constants. */
+    healthCheck(service?: string, params?: CallParams): { status: number };
     connect(address: string, params?: ConnectParams): true;
     invoke<T = any>(method: string, message?: object, params?: CallParams): Result<T>;
     asyncInvoke<T = any>(method: string, message?: object, params?: CallParams): Promise<Result<T>>;
@@ -544,6 +776,10 @@ declare module "loadr/grpc" {
     end(): void;
     close(): void;
   }
+  export const HealthCheckUnknown: 0;
+  export const HealthCheckServing: 1;
+  export const HealthCheckNotServing: 2;
+  export const HealthCheckServiceUnknown: 3;
   export const StatusOK: 0;
   export const StatusCanceled: 1;
   export const StatusUnknown: 2;
@@ -564,6 +800,10 @@ declare module "loadr/grpc" {
   const grpc: {
     Client: typeof Client;
     Stream: typeof Stream;
+    HealthCheckUnknown: 0;
+    HealthCheckServing: 1;
+    HealthCheckNotServing: 2;
+    HealthCheckServiceUnknown: 3;
     StatusOK: 0;
     StatusCanceled: 1;
     StatusUnknown: 2;
@@ -656,6 +896,11 @@ declare module "loadr/browser" {
     nth(index: number): Locator;
     all(): Promise<Locator[]>;
     count(): Promise<number>;
+    contentFrame(): FrameLocator;
+    elementHandle(options?: Timeout): Promise<ElementHandle>;
+    selectText(options?: Action): Promise<void>;
+    /** `ratio`: how much of it must be in view, from 0 to 1. */
+    isInViewport(options?: Timeout & { ratio?: number }): Promise<boolean>;
     click(options?: Click): Promise<void>;
     dblclick(options?: Click): Promise<void>;
     tap(options?: Click): Promise<void>;
@@ -714,6 +959,7 @@ declare module "loadr/browser" {
   export interface JSHandle {
     evaluate<T = any>(fn: ((value: any, ...args: any[]) => T) | string, ...args: any[]): Promise<T>;
     jsonValue<T = any>(): Promise<T>;
+    getProperties(): Promise<Map<string, JSHandle>>;
     dispose(): Promise<void>;
     asElement(): ElementHandle | null;
   }
@@ -721,17 +967,39 @@ declare module "loadr/browser" {
   export interface ElementHandle extends JSHandle, Pick<Locator, Shortcut | "boundingBox" | "screenshot"> {
     $(selector: string): Promise<ElementHandle | null>;
     $$(selector: string): Promise<ElementHandle[]>;
+    contentFrame(): Promise<Frame | null>;
+    ownerFrame(): Promise<Frame | null>;
+    waitForElementState(
+      state: "visible" | "hidden" | "stable" | "enabled" | "disabled" | "editable",
+      options?: Timeout,
+    ): Promise<void>;
   }
-  export interface Request {
+  interface Sent {
+    /** What was really sent or received, cookies included. */
+    allHeaders(): Promise<Record<string, string>>;
+    headersArray(): Promise<{ name: string; value: string }[]>;
+    headerValue(name: string): Promise<string | null>;
+    /** In bytes. */
+    size(): Promise<{ headers: number; body: number }>;
+    frame(): Frame | null;
+  }
+  export interface Request extends Sent {
     url(): string;
     method(): string;
     headers(): Record<string, string>;
     postData(): string | null;
+    postDataBuffer(): ArrayBuffer | null;
+    failure(): { errorText: string } | null;
+    /** Milliseconds from `startTime`; -1 for what did not happen. */
+    timing(): Record<string, number>;
     resourceType(): string;
     isNavigationRequest(): boolean;
     response(): Promise<Response | null>;
   }
-  export interface Response {
+  export interface Response extends Sent {
+    headerValues(name: string): Promise<string[]>;
+    serverAddr(): Promise<{ ipAddress: string; port: number } | null>;
+    securityDetails(): Promise<Record<string, any> | null>;
     url(): string;
     status(): number;
     statusText(): string;
@@ -783,6 +1051,12 @@ declare module "loadr/browser" {
       options?: Parameters<Locator["waitFor"]>[0],
     ): Promise<ElementHandle | null>;
     evaluateHandle(fn: ((...args: any[]) => unknown) | string, ...args: unknown[]): Promise<JSHandle>;
+    page(): Page;
+    parentFrame(): Frame | null;
+    childFrames(): Frame[];
+    isDetached(): boolean;
+    /** The `<iframe>` that it is in. */
+    frameElement(): Promise<ElementHandle>;
     url(): string;
     name(): string;
     title(): Promise<string>;
@@ -803,7 +1077,8 @@ declare module "loadr/browser" {
     waitForURL(url: Text, options?: Navigation): Promise<void>;
     waitForTimeout(ms: number): Promise<void>;
   }
-  export interface Page extends Omit<Frame, "name"> {
+  type InFrame = "name" | "page" | "parentFrame" | "childFrames" | "isDetached" | "frameElement";
+  export interface Page extends Omit<Frame, InFrame> {
     readonly keyboard: {
       press(keys: string, options?: { delay?: number }): Promise<void>;
       type(text: string, options?: { delay?: number }): Promise<void>;
@@ -823,6 +1098,9 @@ declare module "loadr/browser" {
     context(): BrowserContext;
     mainFrame(): Frame;
     frames(): Frame[];
+    /** By name, or `{ url }`. */
+    frame(wanted: string | { name?: string; url?: Text }): Frame | null;
+    workers(): { url(): string }[];
     bringToFront(): Promise<void>;
     /** Also records the web vitals of the last document. */
     close(): Promise<void>;
@@ -831,6 +1109,7 @@ declare module "loadr/browser" {
     goBack(options?: Navigation): Promise<Response | null>;
     goForward(options?: Navigation): Promise<Response | null>;
     on<E extends keyof Events>(event: E, listener: (value: Events[E]) => unknown): void;
+    once<E extends keyof Events>(event: E, listener: (value: Events[E]) => unknown): void;
     off<E extends keyof Events>(event: E, listener: (value: Events[E]) => unknown): void;
     waitForEvent<E extends keyof Events>(
       event: E,
@@ -856,6 +1135,11 @@ declare module "loadr/browser" {
       colorScheme?: "light" | "dark" | "no-preference";
       reducedMotion?: "reduce" | "no-preference";
     }): Promise<void>;
+    emulateVisionDeficiency(
+      type?:
+        | "none" | "blurredVision"
+        | "achromatopsia" | "deuteranopia" | "protanopia" | "tritanopia",
+    ): Promise<void>;
     throttleCPU(options: { rate: number }): Promise<void>;
     throttleNetwork(profile: NetworkProfile): Promise<void>;
     setDefaultTimeout(ms: number): void;
@@ -887,6 +1171,8 @@ declare module "loadr/browser" {
     isMobile?: boolean;
     hasTouch?: boolean;
     deviceScaleFactor?: number;
+    /** `http://`, `https://` or `socks5://` and an address. */
+    proxy?: { server: string; bypass?: string; username?: string; password?: string };
   }
   interface BrowserCookie {
     name: string;
@@ -913,17 +1199,31 @@ declare module "loadr/browser" {
     clearPermissions(): Promise<void>;
     setGeolocation(place: { latitude: number; longitude: number; accuracy?: number }): Promise<void>;
     setOffline(offline: boolean): Promise<void>;
+    setHTTPCredentials(login: ContextOptions["httpCredentials"] | null): Promise<void>;
     setDefaultTimeout(ms: number): void;
     setDefaultNavigationTimeout(ms: number): void;
   }
-  export const browser: {
+  export type Device = Pick<
+    ContextOptions,
+    "viewport" | "userAgent" | "deviceScaleFactor" | "isMobile" | "hasTouch"
+  >;
+  export interface Browser {
     newPage(options?: ContextOptions): Promise<Page>;
     newContext(options?: ContextOptions): Promise<BrowserContext>;
     context(): BrowserContext | null;
     closeContext(): Promise<void>;
+    /** Closes its pages; a browser that you connected to keeps running. */
+    close(): Promise<void>;
     isConnected(): boolean;
     version(): string;
     userAgent(): string;
+  }
+  export const browser: Browser;
+  export const chromium: {
+    /** Use a browser that runs elsewhere: `ws://host:9222/devtools/browser/...`. */
+    connectOverCDP(address: string): Promise<Browser>;
   };
+  /** Settings of phones and tablets for `newContext()`, by name. */
+  export const devices: Record<string, Device>;
   export const networkProfiles: Record<"No Throttling" | "Slow 3G" | "Fast 3G", NetworkProfile>;
 }

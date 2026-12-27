@@ -77,7 +77,9 @@ than its `max_version` (so no version remains) is rejected at startup.
 - `compression: true` sends `Accept-Encoding: gzip, deflate, br` and
   transparently decompresses. `data_received` counts wire (compressed) bytes.
 - `proxy: http://host:3128` routes plaintext requests via absolute-form and
-  HTTPS via `CONNECT`.
+  HTTPS via `CONNECT`. The address may start with `https://` and have a login. Behind a proxy,
+  `block_hosts` still applies; `block_ips` checks the addresses that this machine sees, which
+  can differ from the proxy's.
 
 ## Cookies
 

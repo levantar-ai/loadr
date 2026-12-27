@@ -5,6 +5,10 @@ loadr <COMMAND>
 
 Commands:
   run          Run a test (standalone, or submit to a controller)
+  new          Write a first test to start from
+  archive      Pack a test and all the files it needs into one file, to run anywhere
+  deps         List the files and modules that a test needs
+  inspect      Print a script's options, or a YAML test with its defaults, as JSON
   validate     Validate test files and print diagnostics
   convert      Convert tests of other tools, HAR and access-log files to loadr YAML
   controller   Run the distributed-mode controller
@@ -29,7 +33,7 @@ loadr run -e BASE_URL=http://localhost shop.js   # set a variable for this run (
 loadr run --vus 50 --duration 2m test.yaml  # override single-scenario load
 loadr run --ui test.yaml                    # serve the live web UI during the run
 loadr run --summary-export out.json test.yaml
-loadr run --output json=samples.jsonl test.yaml   # ad-hoc output (repeatable)
+loadr run -o json=samples.jsonl test.yaml   # ad-hoc output (repeatable)
 loadr run --quiet test.yaml                 # summary only, no live progress
 loadr run --controller host:6464 test.yaml  # submit via the controller's API port
 ```
@@ -40,6 +44,57 @@ loadr run --controller host:6464 test.yaml  # submit via the controller's API po
 | 1 | error (invalid test, I/O, ...) |
 | 99 | run finished but thresholds failed |
 | 130 | interrupted (Ctrl-C twice; first Ctrl-C stops gracefully) |
+
+### Changing a test from the command line
+
+These work for scripts and YAML tests, win over what the test says, and most can also be
+set as `LOADR_...` in the environment (`loadr run --help` lists them all):
+
+| Flags | For |
+|---|---|
+| `-u`, `-d`, `-i`, `-s 1m:50` or `--once`, `--scenario NAME` | the load |
+| `--execution-segment 1/4:1/2` | a part of the load, with the others on other machines |
+| `--rps`, `--batch`, `--max-redirects`, `--user-agent`, `--insecure-skip-tls-verify`, ... | HTTP |
+| `--block-host`, `--block-ip`, `--dns`, `--local-ips` | the network |
+| `--no-setup`, `--no-teardown`, `--no-thresholds` | leaving out parts |
+| `--tag`, `--system-tags`, `--summary-mode`, `--summary-trend-stats`, `--summary-time-unit` | results |
+| `--http-debug[=full]`, `--log-output file=run.log`, `--log-format json`, `--console-output` | logs |
+| `-p`, `-l` | wait for a click on Resume in the web UI; keep it open after the test |
+
+`-c options.json` reads a script's options from a file; those in the script win.
+
+### Secrets
+
+```bash
+loadr run --secrets keys.env shop.js                             # NAME=VALUE lines
+loadr run --secrets 'https://vault.example.com/v1/{name}' shop.js    # ask a web service
+loadr run --secrets vault.json shop.js                           # ... that needs more
+loadr run --secrets prod:keys.env shop.js                        # secrets.source('prod')
+```
+
+```json
+{
+  "url": "https://vault.example.com/v1/{name}",
+  "headers": { "X-Vault-Token": "${env.VAULT_TOKEN}" },
+  "path": "data.value"
+}
+```
+
+`path` finds the secret in a JSON answer; `method`, `timeout` and `retries` are optional. The
+service must use https unless it runs on this machine, and is asked once for each name.
+`--secret NAME=VALUE` is for trying things out: other users can see it in the process list.
+Scripts read secrets with `secrets.get('NAME')` from `loadr/secrets`, and loadr hides them in
+logs, traces and reports.
+
+### Traces
+
+```bash
+loadr run --traces-output otlp=https://collector.example.com:4318,proto=http,header.x-key=abc shop.js
+```
+
+sends a span for the run, each scenario, user and iteration to an OpenTelemetry collector,
+with the reason of those that failed. The default is gRPC to `127.0.0.1:4317`. It does not work
+with `--controller`.
 
 ### Selecting scenarios by tag
 
@@ -82,6 +137,23 @@ loadr run --exclude-tags smoke test.yaml         # everything except smoke
 
 After filtering, loadr prints how many of the original scenarios remain
 (unless `--quiet`).
+
+## `loadr new`, `archive`, `deps` and `inspect`
+
+```bash
+loadr new                                   # script.js
+loadr new checkout.yaml                     # a YAML test
+loadr new --template browser shop.js        # or minimal, protocol, or a file of your own
+
+loadr archive shop.js -O shop.tar           # with its options, -e variables and files
+loadr run shop.tar                          # on any machine; flags still win
+loadr deps shop.js                          # what it needs
+loadr inspect shop.js                       # its options, with passwords and tokens hidden
+```
+
+Files that the script opens before its first iteration are packed. So are the values of `-e`
+and the keys in `tlsAuth`, so share an archive with that in mind; loadr names them when it writes
+one. Secret files are not packed, and packages linked by pnpm do not work.
 
 ## `loadr validate`
 

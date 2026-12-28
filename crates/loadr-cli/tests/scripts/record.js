@@ -2,11 +2,20 @@
 // keyboard events, on the pages that `script_protocols.rs` serves.
 import { browser, recorder } from 'loadr/browser';
 
+// People wait for a page before they go on, and so for the recorder.
+const until = async (holds) => {
+  for (let i = 0; !holds(); i++) {
+    if (i > 200) throw new Error(`not recorded: ${holds}\n${all()}`);
+    await sleep(50);
+  }
+};
+let all;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export default async function () {
   const context = await browser.newContext({ viewport: { width: 900, height: 700 } });
   let script;
+  all = () => script;
   recorder(context, (all) => (script = all));
   const page = await context.newPage();
   const type = async (locator, text) => {
@@ -31,15 +40,15 @@ export default async function () {
   const popup = context.waitForEvent('page');
   await page.getByRole('link', { name: 'Popup' }).click();
   await (await popup).getByRole('button', { name: 'Inside' }).click();
-  await sleep(300);
+  await until(() => /Inside/.test(script));
   await (await popup).close();
   await Promise.all([page.waitForNavigation(), page.getByRole('button', { name: 'Send' }).click()]);
-  await sleep(300);
+  await until(() => /waitForNavigation/.test(script));
   await page.goBack();
-  await sleep(300);
+  await until(() => /goBack/.test(script));
   await page.getByLabel('User name').click();
   await Promise.all([page.waitForNavigation(), page.keyboard.press('Enter')]);
-  await sleep(300);
+  await until(() => script.split('waitForNavigation').length === 3);
   await context.close();
   console.log(JSON.stringify(script));
 }

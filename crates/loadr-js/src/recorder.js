@@ -265,9 +265,29 @@ module.exports = (context, say) => {
     };
     let at;
     const visited = [];
-    const onMove = async () => {
-      const { currentIndex, entries } = await page.send("Page.getNavigationHistory");
-      const { id, url, userTypedURL, transitionType } = entries[currentIndex];
+    // Nothing if it fails, as it may while the page changes.
+    const entry = async () => {
+      const found = await page.send("Page.getNavigationHistory").catch(() => {});
+      return found && { ...found.entries[found.currentIndex], entries: found.entries };
+    };
+    const plain = (url) => url?.split("#")[0];
+    let shown;
+    const onMove = async (address, document, asked) => {
+      let now = await asked;
+      // Pages also change their own address, often and in the same entry.
+      const same = document === shown;
+      shown = document;
+      const fits = () =>
+        now &&
+        plain(now.url) === plain(address) &&
+        (same || now.id !== at || now.transitionType === "reload");
+      // Chrome tells of a page a moment before it is in its history.
+      for (let i = 0; i < 20 && !fits(); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        now = await entry();
+      }
+      if (!now) return;
+      const { id, url, userTypedURL, transitionType, entries } = now;
       const [before, known] = [visited.indexOf(at), visited.indexOf(id)];
       visited.splice(0, Infinity, ...entries.map((entry) => entry.id));
       const again = id === at;
@@ -292,7 +312,13 @@ module.exports = (context, say) => {
       const { steps: found, ...step } = JSON.parse(payload);
       next(async () => onAction(name, await chainOf(frame, found ?? []), step));
     });
-    page.on("framenavigated", (frame) => frame.parent || next(onMove));
+    page.on("framenavigated", (frame) => {
+      if (frame.parent) return;
+      // Asked for now: when it is its turn, the page may be somewhere else already.
+      const asked = entry();
+      const [address, document] = [frame.url(), frame.document];
+      next(() => onMove(address, document, asked));
+    });
     page.on("close", () => {
       if (context.pages().length) add({ page: name, code: `${name}.close()` });
     });

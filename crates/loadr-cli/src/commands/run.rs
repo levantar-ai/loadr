@@ -172,6 +172,9 @@ pub struct RunArgs {
         conflicts_with_all = ["controller", "profile"]
     )]
     pub inspect: Option<std::net::SocketAddr>,
+    /// End the run when stdin closes: whoever started it is gone.
+    #[arg(long, hide = true)]
+    pub stop_with_stdin: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -630,6 +633,16 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
                     std::process::exit(130);
                 }
             }
+        });
+    }
+
+    if args.stop_with_stdin {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            handle.stop("not wanted any more");
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            std::process::exit(130);
         });
     }
 

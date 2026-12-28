@@ -7,6 +7,7 @@ pub mod download;
 pub mod explain;
 pub mod gen;
 pub mod history;
+pub mod mcp;
 pub mod new;
 pub mod payload;
 pub mod plugin;

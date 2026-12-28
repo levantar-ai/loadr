@@ -91,6 +91,8 @@ enum Command {
     Explain(commands::explain::ExplainArgs),
     /// Generate a scenario from a natural-language description (LLM)
     Scenario(commands::scenario::ScenarioArgs),
+    /// Let AI agents check and run tests, over the Model Context Protocol
+    Mcp(commands::mcp::McpArgs),
     /// Durable run history + statistical regression detection
     #[command(subcommand)]
     History(commands::history::HistoryCommand),
@@ -214,6 +216,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         Command::Gen(args) => commands::gen::execute(args),
         Command::Explain(args) => commands::explain::execute(args),
         Command::Scenario(args) => commands::scenario::execute(args),
+        Command::Mcp(args) => commands::mcp::execute(args),
         Command::History(cmd) => commands::history::execute(cmd),
         Command::Controller(args) => commands::controller::execute(args),
         Command::Agent(args) => commands::agent::execute(args),
@@ -234,7 +237,7 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         Command::Version => {
             println!("loadr {}", env!("CARGO_PKG_VERSION"));
             println!(
-                "  protocols: http/1.1, http/2, websocket, sse, grpc, graphql, tcp, udp, browser"
+                "  protocols: http/1.1, http/2, websocket, sse, grpc, graphql, tcp, udp, dns, ping, browser"
             );
             println!("  js engines: V8 (default), QuickJS");
             println!("  arch: {}", std::env::consts::ARCH);

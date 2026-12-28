@@ -8,6 +8,7 @@ WORKDIR /src
 # Pre-fetch dependencies for better layer caching.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY docs/src ./docs/src
 COPY plugins ./plugins
 COPY testsupport ./testsupport
 RUN cargo fetch --locked

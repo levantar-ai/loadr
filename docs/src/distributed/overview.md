@@ -44,7 +44,8 @@ docker compose -f deploy/docker-compose.yml up --build
 
 Kubernetes manifests and a Helm chart live in
 `deploy/` —
-`helm install loadr deploy/helm/loadr --set agents.replicas=10`.
+`helm install loadr deploy/helm/loadr --set agents.replicas=10`. To run tests as
+objects of the cluster instead, use the [operator](kubernetes-operator.md).
 
 ## What gets partitioned
 

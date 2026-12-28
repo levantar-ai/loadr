@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod archive;
+pub mod chaos;
 pub mod compare;
 pub mod controller;
 pub mod convert;

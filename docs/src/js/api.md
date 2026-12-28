@@ -291,7 +291,7 @@ import { check } from 'loadr';
 import { request } from 'loadr/request';
 
 export const options = {
-  plugins: ['kafka', 'postgres'],          // or { name, path, config }
+  plugins: ['kafka', 'postgres'],          // or { name, config }
   thresholds: { kafka_req_duration: ['p(95)<100'] },
 };
 
@@ -319,7 +319,8 @@ export default function () {
   protocol reports besides, such as `rows`.
 - A failure is in `error`; only mistakes in the call throw.
 - Metrics are those of YAML tests, such as `kafka_reqs` and `kafka_req_duration`.
-- A plugin has to be installed (`loadr plugin install kafka`), on agents too.
+- A plugin has to be installed (`loadr plugin install kafka`), on agents too, or be in
+  the directory that `--plugins-dir` names. A script cannot name a file to load.
 
 ## WebSocket (V8)
 

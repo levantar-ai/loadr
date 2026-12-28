@@ -1,6 +1,6 @@
 # Multi-stage build: static-ish binary in a distroless image.
 # Build from the repository root:
-#   docker build -f deploy/Dockerfile -t loadr/loadr:latest .
+#   docker build -f deploy/Dockerfile -t ghcr.io/levantar-ai/loadr:latest .
 
 FROM rust:1-bookworm AS builder
 WORKDIR /src

@@ -1842,9 +1842,10 @@ class Page {
       });
     },
     "Runtime.executionContextCreated": ({ context: { id, auxData } }) => {
-      if (!auxData?.isDefault) return;
+      if (!auxData?.frameId) return;
       const frame = this.#frame(auxData.frameId);
       this.#contexts.set(id, frame);
+      if (!auxData.isDefault) return;
       frame.setContext(id);
       frame.contextId = id;
     },

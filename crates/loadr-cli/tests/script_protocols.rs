@@ -55,8 +55,8 @@ async fn grpc_script_with_files_and_with_reflection() {
     passes(script, dir.path(), &["-e", &address, "-e", "REFLECT=1"]);
 }
 
-/// Build the example plugin; tests of the plugin crate do the same.
-fn echo_plugin() -> std::path::PathBuf {
+/// Build the example plugin, as tests of the plugin crate do, and install it into `dir`.
+fn install_echo_plugin(dir: &Path) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let built = Command::new(env!("CARGO"))
         .args(["build", "-p", "loadr-plugin-example-native-protocol"])
@@ -64,7 +64,16 @@ fn echo_plugin() -> std::path::PathBuf {
         .status();
     assert!(built.expect("run cargo").success());
     let (before, after) = (std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
-    Path::new(env!("CARGO_BIN_EXE_loadr")).with_file_name(format!("{before}native_protocol{after}"))
+    let library = format!("{before}native_protocol{after}");
+    let built = Path::new(env!("CARGO_BIN_EXE_loadr")).with_file_name(&library);
+    let dir = dir.join("echo-proto");
+    std::fs::create_dir_all(&dir).expect("create");
+    std::fs::copy(built, dir.join(&library)).expect("copy");
+    let about = std::fs::read_to_string(root.join("plugins/examples/native-protocol/plugin.toml"));
+    let about = about
+        .expect("read")
+        .replace("libnative_protocol.so", &library);
+    std::fs::write(dir.join("plugin.toml"), about).expect("write");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -72,13 +81,21 @@ async fn any_protocol_from_a_script() {
     let tcp = loadr_testserver::TcpEchoServer::spawn().await.expect("tcp");
     let dns = loadr_testserver::DnsTestServer::spawn().await.expect("dns");
     let dir = tempfile::tempdir().expect("tmp");
-    let args = [
-        format!("PLUGIN={}", echo_plugin().display()),
-        format!("TCP={}", tcp.addr),
-        format!("DNS={}", dns.addr),
-    ];
-    let args: Vec<_> = args.iter().flat_map(|arg| ["-e", arg]).collect();
+    install_echo_plugin(&dir.path().join("plugins"));
+    let (tcp, dns) = (format!("TCP={}", tcp.addr), format!("DNS={}", dns.addr));
+    let args = ["--plugins-dir=plugins", "-e", &tcp, "-e", &dns];
     passes(include_str!("scripts/request.js"), dir.path(), &args);
+}
+
+/// Scripts cannot reach this machine; a plugin of their own could.
+#[test]
+fn a_script_does_not_choose_native_code() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let script = "export const options = { plugins: [{ name: 'x', path: './x.so' }] };
+        export default function () {}";
+    let (code, output) = run(script, dir.path(), &[]);
+    assert_eq!(code, Some(104), "{output}");
+    assert!(output.contains("--plugins-dir"), "{output}");
 }
 
 #[test]
@@ -826,6 +843,7 @@ mod browser {
         const SHOP: &str = r#"<title>Shop</title><form action=/done>
             <label>User name <input name=user></label>
             <label>Password <input type=password name=pw></label>
+            <button type=button onclick="pw.type='text'">Show</button>
             <select name=size aria-label=Size><option value=s>Small<option value=l>Large</select>
             <label><input type=checkbox name=ok> I agree</label>
             <label><input type=checkbox name=fancy style="position:absolute;width:0;height:0;
@@ -837,6 +855,9 @@ mod browser {
             <p ondblclick="hit('twice')">Twice</p><div id=host></div>
             <iframe src=/frame title=Pay></iframe><a href=/popup target=_blank>Popup</a>
             <script>const hit = (what) => fetch('/hit?' + what);
+              const [pw] = document.getElementsByName('pw');
+              // What a page could try to get into the script.
+              window.__loadr_step?.(JSON.stringify({ action: 'press', value: 'forged', steps: [] }));
               host.attachShadow({ mode: 'open' }).innerHTML = '<button>Shadow</button>';
               host.shadowRoot.firstChild.onclick = () => hit('shadow');</script>"#;
         let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -886,7 +907,9 @@ mod browser {
         let start = last.find('"').expect("a text");
         let mut values = serde_json::Deserializer::from_str(&last[start..]).into_iter::<String>();
         let script = values.next().expect("a value").expect("a script");
-        assert!(!script.contains("t0psecret"), "{script}");
+        for never in ["t0psecret", "cret", "forged"] {
+            assert!(!script.contains(never), "{script}");
+        }
         for line in [
             r#"await page.getByRole("textbox", { name: "User name", exact: true }).fill("ada \"x\"");"#,
             r#"await page.getByLabel("Password", { exact: true }).fill(__ENV.PASSWORD);"#,
@@ -1164,4 +1187,35 @@ fn errors_of_scripts_do_not_show_secrets() {
         let written = written.map(|file| std::fs::read_to_string(file).unwrap_or_default());
         assert!(!(text + &written.concat()).contains("hunter2"), "{place}");
     }
+}
+
+/// Thresholds also see what setup() sends: they end a test that still waits to be resumed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_threshold_ends_a_test_that_is_held() {
+    use tokio::io::AsyncBufReadExt as _;
+    let dir = tempfile::tempdir().expect("tmp");
+    let script = "import http from 'loadr/http';
+        export const options = { thresholds: {
+            http_req_failed: [{ threshold: 'rate<0.1', abortOnFail: true }],
+        } };
+        export const setup = () => { http.get('http://127.0.0.1:1/'); };
+        export default () => {};";
+    std::fs::write(dir.path().join("test.js"), script).expect("write script");
+    let mut loadr = tokio::process::Command::new(env!("CARGO_BIN_EXE_loadr"));
+    loadr.current_dir(dir.path()).kill_on_drop(true);
+    loadr.args(["run", "--paused", "--ui-bind", "127.0.0.1:0", "test.js"]);
+    let mut loadr = loadr.stdout(std::process::Stdio::piped()).spawn();
+    let stdout = loadr.as_mut().expect("run loadr").stdout.take();
+    // It goes on serving its results, so the summary is the sign.
+    let mut lines = tokio::io::BufReader::new(stdout.expect("stdout")).lines();
+    let ends = async {
+        while let Some(line) = lines.next_line().await.expect("text") {
+            if line.contains("run aborted: threshold crossed") {
+                return true;
+            }
+        }
+        false
+    };
+    let limit = std::time::Duration::from_secs(30);
+    assert!(tokio::time::timeout(limit, ends).await.expect("it ends"));
 }

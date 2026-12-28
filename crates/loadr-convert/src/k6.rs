@@ -267,6 +267,10 @@ impl K6Converter {
                     }
                 }
                 _ if value.is_null() || value == false => {}
+                "chaos" => match serde_json::from_value(value.clone()) {
+                    Ok(chaos) => self.plan.chaos = chaos,
+                    Err(e) => self.warn("options.chaos", e.to_string()),
+                },
                 "plugins" => {
                     let one = |plugin: &serde_json::Value| match plugin.as_str() {
                         Some(name) => serde_json::json!({ "name": name }),

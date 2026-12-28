@@ -13,6 +13,10 @@ Commands:
   convert      Convert tests of other tools, HAR and access-log files to loadr YAML
   controller   Run the distributed-mode controller
   agent        Run a load-generating agent
+  chaos        Make services and pods on Kubernetes fail for a while
+  operator     Run tests that are created as objects in Kubernetes
+  record       Record a session as a test, by proxy or in a browser
+  mcp          Let AI agents check and run tests
   plugin       List, install, enable, disable and inspect plugins
   report       Render an HTML report from a summary JSON file
   schema       Print the JSON Schema for test definitions

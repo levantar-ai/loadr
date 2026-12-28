@@ -105,7 +105,7 @@ await Promise.all([
 - Elements are found by what people see: test ids first, then role and name, label,
   placeholder, text. Only if nothing of that fits, by their place in the page.
 - **Passwords are not recorded.** Run the script with `-e PASSWORD=...`.
-- Files that you upload have to be next to the script.
+- Files that you upload have to be in a directory `uploads` next to the script.
 - Frames, further windows, shadow DOM, back and forward are followed.
 - Not recorded: hovering, drag and drop, right clicks, scrolling, and dialogs, which are
   dismissed. Add those by hand.

@@ -207,6 +207,9 @@ pub fn validate(plan: &TestPlan, source: Option<&str>, opts: &ValidateOptions) -
         ctx.check_steps(&base, "flow", &scenario.flow, &mut declared);
     }
 
+    for (i, step) in plan.chaos.iter().enumerate() {
+        ctx.check_chaos(&format!("chaos[{i}]"), step);
+    }
     if let Some(tt) = &plan.defaults.think_time {
         ctx.check_think_time("defaults.think_time".to_string(), tt);
     }
@@ -455,6 +458,23 @@ impl Ctx<'_> {
                     "`jitter` must be greater than zero",
                 );
             }
+        }
+    }
+
+    fn check_chaos(&mut self, path: &str, step: &ChaosStep) {
+        let problem = match (&step.service, &step.kill_pods) {
+            (Some(_), None) if step.lasts.is_none_or(|lasts| lasts.is_zero()) => {
+                Some("`for` is missing: how long the faults last")
+            }
+            (Some(_), None) => step.faults.clone().unwrap_or_default().problem(),
+            (None, Some(_)) if step.faults.is_some() || step.lasts.is_some() => {
+                Some("`faults` and `for` are for a `service`")
+            }
+            (None, Some(kill)) => kill.problem(),
+            _ => Some("needs either `service` or `kill_pods`"),
+        };
+        if let Some(problem) = problem {
+            self.error(path, problem);
         }
     }
 

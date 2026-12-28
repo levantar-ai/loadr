@@ -14,6 +14,7 @@ path = "src/main.rs"
 loadr-config = { workspace = true }
 loadr-core = { workspace = true }
 loadr-payload = { workspace = true }
+loadr-kube = { workspace = true }
 loadr-record = { workspace = true }
 loadr-gen = { workspace = true }
 loadr-history = { workspace = true }

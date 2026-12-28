@@ -17,7 +17,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: agent
-          image: loadr/loadr:latest
+          image: ghcr.io/levantar-ai/loadr:latest
           args:
             - agent
             - --join=loadr-controller:7625

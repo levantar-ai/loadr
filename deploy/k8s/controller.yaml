@@ -20,7 +20,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: controller
-          image: loadr/loadr:latest
+          image: ghcr.io/levantar-ai/loadr:latest
           args:
             - controller
             - --bind=0.0.0.0:7625

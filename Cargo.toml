@@ -10,6 +10,7 @@ members = [
     "crates/loadr-agent",
     "crates/loadr-convert",
     "crates/loadr-payload",
+    "crates/loadr-kube",
     "crates/loadr-record",
     "crates/loadr-gen",
     "crates/loadr-history",
@@ -72,6 +73,7 @@ loadr-plugin-api = { path = "crates/loadr-plugin-api", version = "1.0.0" }
 loadr-agent = { path = "crates/loadr-agent", version = "1.0.0" }
 loadr-convert = { path = "crates/loadr-convert", version = "1.0.0" }
 loadr-payload = { path = "crates/loadr-payload", version = "1.0.0" }
+loadr-kube = { path = "crates/loadr-kube", version = "1.0.0" }
 loadr-record = { path = "crates/loadr-record", version = "1.0.0" }
 loadr-gen = { path = "crates/loadr-gen", version = "1.0.0" }
 loadr-history = { path = "crates/loadr-history", version = "1.0.0" }

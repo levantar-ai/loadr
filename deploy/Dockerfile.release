@@ -1,0 +1,13 @@
+# The image of a release, from its binaries (`amd64/loadr`, `arm64/loadr`); see release.yml.
+# Debian 13, as they are built with a newer C library than Debian 12 has.
+FROM gcr.io/distroless/cc-debian13:nonroot
+LABEL org.opencontainers.image.title="loadr" \
+      org.opencontainers.image.description="Modern load testing platform in one Rust binary" \
+      org.opencontainers.image.source="https://github.com/levantar-ai/loadr" \
+      org.opencontainers.image.licenses="Elastic-2.0"
+ARG TARGETARCH
+COPY ${TARGETARCH}/loadr /usr/local/bin/loadr
+EXPOSE 6464 7625 9091
+USER nonroot
+ENTRYPOINT ["/usr/local/bin/loadr"]
+CMD ["--help"]

@@ -46,6 +46,7 @@
 - [Overview](distributed/overview.md)
 - [Controller & agents](distributed/controller-agents.md)
 - [Metric aggregation](distributed/metrics-merging.md)
+- [Kubernetes operator](distributed/kubernetes-operator.md)
 
 # Web UI
 

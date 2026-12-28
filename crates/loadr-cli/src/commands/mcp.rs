@@ -211,34 +211,40 @@ fn tools() -> Value {
         "additionalProperties": { "type": "string" },
         "description": "Variables for the test: `${env.NAME}` in YAML, `__ENV.NAME` in scripts",
     });
-    let tool =
-        |name: &str, title: &str, says: &str, properties: Value, needs: &str, reads: bool| {
-            json!({
-                "name": name,
-                "title": title,
-                "description": says,
-                "inputSchema": {
-                    "type": "object",
-                    "properties": properties,
-                    "required": [needs],
-                    "additionalProperties": false,
-                },
-                // A run sends whatever the test says, to wherever it says.
-                "annotations": {
-                    "readOnlyHint": reads,
-                    "destructiveHint": !reads,
-                    "openWorldHint": !reads,
-                },
-            })
-        };
+    // What it does at worst: a script can load modules from anywhere even when it is only
+    // checked, and a run sends whatever the test says to wherever it says.
+    enum Does {
+        Reads,
+        RunsCode,
+        SendsLoad,
+    }
+    let tool = |name: &str, title: &str, says: &str, properties: Value, needs: &str, does: Does| {
+        json!({
+            "name": name,
+            "title": title,
+            "description": says,
+            "inputSchema": {
+                "type": "object",
+                "properties": properties,
+                "required": [needs],
+                "additionalProperties": false,
+            },
+            "annotations": {
+                "readOnlyHint": matches!(does, Does::Reads),
+                "destructiveHint": matches!(does, Does::SendsLoad),
+                "openWorldHint": !matches!(does, Does::Reads),
+            },
+        })
+    };
     json!([
         tool(
             "validate_test",
             "Check a load test",
-            "Check a loadr test without running it. Says what is wrong, and where.",
+            "Check a loadr test without putting load on anything. Says what is wrong, and \
+             where. Of a script this runs the code outside of its functions, imports included.",
             json!({ "file": file }),
             "file",
-            true,
+            Does::RunsCode,
         ),
         tool(
             "run_test",
@@ -255,7 +261,7 @@ fn tools() -> Value {
                 "env": env,
             }),
             "file",
-            false,
+            Does::SendsLoad,
         ),
         tool(
             "search_docs",
@@ -264,7 +270,7 @@ fn tools() -> Value {
              The docs are those of the installed version.",
             json!({ "query": { "type": "string" } }),
             "query",
-            true,
+            Does::Reads,
         ),
         tool(
             "read_docs",
@@ -272,7 +278,7 @@ fn tools() -> Value {
             "Return one page. `js/loadr.d.ts` has the types of everything in scripts.",
             json!({ "page": { "type": "string", "description": "Such as \"yaml/overview.md\"" } }),
             "page",
-            true,
+            Does::Reads,
         ),
     ])
 }
@@ -336,7 +342,7 @@ impl Call {
             "run_test" => {
                 let mut command = self.command("run", dir)?;
                 // It ends by itself, and in order, when nobody waits for it any more.
-                command.arg("--stop-with-stdin");
+                command.args(["--stop-with-stdin", "--only-installed-plugins"]);
                 self.load(&mut command)?;
                 let (code, text) = finish(command).await?;
                 let says = match code {
@@ -397,7 +403,8 @@ impl Call {
             let value = value
                 .as_str()
                 .map_or_else(|| value.to_string(), str::to_string);
-            command.arg(format!("--env={name}={value}"));
+            // Not `--env`, which could name the program that is started as Chrome.
+            command.arg(format!("--test-env={name}={value}"));
         }
         Ok(())
     }

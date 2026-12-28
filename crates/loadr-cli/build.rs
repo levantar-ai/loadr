@@ -18,7 +18,10 @@ fn main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/src");
     println!("cargo::rerun-if-changed={}", root.display());
     let mut found = Vec::new();
-    pages(&root, &mut found);
+    // Not in the crate as it is on crates.io.
+    if root.is_dir() {
+        pages(&root, &mut found);
+    }
     found.sort();
     let mut code = String::from("&[\n");
     for path in &found {

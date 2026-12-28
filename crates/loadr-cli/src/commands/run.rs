@@ -39,9 +39,12 @@ pub struct TestArgs {
     /// What an archive says besides its files.
     #[arg(skip)]
     pub archived: Layers,
-    /// Variables that an archive sets.
+    /// Variables that only the test sees.
     #[arg(skip)]
     pub given: Vec<String>,
+    /// Like `-e KEY=VALUE`, but `CHROME`, `HTTP_PROXY` and the like do not change loadr
+    #[arg(long, hide = true, value_name = "KEY=VALUE", value_parser = script_test::variable)]
+    pub test_env: Vec<(String, String)>,
 }
 
 impl TestArgs {
@@ -49,9 +52,11 @@ impl TestArgs {
     pub fn prepare(&self) -> anyhow::Result<loadr_config::LoadOptions> {
         let mut opts = loadr_config::LoadOptions::new();
         opts.env = script_test::apply_env(&self.env)?;
+        loadr_core::script::give_env(self.test_env.iter().cloned());
         if self.no_system_env {
             let set = self.env.iter().filter_map(|entry| entry.split_once('='));
             let set = set.map(|(name, _)| name.to_string());
+            let set = set.chain(self.test_env.iter().map(|(name, _)| name.clone()));
             loadr_core::script::show_only_env(set.chain(self.given.iter().cloned()));
         }
         loadr_core::script::allow_reads(&self.allow_read).map_err(anyhow::Error::msg)?;
@@ -172,9 +177,17 @@ pub struct RunArgs {
         conflicts_with_all = ["controller", "profile"]
     )]
     pub inspect: Option<std::net::SocketAddr>,
+    #[command(flatten)]
+    pub chaos: super::chaos::PlannedArgs,
+    /// Start once this many agents have joined the --controller; gives up after 5 minutes
+    #[arg(long, value_name = "N", requires = "controller")]
+    pub wait_agents: Option<usize>,
     /// End the run when stdin closes: whoever started it is gone.
     #[arg(long, hide = true)]
     pub stop_with_stdin: bool,
+    /// Refuse tests that load a plugin from a path of their own
+    #[arg(long, hide = true)]
+    pub only_installed_plugins: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -582,6 +595,17 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         }
         (None, None) => None,
     };
+    if args.only_installed_plugins {
+        let own = plan.plugins.iter().find(|plugin| plugin.path.is_some());
+        if let Some(plugin) = own {
+            let e = anyhow::anyhow!(
+                "the plugin `{}` has a `path`: only installed plugins can be used here",
+                plugin.name
+            );
+            return Err(because(Cause::Config)(e));
+        }
+    }
+    let chaos = planned_chaos(&args, &plan).await?;
     let (engine, mut services) = build_engine(
         plan,
         loaded.base_dir.clone(),
@@ -592,6 +616,7 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         how,
     )?;
     let handle = engine.handle();
+    let has_chaos = chaos.is_some();
 
     // Optional live web UI for this run.
     let mut ui_handle = None;
@@ -630,6 +655,10 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
                 handle.stop("interrupted by user");
                 if asked_to_stop().await {
                     handle.kill("interrupted twice");
+                    // Not before the cluster is as it was, unless they insist.
+                    if has_chaos {
+                        asked_to_stop().await;
+                    }
                     std::process::exit(130);
                 }
             }
@@ -655,7 +684,20 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
     // `type: system` observe sources sample local /proc live — start them now.
     let system_samplers = loadr_outputs::observe::start_samplers(&observe_cfg);
 
-    let mut result = engine.run().await?;
+    let chaos = chaos.map(|chaos| {
+        let handle = handle.clone();
+        chaos.start(async move {
+            while handle.status() == loadr_core::RunStatus::Pending {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+    });
+    let result = engine.run().await;
+    let chaos_failed = match chaos {
+        Some(chaos) => super::chaos::report(&chaos.finish().await)?,
+        None => 0,
+    };
+    let mut result = result?;
 
     if let Some(p) = progress {
         p.abort();
@@ -747,11 +789,23 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         service.stop();
     }
 
-    Ok(result.summary.exit_code())
+    Ok(match result.summary.exit_code() {
+        // It has passed something else than it says.
+        0 => chaos_failed,
+        code => code,
+    })
+}
+
+async fn planned_chaos(
+    args: &RunArgs,
+    plan: &loadr_config::TestPlan,
+) -> anyhow::Result<Option<super::chaos::Planned>> {
+    let planned = super::chaos::Planned::new(&plan.chaos, &args.chaos).await;
+    planned.map_err(because(Cause::Config))
 }
 
 /// Wait for Ctrl-C or, where there is one, the signal that containers are stopped with.
-async fn asked_to_stop() -> bool {
+pub async fn asked_to_stop() -> bool {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -870,6 +924,10 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
         "env": load_opts.env,
         "files": files,
     });
+    let chaos = planned_chaos(args, &plan).await?;
+    if let Some(count) = args.wait_agents {
+        wait_for_agents(&client, &base, count).await?;
+    }
     let resp = crate::commands::controller::http_json(
         &client,
         http::Method::POST,
@@ -884,11 +942,56 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
         .to_string();
     eprintln!("{} submitted run {run_id} to {base}", "→".cyan());
 
-    // Poll until finished.
+    let running = tokio_util::sync::CancellationToken::new();
+    let Some(chaos) = chaos else {
+        return follow(args, &client, &base, &run_id, &running).await;
+    };
+    let chaos = chaos.start(running.clone().cancelled_owned());
+    let result = tokio::select! {
+        result = follow(args, &client, &base, &run_id, &running) => result,
+        _ = asked_to_stop() => Err(anyhow::anyhow!("interrupted; the run {run_id} goes on")),
+    };
+    let chaos_failed = super::chaos::report(&chaos.finish().await)?;
+    result.map(|code| if code == 0 { chaos_failed } else { code })
+}
+
+async fn wait_for_agents(
+    client: &loadr_outputs::HttpClient,
+    base: &str,
+    count: usize,
+) -> anyhow::Result<()> {
+    eprintln!("{} waiting for {count} agent(s)", "→".cyan());
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(300);
+    loop {
+        let url = format!("{base}/api/agents");
+        let agents = super::controller::http_json(client, http::Method::GET, &url, None).await;
+        let joined = agents
+            .as_ref()
+            .map_or(0, |all| all.as_array().map_or(0, Vec::len));
+        if joined >= count {
+            return Ok(());
+        }
+        if std::time::Instant::now() > end {
+            // Says so if it is the controller that is missing.
+            agents?;
+            anyhow::bail!("only {joined} of {count} agents have joined");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+/// Wait for the end of a run on agents. `running` is cancelled once it has begun.
+async fn follow(
+    args: &RunArgs,
+    client: &loadr_outputs::HttpClient,
+    base: &str,
+    run_id: &str,
+    running: &tokio_util::sync::CancellationToken,
+) -> anyhow::Result<i32> {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         let info = crate::commands::controller::http_json(
-            &client,
+            client,
             http::Method::GET,
             &format!("{base}/api/runs/{run_id}"),
             None,
@@ -898,10 +1001,13 @@ async fn submit_remote(args: &RunArgs, controller: &str) -> anyhow::Result<i32> 
             .as_str()
             .or_else(|| info["state"].as_str())
             .unwrap_or("unknown");
+        if state == "running" {
+            running.cancel();
+        }
         match state {
             "finished" | "aborted" | "failed" => {
                 let summary = crate::commands::controller::http_json(
-                    &client,
+                    client,
                     http::Method::GET,
                     &format!("{base}/api/runs/{run_id}/summary"),
                     None,

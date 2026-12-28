@@ -29,7 +29,7 @@ of requests below 300 ms. Try it against localhost:3000."*
 
 | Tool | What it does | Changes anything? |
 |---|---|---|
-| `validate_test` | Checks a YAML or script test and says what is wrong, and where | no |
+| `validate_test` | Checks a YAML or script test and says what is wrong, and where | no, but runs the script's code outside of functions, and loads its imports |
 | `run_test` | Runs it (`vus`, `duration`, `iterations` and `env` are optional) and returns the exit code and the summary | **sends real traffic** |
 | `search_docs` | Finds pages in these docs | no |
 | `read_docs` | Returns a page, or the types of the script modules | no |
@@ -41,7 +41,10 @@ The docs are part of the program: they fit the installed version and need no int
 - The agent starts load tests on your behalf. Keep your agent's question before `run_test`
   switched on, unless it only reaches test systems.
 - Only tests below the directory that it was started in can be checked and run. `--dir DIR`
-  sets another one. A test itself can still do all that `loadr run` lets it do.
+  sets another one. A test itself can still do all that `loadr run` lets it do, except for
+  loading plugins that are not installed. That includes reading the variables of the
+  environment and sending them somewhere: start `loadr mcp` without those that matter.
+- What the agent passes as `env` is for the test alone; it does not change how loadr works.
 - `loadr mcp` opens no port: it talks to the program that started it, and to no one else.
 - When the agent cancels a run or goes away, the run stops.
 - Do not give an agent passwords for `env`: it sees what it passes on. Put them in the

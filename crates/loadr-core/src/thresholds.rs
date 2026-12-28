@@ -64,11 +64,17 @@ pub fn count_nothing_as_zero(thresholds: &mut [CompiledThreshold], plan: &loadr_
         let name = threshold.selector.metric.as_str();
         let own = plan.metrics.get(name).map(|own| own.kind.into());
         let mut builtin = crate::metrics::BUILTIN_METRIC_DEFS.iter();
-        threshold.empty = own.or_else(|| {
-            builtin
-                .find(|(known, ..)| *known == name)
-                .map(|known| known.1)
+        let builtin = builtin.find(|(known, ..)| *known == name);
+        // Those of plugins are not known before a request.
+        let plugins = plan.plugins.iter().find_map(|plugin| {
+            let family = loadr_config::metric_family(&plugin.name);
+            match name.strip_prefix(&family)? {
+                "_req_duration" => Some(MetricKind::Trend),
+                "_reqs" | "_docs" | "_rows" | "_msgs" => Some(MetricKind::Counter),
+                _ => None,
+            }
         });
+        threshold.empty = own.or(builtin.map(|known| known.1)).or(plugins);
     }
 }
 

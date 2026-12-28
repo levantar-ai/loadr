@@ -1380,12 +1380,11 @@ const request = (url, options = {}) => {
     if (!requestOptions.includes(name)) throw new TypeError(`request(): there is no option "${name}"`);
   }
   const { method = "GET", headers, body, timeout, tags, protocol, plugin, sql, socket } = options;
-  const pairs = textPairs(tags);
   const name = options.name ?? publicPart(String(url));
   const text = !defined(body) || typeof body === "string" || isBytes(body);
   return new ProtocolResponse(
     __loadr_request(
-      method, String(url), text ? body : JSON.stringify(body), textPairs(headers), pairs, name,
+      method, String(url), text ? body : JSON.stringify(body), textPairs(headers), tags ?? undefined, name,
       { timeout: milliseconds(timeout) }, protocol, plugin ?? sql, socket,
     ),
   );

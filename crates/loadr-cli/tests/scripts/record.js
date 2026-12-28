@@ -15,7 +15,9 @@ export default async function () {
   };
   await page.goto(__ENV.SITE);
   await type(page.getByLabel('User name'), 'ada "x"');
-  await type(page.getByLabel('Password'), 't0psecret');
+  await type(page.getByLabel('Password'), 't0pse');
+  await page.getByRole('button', { name: 'Show' }).click();
+  await type(page.getByLabel('Password'), 'cret');
   await page.getByLabel('Size').focus();
   await page.keyboard.press('ArrowDown');
   await page.getByLabel('I agree').check();

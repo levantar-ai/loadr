@@ -67,12 +67,25 @@ fn settings(
         Value::Object(options) => options.clone(),
         _ => anyhow::bail!("`options` must be an object"),
     };
+    // Scripts have no access to this machine, and native code would have all of it.
+    let plugins = own.get("plugins").and_then(Value::as_array);
+    anyhow::ensure!(
+        !plugins.is_some_and(|all| all.iter().any(|plugin| !plugin["path"].is_null())),
+        "options.plugins: a script cannot say where a plugin is. Install it, or give the \
+         directory that has it to `loadr run --plugins-dir`"
+    );
     let mut options = below;
     put_over(&mut options, own);
     put_over(&mut options, above);
     let (mut plan, warnings) = loadr_convert::plan_from_options(Some(&options));
     for warning in warnings {
         tracing::warn!("{}: {}", warning.element, warning.message);
+    }
+
+    // Without it the test would pass for the wrong reason.
+    if let Some(chaos) = options.get("chaos").filter(|_| plan.chaos.is_empty()) {
+        serde_json::from_value::<Vec<loadr_config::ChaosStep>>(chaos.clone())
+            .map_err(|e| anyhow::anyhow!("options.chaos: {e}"))?;
     }
 
     plan.name = path.file_stem().map(|s| s.to_string_lossy().into_owned());
@@ -134,6 +147,14 @@ pub fn apply_env(entries: &[String]) -> anyhow::Result<Option<String>> {
         }
     }
     Ok(block)
+}
+
+/// `KEY=VALUE`.
+pub fn variable(entry: &str) -> Result<(String, String), String> {
+    match entry.split_once('=') {
+        Some((name, value)) if !name.is_empty() => Ok((name.to_string(), value.to_string())),
+        _ => Err("expected KEY=VALUE".to_string()),
+    }
 }
 
 /// Write a file that `handleSummary()` returned. Source code is not a report:

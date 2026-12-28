@@ -96,6 +96,11 @@ enum Command {
     /// Durable run history + statistical regression detection
     #[command(subcommand)]
     History(commands::history::HistoryCommand),
+    /// Faults in services on Kubernetes, and a proxy that makes them anywhere
+    #[command(subcommand)]
+    Chaos(commands::chaos::ChaosCommand),
+    /// Run the tests that LoadTest resources in a Kubernetes cluster describe
+    Operator(commands::chaos::OperatorArgs),
     /// Run the distributed-mode controller
     Controller(commands::controller::ControllerArgs),
     /// Run a load-generating agent
@@ -205,6 +210,8 @@ fn run(cli: Cli) -> anyhow::Result<i32> {
         Command::Run(args) => commands::run::execute(*args, cli.quiet > 0),
         Command::New(args) => commands::new::execute(args),
         Command::Archive(args) => commands::archive::archive(*args),
+        Command::Chaos(command) => commands::chaos::execute(command),
+        Command::Operator(args) => commands::chaos::operator(args),
         Command::Deps(args) => commands::archive::deps(*args),
         Command::Inspect(args) => commands::archive::inspect(*args),
         Command::Validate(args) => commands::validate::execute(args),

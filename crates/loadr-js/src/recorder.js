@@ -64,12 +64,17 @@ const watch = (locate, { visible, toggles }) => {
   Object.defineProperty(globalThis, "__loadr_watched", { value: true });
   const say = (action, el, value) =>
     globalThis.__loadr_step?.(JSON.stringify({ action, value, steps: el && locate(el) }));
+  // Also after a click on "show password" has made another kind of field of it.
+  const secrets = new WeakSet();
+  const secret = "input[type=password], input[autocomplete*=password]";
   const on = (type, handle) =>
     addEventListener(
       type,
       (event) => {
         const [target] = event.composedPath();
-        if (event.isTrusted && target?.closest) handle(target, event);
+        if (!event.isTrusted || !target?.closest) return;
+        for (const el of target.getRootNode().querySelectorAll(secret)) secrets.add(el);
+        handle?.(target, event);
       },
       { capture: true }
     );
@@ -77,6 +82,7 @@ const watch = (locate, { visible, toggles }) => {
     [role=button], [role=link], [role=tab], [role=menuitem], [role=menuitemcheckbox],
     [role=menuitemradio], [role=option], [role=checkbox], [role=radio], [role=switch], [data-testid]`;
   let entered = -Infinity;
+  on("pointerdown");
   on("click", (target, event) => {
     const el = target.closest(active) ?? target;
     const labelled = target.closest("label")?.control;
@@ -91,7 +97,7 @@ const watch = (locate, { visible, toggles }) => {
   on("dblclick", (target) => say("dblclick", target.closest(active) ?? target));
   on("input", (target) => {
     if (toggles(target) || target.type === "file" || target.localName === "select") return;
-    if (target.type === "password") return say("password", target);
+    if (secrets.has(target)) return say("password", target);
     const el = target.closest("input, textarea, [contenteditable]");
     if (el) say("fill", el, el.isContentEditable ? el.innerText : el.value);
   });
@@ -122,6 +128,8 @@ const locating = `(el) => (${inPage("locate(el)")})((${pageLibrary})().parts)`;
 // ----- the script -----------------------------------------------------------------------
 // Everything from the page goes through this: it could say anything.
 const quote = (value) => JSON.stringify(value ?? "");
+// A directory of its own, or a page could name a file next to the script and get it.
+const upload = (name) => `./uploads/${String(name).replace(/[\\/:\0-\x1f]|^\.+/g, "_")}`;
 const exactly = ({ text }) => `${quote(text)}, { exact: true }`;
 const finders = {
   __proto__: null,
@@ -177,10 +185,10 @@ const codeOf = (steps, viewport) => {
     ...(files.size
       ? [
           "",
-          "// Put these files next to this script.",
+          "// Put these files into the directory `uploads`, next to this script.",
           "const files = {",
           ...[...files].map(
-            ([name, type]) => `  ${quote(name)}: { mimeType: ${quote(type)}, buffer: open(${quote(`./${name}`)}, 'b') },`
+            ([name, type]) => `  ${quote(name)}: { mimeType: ${quote(type)}, buffer: open(${quote(upload(name))}, 'b') },`
           ),
           "};",
           "const file = (name) => ({ name, ...files[name] });",
@@ -288,11 +296,16 @@ module.exports = (context, say) => {
     page.on("close", () => {
       if (context.pages().length) add({ page: name, code: `${name}.close()` });
     });
-    // Not one after the other: the page may be about to go somewhere.
+    // Not one after the other: the page may be about to go somewhere. In a world of its
+    // own, where the page's scripts cannot make up steps.
+    const world = "loadr recorder";
     const setup = [
-      page.send("Runtime.addBinding", { name: "__loadr_step" }),
-      page.addInitScript(watching),
-      page.evaluate(watching),
+      page.send("Runtime.addBinding", { name: "__loadr_step", executionContextName: world }),
+      page.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: watching,
+        worldName: world,
+        runImmediately: true,
+      }),
     ];
     for (const part of setup) next(() => part);
     next(async () => {

@@ -4,7 +4,7 @@ import { request } from 'loadr/request';
 
 export const options = {
   iterations: 1,
-  plugins: [{ name: 'echo-proto', path: __ENV.PLUGIN }],
+  plugins: ['echo-proto'],
   thresholds: {
     checks: ['rate==1'],
     'echo_proto_reqs{team:payments}': ['count==1'],
@@ -13,7 +13,8 @@ export const options = {
     'dns_req_duration{status:3}': ['max<5000'],
     ping_reqs: ['count==1'],
     tcp_reqs: ['count==1'],
-    'http_req_failed{proto:dns}': ['rate<0.5'],
+    // No such type, no such name, and no answer.
+    'http_req_failed{proto:dns}': ['rate==0.5'],
   },
 };
 

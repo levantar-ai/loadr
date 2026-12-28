@@ -12,7 +12,7 @@
 | `105` | stopped from outside | Ctrl-C, `SIGTERM`, the web UI or the controller; with a summary |
 | `107` | script error | the script does not load, or `setup()` or `teardown()` threw an error |
 | `108` | aborted by the test | `exec.test.abort()` or `on_failure: abort_test` |
-| `110` | marked as failed | `exec.test.fail()` |
+| `110` | marked as failed | `exec.test.fail()`, or an `expect()` that did not hold |
 | `130` | interrupted | second Ctrl-C or `SIGTERM` (the first triggers a graceful stop with summary) |
 
 If more than one applies, what happened to the run counts for more than its thresholds:

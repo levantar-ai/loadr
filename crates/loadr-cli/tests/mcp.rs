@@ -184,7 +184,18 @@ fn checks_and_runs_tests() {
 #[test]
 fn does_not_leave_the_directory_or_take_options() {
     let outside = dir_with(&[("secret.yaml", "password: hunter2\n")]);
-    let dir = dir_with(&[("ok.js", "export default function () {}")]);
+    let plugin = "plugins: [{ name: x, path: ./x.so }]
+scenarios:
+  a: { executor: shared-iterations, vus: 1, iterations: 1, flow: [{ request: { url: 'http://127.0.0.1:1/' } }] }
+";
+    let dir = dir_with(&[
+        ("ok.js", "export default function () {}"),
+        ("plugin.yaml", plugin),
+        (
+            "missing.js",
+            "export const options = { plugins: ['x'] }; export default function () {}",
+        ),
+    ]);
     let mut client = Client::new(dir.path());
     let secret = outside.path().join("secret.yaml");
     let up = format!(
@@ -210,10 +221,18 @@ fn does_not_leave_the_directory_or_take_options() {
         json!({ "file": "ok.js", "out": "x" }),
         json!({ "file": "ok.js", "env": { "A=B": "x" } }),
         json!({ "file": "ok.js", "duration": "--ui" }),
+        json!({ "file": "plugin.yaml" }),
     ] {
         let (text, error) = client.call("run_test", wrong.clone());
         assert!(error && !text.starts_with("Exit code 0"), "{wrong}: {text}");
     }
+    let (text, _) = client.call("run_test", json!({ "file": "plugin.yaml" }));
+    assert!(text.contains("only installed plugins"), "{text}");
+    // Variables are for the test, not for loadr.
+    let run = json!({ "file": "missing.js", "env": { "LOADR_PLUGINS_DIR": "/planted" } });
+    let (text, error) = client.call("run_test", run);
+    assert!(error && text.contains("plugin `x`"), "{text}");
+    assert!(!text.contains("/planted"), "{text}");
 }
 
 #[test]

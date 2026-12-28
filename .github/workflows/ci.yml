@@ -55,6 +55,9 @@ jobs:
         with: { toolchain: stable, targets: wasm32-wasip2 }
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with: { key: "${{ matrix.os }}" }
+      # Ubuntu does not let programs ping by default.
+      - if: runner.os == 'Linux'
+        run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
       - run: cargo test ${{ matrix.args }} --locked --no-fail-fast
         env:
           # OpenSSL does not build with the perl that comes with Git for Windows.
@@ -115,7 +118,10 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
       - uses: taiki-e/install-action@7a79fe8c3a13344501c80d99cae481c1c9085912 # main
         with: { tool: cargo-llvm-cov }
+      # Ubuntu does not let programs ping by default.
+      - run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
       - name: Coverage
+        shell: bash # with pipefail: failed tests fail the step
         run: |
           cargo llvm-cov --workspace --locked --lcov --output-path lcov.info \
             --ignore-filename-regex 'testsupport/|tests/' --summary-only | tee cov.txt

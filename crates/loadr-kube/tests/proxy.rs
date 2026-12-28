@@ -79,7 +79,7 @@ fn delay(ms: u64) -> Option<Dur> {
 async fn http_is_delayed_and_fails_where_it_should() {
     let server = http_server().await;
     let faults = ServerFaults {
-        delay: delay(150),
+        delay: delay(500),
         error_rate: 1.0,
         status: 418,
         paths: vec!["/pay".to_string()],
@@ -89,25 +89,25 @@ async fn http_is_delayed_and_fails_where_it_should() {
     let start = Instant::now();
     let (status, text) = get(&proxy.address, "/pay/now?x=1").await;
     assert_eq!(status, 418, "{text}");
-    assert!(start.elapsed() >= Duration::from_millis(150));
+    assert!(start.elapsed() >= Duration::from_millis(500));
     let start = Instant::now();
     let (status, text) = get(&proxy.address, "/list?x=1").await;
     assert!(
         status == 200 && text.ends_with("GET /list?x=1 HTTP/1.1"),
         "{text}"
     );
-    assert!(start.elapsed() < Duration::from_millis(150));
+    assert!(start.elapsed() < Duration::from_millis(500));
     assert_eq!(proxy.end().await, (1, 2));
 }
 
 #[tokio::test]
-async fn some_connections_are_dropped_until_time_is_up() {
+async fn some_connections_are_dropped() {
     let server = http_server().await;
     let faults = ServerFaults {
         drop_rate: 0.5,
         ..Default::default()
     };
-    let proxy = Running::to(&server, faults, Some(Duration::from_secs(2))).await;
+    let proxy = Running::to(&server, faults, None).await;
     let mut dropped = 0;
     for _ in 0..200 {
         match get(&proxy.address, "/").await {
@@ -116,11 +116,23 @@ async fn some_connections_are_dropped_until_time_is_up() {
         }
     }
     assert!((60..140).contains(&dropped), "{dropped}");
+    assert_eq!(proxy.end().await, (dropped, 200));
+}
+
+#[tokio::test]
+async fn faults_end_when_time_is_up() {
+    let server = http_server().await;
+    let faults = ServerFaults {
+        drop_rate: 1.0,
+        ..Default::default()
+    };
+    let proxy = Running::to(&server, faults, Some(Duration::from_secs(2))).await;
+    assert_eq!(get(&proxy.address, "/").await.0, 0);
     tokio::time::sleep(Duration::from_secs(2)).await;
     for _ in 0..20 {
         assert_eq!(get(&proxy.address, "/").await.0, 200);
     }
-    assert_eq!(proxy.end().await, (dropped, 220));
+    assert_eq!(proxy.end().await, (1, 21));
 }
 
 #[tokio::test]

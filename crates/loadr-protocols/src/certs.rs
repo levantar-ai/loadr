@@ -122,12 +122,13 @@ pub(crate) fn known_issuers() -> usize {
 /// After a failed connection: whether there are more issuers than the `known` ones, so
 /// that it may work now. Fetches those that were missing by the rules of the test.
 pub(crate) async fn found_issuers(known: usize, network: &Network, user: u64) -> bool {
-    let wanted = std::mem::take(&mut *locked(&SEEN.wanted));
-    if wanted.is_empty() {
-        return known_issuers() > known;
+    if !network.fetch_issuers {
+        return false;
     }
-    // One at a time: other users want the same.
+    // One at a time: other users want the same. Only then the list, or they would find it
+    // empty and give up while the first one still fetches (`specs/tla/IssuerFetch.tla`).
     let mut tried = SEEN.tried.lock().await;
+    let wanted = std::mem::take(&mut *locked(&SEEN.wanted));
     for address in wanted {
         if tried.get(&address).is_some_and(|at| at.elapsed() < PAUSE) {
             continue;

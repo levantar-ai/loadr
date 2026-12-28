@@ -195,6 +195,7 @@ struct ControllerRun {
     summaries: Mutex<Vec<Summary>>,
     threshold_statuses: Mutex<Vec<ThresholdStatus>>,
     abort_reason: Mutex<Option<(Option<Cause>, String)>>,
+    delivery: Mutex<Delivery>,
     snapshot_tx: watch::Sender<Arc<Snapshot>>,
     snapshot_rx: watch::Receiver<Arc<Snapshot>>,
     last_recompute: Mutex<Instant>,
@@ -202,6 +203,17 @@ struct ControllerRun {
     /// from the centrally merged snapshot.
     timeline: Mutex<Vec<TimelinePoint>>,
     last_timeline: Mutex<Instant>,
+}
+
+/// What the agents of a run were told, for those that missed it: a connection that breaks
+/// takes along what is on its way.
+#[derive(Default)]
+struct Delivery {
+    /// Agents that the run was assigned to.
+    sent: HashSet<String>,
+    start_unix_ms: Option<i64>,
+    /// `stop` or `kill`.
+    stop: Option<&'static str>,
 }
 
 struct Inner {
@@ -213,8 +225,12 @@ struct Inner {
 }
 
 impl Inner {
+    /// `specs/tla/Coordination.tla` shows that no run and no agent hangs, whenever a
+    /// connection breaks. For that, an agent either has a connection when something is
+    /// sent, or finds it in the state of the run here: `agents` stays locked meanwhile.
     fn register_agent(&self, reg: &pb::Register, sender: AgentSender, session: u64) {
-        self.agents.lock().insert(
+        let mut agents = self.agents.lock();
+        agents.insert(
             reg.agent_id.clone(),
             AgentEntry {
                 name: reg.agent_name.clone(),
@@ -225,19 +241,41 @@ impl Inner {
                 active_vus: 0,
                 connected: true,
                 session,
-                sender,
+                sender: sender.clone(),
             },
         );
-        if !reg.resume_run_id.is_empty() {
-            tracing::info!(
-                agent = %reg.agent_id,
-                run_id = %reg.resume_run_id,
-                "agent resumed with an in-flight run"
-            );
-            // The agent came back within the grace window: let its run count again.
-            if let Some(run) = self.runs.lock().get(&reg.resume_run_id) {
-                run.lost.lock().remove(&reg.agent_id);
+        let runs: Vec<Arc<ControllerRun>> = self.runs.lock().values().cloned().collect();
+        let mut without = Vec::new();
+        for run in runs {
+            if !run.assigned.contains(&reg.agent_id) {
+                continue;
             }
+            let over = run.state.lock().is_terminal();
+            let delivery = run.delivery.lock();
+            if run.run_id == reg.resume_run_id {
+                tracing::info!(agent = %reg.agent_id, run_id = %run.run_id, "agent resumed its run");
+                // The agent came back within the grace window: let its run count again.
+                run.lost.lock().remove(&reg.agent_id);
+                let start = delivery.start_unix_ms;
+                let stop = delivery.stop.or(over.then_some("stop"));
+                // Without the start, an agent would not get to the stop.
+                let start = start.map(|at| start_message(&run.run_id, at));
+                let stop = stop.map(|action| control_message(&run.run_id, action, "", 0));
+                for message in start.into_iter().chain(stop) {
+                    let _ = sender.try_send(Ok(message));
+                }
+            } else if !over
+                && delivery.sent.contains(&reg.agent_id)
+                && !run.done.lock().contains_key(&reg.agent_id)
+                && !run.lost.lock().contains(&reg.agent_id)
+            {
+                // It was restarted, or never got the assignment.
+                without.push(Arc::clone(&run));
+            }
+        }
+        drop(agents);
+        for run in without {
+            self.lose(&run, std::slice::from_ref(&reg.agent_id));
         }
     }
 
@@ -289,6 +327,8 @@ impl Inner {
             "started" => {
                 tracing::info!(run_id = %ev.run_id, agent = %agent_id, "agent started run");
             }
+            // An agent says it again after it has reconnected.
+            "finished" | "aborted" | "failed" if run.done.lock().contains_key(agent_id) => {}
             "finished" | "aborted" | "failed" => {
                 let mut cause = serde_json::from_value(ev.cause.as_str().into()).ok();
                 if !ev.summary_json.is_empty() {
@@ -361,6 +401,12 @@ impl Inner {
         if !became_terminal {
             return;
         }
+        // Those that still work on it: after a loss, or because they came back just now.
+        for (id, sender) in self.run_senders(run) {
+            if !run.done.lock().contains_key(&id) {
+                let _ = sender.try_send(Ok(control_message(&run.run_id, "stop", "", 0)));
+            }
+        }
         *run.finished_ms.lock() = Some(now_unix_ms());
         let mut agg = run.agg.lock();
         let statuses = evaluate_final(&run.thresholds, &agg);
@@ -421,8 +467,24 @@ impl Inner {
             .collect()
     }
 
-    /// Liveness sweep: declare agents lost and apply each run's loss policy.
-    async fn sweep(&self) {
+    /// Go on without these agents, or not: that is the run's loss policy.
+    fn lose(&self, run: &Arc<ControllerRun>, agents: &[String]) {
+        for id in agents {
+            tracing::warn!(run_id = %run.run_id, agent = %id, "agent lost during run");
+            run.lost.lock().insert(id.clone());
+        }
+        match run.on_agent_loss {
+            OnAgentLoss::Continue => self.check_completion(run),
+            OnAgentLoss::Abort => {
+                let lost = format!("agent(s) lost: {}", agents.join(", "));
+                run.abort_reason.lock().get_or_insert((None, lost));
+                self.finalize_run(run, RunState::Failed);
+            }
+        }
+    }
+
+    /// Liveness sweep: find the agents that are lost.
+    fn sweep(&self) {
         let lost_ids: Vec<String> = self
             .agents
             .lock()
@@ -450,30 +512,28 @@ impl Inner {
             if newly.is_empty() {
                 continue;
             }
-            for id in &newly {
-                tracing::warn!(run_id = %run.run_id, agent = %id, "agent lost during run");
-                run.lost.lock().insert(id.clone());
-            }
-            match run.on_agent_loss {
-                OnAgentLoss::Continue => self.check_completion(&run),
-                OnAgentLoss::Abort => {
-                    {
-                        let mut reason = run.abort_reason.lock();
-                        if reason.is_none() {
-                            let lost = format!("agent(s) lost: {}", newly.join(", "));
-                            *reason = Some((None, lost));
-                        }
-                    }
-                    let targets = self.run_senders(&run);
-                    for (_, sender) in targets {
-                        let _ = sender
-                            .send(Ok(control_message(&run.run_id, "stop", "", 0)))
-                            .await;
-                    }
-                    self.finalize_run(&run, RunState::Failed);
-                }
-            }
+            self.lose(&run, &newly);
         }
+    }
+}
+
+/// Send to the connection that the agent has now, if it has one.
+// shortcut: gives up if 128 messages wait there, which takes an agent that reads nothing.
+fn deliver(
+    agents: &HashMap<String, AgentEntry>,
+    agent_id: &str,
+    message: pb::ControllerMessage,
+) -> bool {
+    let entry = agents.get(agent_id).filter(|entry| entry.connected);
+    entry.is_some_and(|entry| entry.sender.try_send(Ok(message)).is_ok())
+}
+
+fn start_message(run_id: &str, start_unix_ms: i64) -> pb::ControllerMessage {
+    pb::ControllerMessage {
+        msg: Some(CtrlMsg::Start(pb::Start {
+            run_id: run_id.to_string(),
+            start_unix_ms,
+        })),
     }
 }
 
@@ -643,7 +703,7 @@ async fn sweeper(inner: Arc<Inner>, shutdown: CancellationToken) {
             _ = ticker.tick() => {}
             _ = shutdown.cancelled() => return,
         }
-        inner.sweep().await;
+        inner.sweep();
     }
 }
 
@@ -710,7 +770,7 @@ impl ControllerHandle {
         let name = opts.name.clone().or_else(|| loaded.plan.name.clone());
 
         // Pick agents: connected, fresh, matching the label filter.
-        let mut selected: Vec<(String, AgentSender)> = {
+        let mut selected: Vec<String> = {
             let agents = self.inner.agents.lock();
             agents
                 .iter()
@@ -719,13 +779,13 @@ impl ControllerHandle {
                     Some(filter) => filter.iter().all(|(k, v)| e.labels.get(k) == Some(v)),
                     None => true,
                 })
-                .map(|(id, e)| (id.clone(), e.sender.clone()))
+                .map(|(id, _)| id.clone())
                 .collect()
         };
         if selected.is_empty() {
             return Err(AgentError::NoAgents);
         }
-        selected.sort_by(|a, b| a.0.cmp(&b.0));
+        selected.sort();
 
         let run_id = uuid::Uuid::new_v4().to_string();
         let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(Snapshot::default()));
@@ -738,7 +798,7 @@ impl ControllerHandle {
             summary_trend_stats: loaded.plan.summary_trend_stats.clone(),
             numbers: loadr_core::summary::number_trends(&loaded.plan),
             on_agent_loss: opts.on_agent_loss,
-            assigned: selected.iter().map(|(id, _)| id.clone()).collect(),
+            assigned: selected.clone(),
             state: Mutex::new(RunState::Pending),
             started_ms: now_unix_ms(),
             finished_ms: Mutex::new(None),
@@ -748,6 +808,7 @@ impl ControllerHandle {
             summaries: Mutex::new(Vec::new()),
             threshold_statuses: Mutex::new(Vec::new()),
             abort_reason: Mutex::new(None),
+            delivery: Mutex::default(),
             snapshot_tx,
             snapshot_rx,
             last_recompute: Mutex::new(Instant::now()),
@@ -765,7 +826,7 @@ impl ControllerHandle {
                 content: content.clone(),
             })
             .collect();
-        for (index, (agent_id, sender)) in selected.iter().enumerate() {
+        for (index, agent_id) in selected.iter().enumerate() {
             let assignment = pb::ControllerMessage {
                 msg: Some(CtrlMsg::Assignment(pb::Assignment {
                     run_id: run_id.clone(),
@@ -776,25 +837,32 @@ impl ControllerHandle {
                     env: opts.env.clone().unwrap_or_default(),
                 })),
             };
-            if sender.send(Ok(assignment)).await.is_err() {
+            let agents = self.inner.agents.lock();
+            run.delivery.lock().sent.insert(agent_id.clone());
+            if run.state.lock().is_terminal() || run.lost.lock().contains(agent_id) {
+                continue;
+            }
+            if !deliver(&agents, agent_id, assignment) {
                 tracing::warn!(agent = %agent_id, run_id = %run_id, "assignment send failed");
             }
         }
 
         // Synchronized start barrier.
         let start_unix_ms = now_unix_ms() as i64 + opts.start_barrier.as_millis() as i64;
-        for (agent_id, sender) in &selected {
-            let start = pb::ControllerMessage {
-                msg: Some(CtrlMsg::Start(pb::Start {
-                    run_id: run_id.clone(),
-                    start_unix_ms,
-                })),
-            };
-            if sender.send(Ok(start)).await.is_err() {
+        run.delivery.lock().start_unix_ms = Some(start_unix_ms);
+        {
+            // Agents that failed at once may have ended the run already.
+            let mut state = run.state.lock();
+            if *state == RunState::Pending {
+                *state = RunState::Running;
+            }
+        }
+        for agent_id in &selected {
+            let agents = self.inner.agents.lock();
+            if !deliver(&agents, agent_id, start_message(&run_id, start_unix_ms)) {
                 tracing::warn!(agent = %agent_id, run_id = %run_id, "start send failed");
             }
         }
-        *run.state.lock() = RunState::Running;
         spawn_run_ticker(self.inner.clone(), run, self.shutdown.clone());
         Ok(run_id)
     }
@@ -841,8 +909,16 @@ impl ControllerHandle {
             .get(run_id)
             .cloned()
             .ok_or_else(|| AgentError::UnknownRun(run_id.to_string()))?;
+        // Agents without a connection hear of these when they are back.
+        let stop = ["kill", "stop"].into_iter().find(|it| *it == action);
+        if stop.is_some() {
+            let mut delivery = run.delivery.lock();
+            if delivery.stop != Some("kill") {
+                delivery.stop = stop;
+            }
+        }
         let targets = self.inner.run_senders(&run);
-        if targets.is_empty() {
+        if targets.is_empty() && stop.is_none() {
             return Err(AgentError::NoAgents);
         }
         let shares = vus_total.map(|total| scale_shares(total, targets.len() as u64));

@@ -89,6 +89,19 @@ jobs:
       - run: |
           printf 'js: { engine: v8, script: "export default () => { check(1, { v8: true }); }" }\nscenarios:\n  s: { executor: per-vu-iterations, vus: 1, iterations: 1, exec: default }\nthresholds:\n  checks: [ "count==1" ]\n' > t.yaml
           docker run --rm -v "$PWD/t.yaml:/t.yaml:ro" loadr run /t.yaml
+      # The operator and faults in a cluster of its own.
+      - run: scripts/kubernetes-test.sh loadr
+
+  models:
+    name: TLA+ models
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: step-security/harden-runner@f4a75cfd619ee5ce8d5b864b0d183aff3c69b55a # v2.13.1
+        with: { egress-policy: audit }
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+      # Java is there already.
+      - run: specs/tla/run.sh
 
   coverage:
     name: coverage

@@ -91,6 +91,23 @@ struct ActiveRun {
 
 type SharedRun = Arc<Mutex<Option<ActiveRun>>>;
 
+/// The last run that ended. A connection may break with the outcome on its way, so each
+/// new one begins with it.
+struct EndedRun {
+    run_id: String,
+    /// Once it was sent. Until then it waits behind the last metrics of the run.
+    outcome: Option<pb::AgentMessage>,
+}
+
+type SharedEnd = Arc<Mutex<Option<EndedRun>>>;
+
+fn ends(ended: &SharedEnd, run_id: &str) {
+    *ended.lock() = Some(EndedRun {
+        run_id: run_id.to_string(),
+        outcome: None,
+    });
+}
+
 enum SessionEnd {
     Shutdown,
     Disconnected,
@@ -109,6 +126,7 @@ impl Agent {
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let endpoint = build_endpoint(&config)?;
         let current: SharedRun = Arc::new(Mutex::new(None));
+        let ended: SharedEnd = Arc::new(Mutex::new(None));
         // The uplink outlives individual connections so run events and metric
         // batches queued during a reconnect are delivered afterwards.
         let (uplink_tx, mut uplink_rx) = mpsc::channel::<pb::AgentMessage>(256);
@@ -122,6 +140,7 @@ impl Agent {
                         &config,
                         &agent_id,
                         &current,
+                        &ended,
                         &uplink_tx,
                         &mut uplink_rx,
                         &shutdown,
@@ -197,6 +216,7 @@ async fn run_session(
     config: &AgentConfig,
     agent_id: &str,
     current: &SharedRun,
+    ended: &SharedEnd,
     uplink_tx: &mpsc::Sender<pb::AgentMessage>,
     uplink_rx: &mut mpsc::Receiver<pb::AgentMessage>,
     shutdown: &CancellationToken,
@@ -207,11 +227,12 @@ async fn run_session(
 
     // Queue Register before opening the stream: the controller only answers
     // the Session call once it has read the registration.
-    let resume_run_id = current
-        .lock()
-        .as_ref()
-        .map(|r| r.run_id.clone())
-        .unwrap_or_default();
+    let running = current.lock().as_ref().map(|r| r.run_id.clone());
+    let (last, outcome) = match ended.lock().as_ref() {
+        Some(ended) => (Some(ended.run_id.clone()), ended.outcome.clone()),
+        None => (None, None),
+    };
+    let resume_run_id = running.or(last).unwrap_or_default();
     let register = pb::AgentMessage {
         msg: Some(AgentMsg::Register(pb::Register {
             agent_id: agent_id.to_string(),
@@ -225,8 +246,10 @@ async fn run_session(
             resume_run_id,
         })),
     };
-    tx.try_send(register)
-        .map_err(|_| AgentError::Transport("could not queue register message".into()))?;
+    for message in [register].into_iter().chain(outcome) {
+        tx.try_send(message)
+            .map_err(|_| AgentError::Transport("could not queue register message".into()))?;
+    }
 
     let mut inbound = client
         .session(ReceiverStream::new(rx))
@@ -253,6 +276,13 @@ async fn run_session(
             _ = shutdown.cancelled() => return Ok(SessionEnd::Shutdown),
             msg = uplink_rx.recv() => {
                 if let Some(m) = msg {
+                    if let Some(AgentMsg::Event(event)) = &m.msg {
+                        let mut ended = ended.lock();
+                        let ended = ended.as_mut().filter(|it| it.run_id == event.run_id);
+                        if let Some(ended) = ended.filter(|_| event.kind != "started") {
+                            ended.outcome = Some(m.clone());
+                        }
+                    }
                     if tx.send(m).await.is_err() {
                         return end(registered);
                     }
@@ -261,8 +291,15 @@ async fn run_session(
             res = inbound.message() => {
                 match res {
                     Ok(Some(cm)) => {
-                        handle_controller_message(cm, config, current, uplink_tx, &mut registered)
-                            .await;
+                        handle_controller_message(
+                            cm,
+                            config,
+                            current,
+                            ended,
+                            uplink_tx,
+                            &mut registered,
+                        )
+                        .await;
                     }
                     Ok(None) => return end(registered),
                     Err(status) => {
@@ -284,6 +321,7 @@ async fn handle_controller_message(
     cm: pb::ControllerMessage,
     config: &AgentConfig,
     current: &SharedRun,
+    ended: &SharedEnd,
     uplink_tx: &mpsc::Sender<pb::AgentMessage>,
     registered: &mut bool,
 ) {
@@ -301,8 +339,9 @@ async fn handle_controller_message(
         }
         Some(CtrlMsg::Assignment(a)) => {
             let run_id = a.run_id.clone();
-            if let Err(detail) = handle_assignment(a, config, current, uplink_tx) {
+            if let Err(detail) = handle_assignment(a, config, current, ended, uplink_tx) {
                 tracing::warn!(run_id = %run_id, error = %detail, "assignment failed");
+                ends(ended, &run_id);
                 let _ = uplink_tx
                     .send(failed_event(&run_id, detail, Some(Cause::Config)))
                     .await;
@@ -351,6 +390,7 @@ fn handle_assignment(
     a: pb::Assignment,
     config: &AgentConfig,
     current: &SharedRun,
+    ended: &SharedEnd,
     uplink_tx: &mpsc::Sender<pb::AgentMessage>,
 ) -> Result<(), String> {
     {
@@ -440,6 +480,7 @@ fn handle_assignment(
         a.run_id,
         uplink_tx.clone(),
         current.clone(),
+        ended.clone(),
     );
     Ok(())
 }
@@ -452,6 +493,7 @@ fn spawn_run(
     run_id: String,
     uplink: mpsc::Sender<pb::AgentMessage>,
     current: SharedRun,
+    ended: SharedEnd,
 ) {
     tokio::spawn(async move {
         let clear = |current: &SharedRun, run_id: &str| {
@@ -472,7 +514,9 @@ fn spawn_run(
         let _ = uplink
             .send(run_event(&run_id, "started", String::new(), Vec::new()))
             .await;
-        match engine.run().await {
+        let result = engine.run().await;
+        ends(&ended, &run_id);
+        match result {
             Ok(result) => {
                 let summary_json = serde_json::to_vec(&result.summary).unwrap_or_default();
                 let (kind, detail) = match result.aborted {

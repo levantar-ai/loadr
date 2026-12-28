@@ -30,6 +30,7 @@ pub struct Network {
     block_ips: Vec<ipnet::IpNet>,
     local_ips: Vec<LocalIps>,
     dns: Option<Dns>,
+    pub(crate) fetch_issuers: bool,
 }
 
 struct Dns {
@@ -121,6 +122,7 @@ impl Network {
         hosts.sort_by_key(|(host, _)| (host.starts_with('*'), std::cmp::Reverse(host.len())));
 
         let mut network = Network {
+            fetch_issuers: defaults.tls.fetch_issuers,
             hosts,
             ..Default::default()
         };

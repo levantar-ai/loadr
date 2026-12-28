@@ -58,14 +58,20 @@ async fn grpc_script_with_files_and_with_reflection() {
 /// Build the example plugin, as tests of the plugin crate do, and install it into `dir`.
 fn install_echo_plugin(dir: &Path) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let programs = Path::new(env!("CARGO_BIN_EXE_loadr"))
+        .parent()
+        .expect("dir");
     let built = Command::new(env!("CARGO"))
         .args(["build", "-p", "loadr-plugin-example-native-protocol"])
+        // Not always `target`: `cargo llvm-cov` has its own.
+        .arg("--target-dir")
+        .arg(programs.parent().expect("target dir"))
         .current_dir(&root)
         .status();
     assert!(built.expect("run cargo").success());
     let (before, after) = (std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
     let library = format!("{before}native_protocol{after}");
-    let built = Path::new(env!("CARGO_BIN_EXE_loadr")).with_file_name(&library);
+    let built = programs.join(&library);
     let dir = dir.join("echo-proto");
     std::fs::create_dir_all(&dir).expect("create");
     std::fs::copy(built, dir.join(&library)).expect("copy");

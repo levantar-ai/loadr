@@ -1,12 +1,12 @@
 {
-  "version": "1.32.0",
+  "version": "1.32.1",
   "description": "Modern load-testing tool: declarative YAML, embedded JS, many protocols",
   "homepage": "https://loadr.io",
   "license": "Elastic-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/levantar-ai/loadr/releases/download/v1.32.0/loadr-x86_64-pc-windows-msvc.zip",
-      "hash": "204ccda2e8b0492cf852b0d7e898aca6c1097504727e07e5cef25487970a05e9",
+      "url": "https://github.com/levantar-ai/loadr/releases/download/v1.32.1/loadr-x86_64-pc-windows-msvc.zip",
+      "hash": "df9f7e81de3f9fe41c928bcf93b82876b3bb69164a18ebdc690b2fdaaf6a9029",
       "extract_dir": "loadr-x86_64-pc-windows-msvc"
     }
   },

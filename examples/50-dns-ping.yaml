@@ -1,0 +1,38 @@
+# Is it the network, the name server or the service? Asks a DNS server for a name,
+# pings the host behind it and requests its page, side by side.
+#
+#   loadr run examples/50-dns-ping.yaml
+#
+# Some containers and Linux systems do not allow pings: see docs, "DNS & ping".
+name: dns-ping
+description: DNS lookups, pings and requests to one host
+
+variables:
+  resolver: 1.1.1.1
+  host: example.com
+
+scenarios:
+  resolver:
+    executor: constant-arrival-rate
+    rate: 5
+    duration: 10s
+    pre_allocated_vus: 2
+    flow:
+      - request:
+          name: lookup
+          url: dns://${vars.resolver}/${vars.host}?type=A
+          checks:
+            - { type: status, equals: 0 }
+  host:
+    executor: constant-arrival-rate
+    rate: 1
+    duration: 10s
+    pre_allocated_vus: 1
+    flow:
+      - request: { name: ping, url: "ping://${vars.host}", timeout: 2s }
+      - request: { name: page, url: "https://${vars.host}/", timeout: 5s }
+
+thresholds:
+  dns_req_duration: ["p(95)<200"]
+  ping_req_duration: ["p(95)<200"]
+  http_req_failed: ["rate<0.05"]

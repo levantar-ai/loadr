@@ -1,0 +1,23 @@
+# Faults in the cluster while the load runs. Needs a kubeconfig and your consent:
+#   loadr run --allow-chaos examples/51-chaos-kubernetes.yaml
+name: checkout-survives-its-dependencies
+chaos:
+  # For a minute, one in five calls of the payment service fails, and all are slow.
+  - at: 30s
+    for: 1m
+    service: payments
+    faults: { delay: 200ms, jitter: 50ms, error_rate: 0.2, status: 503 }
+  # Later, a third of the checkout pods crash.
+  - at: 2m
+    kill_pods: { selector: app=checkout, percent: 33, grace_period: 0s }
+scenarios:
+  shop:
+    executor: constant-arrival-rate
+    rate: 50
+    duration: 3m
+    pre_allocated_vus: 50
+    flow:
+      - request: { url: "https://shop.example.com/checkout" }
+thresholds:
+  http_req_failed: [ "rate<0.02" ]
+  http_req_duration: [ "p(95)<1500" ]

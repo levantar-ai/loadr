@@ -439,6 +439,19 @@ async fn tls_fetches_a_missing_issuer_and_reads_the_status() {
     assert!(error.contains("UnknownIssuer"), "{error}");
 
     defaults.tls.fetch_issuers = true;
+    // Many at once: one of them fetches it, and the others wait for that.
+    let first = (0..8).map(|_| {
+        let handler = HttpHandler::new(&defaults, Path::new(".")).expect("handler");
+        let request = request.clone();
+        tokio::spawn(async move {
+            let mut vu = self::vu();
+            handler.execute(&mut vu, &request).await.expect("response")
+        })
+    });
+    for first in first.collect::<Vec<_>>() {
+        let response = first.await.expect("no panic");
+        assert_eq!((response.status, response.error), (200, None));
+    }
     let fine = (200, String::new(), "server_failed".to_string());
     assert_eq!(get(&defaults).await, fine);
     assert_eq!(get(&defaults).await, fine);

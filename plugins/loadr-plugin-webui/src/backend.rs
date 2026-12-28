@@ -285,7 +285,9 @@ impl UiBackend for LocalBackend {
     }
 
     fn run_handle(&self, run_id: &str) -> Option<RunHandle> {
-        self.runs.read().get(run_id).and_then(|e| e.handle.clone())
+        let handle = self.runs.read().get(run_id).and_then(|e| e.handle.clone());
+        // It is there for a moment longer than the run.
+        handle.filter(|handle| !matches!(handle.status(), RunStatus::Finished { .. }))
     }
 
     fn run_snapshot(&self, run_id: &str) -> Option<Arc<Snapshot>> {

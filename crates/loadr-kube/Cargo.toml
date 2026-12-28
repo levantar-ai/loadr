@@ -1,0 +1,28 @@
+[package]
+name = "loadr-kube"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "loadr on Kubernetes: an operator that runs tests, and faults in the services that they test"
+
+[dependencies]
+loadr-config = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tempfile = { workspace = true }
+rand = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+loadr-testserver = { workspace = true }

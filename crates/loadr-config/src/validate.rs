@@ -53,6 +53,10 @@ pub const BUILTIN_METRICS: &[&str] = &[
     "tcp_req_duration",
     "udp_reqs",
     "udp_req_duration",
+    "dns_reqs",
+    "dns_req_duration",
+    "ping_reqs",
+    "ping_req_duration",
     "redis_reqs",
     "redis_req_duration",
     "graphql_reqs",
@@ -81,6 +85,8 @@ const KNOWN_PROTOCOLS: &[&str] = &[
     "browser",
     "tcp",
     "udp",
+    "dns",
+    "ping",
 ];
 const HTTP_METHODS: &[&str] = &[
     "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT",
@@ -201,6 +207,9 @@ pub fn validate(plan: &TestPlan, source: Option<&str>, opts: &ValidateOptions) -
         ctx.check_steps(&base, "flow", &scenario.flow, &mut declared);
     }
 
+    for (i, step) in plan.chaos.iter().enumerate() {
+        ctx.check_chaos(&format!("chaos[{i}]"), step);
+    }
     if let Some(tt) = &plan.defaults.think_time {
         ctx.check_think_time("defaults.think_time".to_string(), tt);
     }
@@ -268,12 +277,8 @@ pub fn validate(plan: &TestPlan, source: Option<&str>, opts: &ValidateOptions) -
         .plugins
         .iter()
         .flat_map(|p| {
-            [
-                format!("{}_reqs", p.name),
-                format!("{}_req_duration", p.name),
-                format!("{}_docs", p.name),
-                format!("{}_rows", p.name),
-            ]
+            let family = metric_family(&p.name);
+            ["reqs", "req_duration", "docs", "rows", "msgs"].map(|what| format!("{family}_{what}"))
         })
         .collect();
     // Observe sources feed the run's metric space too: named external series
@@ -453,6 +458,23 @@ impl Ctx<'_> {
                     "`jitter` must be greater than zero",
                 );
             }
+        }
+    }
+
+    fn check_chaos(&mut self, path: &str, step: &ChaosStep) {
+        let problem = match (&step.service, &step.kill_pods) {
+            (Some(_), None) if step.lasts.is_none_or(|lasts| lasts.is_zero()) => {
+                Some("`for` is missing: how long the faults last")
+            }
+            (Some(_), None) => step.faults.clone().unwrap_or_default().problem(),
+            (None, Some(_)) if step.faults.is_some() || step.lasts.is_some() => {
+                Some("`faults` and `for` are for a `service`")
+            }
+            (None, Some(kill)) => kill.problem(),
+            _ => Some("needs either `service` or `kill_pods`"),
+        };
+        if let Some(problem) = problem {
+            self.error(path, problem);
         }
     }
 
@@ -638,7 +660,7 @@ impl Ctx<'_> {
                     d = d.with_suggestion(s);
                 } else {
                     d = d.with_suggestion(
-                        "built-in protocols: http, ws, grpc, graphql, tcp, udp — or list a protocol plugin under `plugins:`",
+                        "built-in protocols: http, ws, sse, grpc, graphql, tcp, udp, dns, ping — or list a protocol plugin under `plugins:`",
                     );
                 }
                 self.push(d);
@@ -992,6 +1014,31 @@ impl Ctx<'_> {
     }
 }
 
+/// Derive a metric-family prefix from a plugin protocol name. The protocol
+/// name is the plugin handler's `name()` (e.g. `mongo`), used to build metric
+/// names like `mongo_reqs`. We keep `[a-z0-9_]` and lowercase the rest so a
+/// malformed name can never inject odd characters into a metric key; an empty
+/// result falls back to `plugin`.
+pub fn metric_family(protocol: &str) -> String {
+    let cleaned: String = protocol
+        .chars()
+        .map(|c| {
+            let c = c.to_ascii_lowercase();
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "plugin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1333,19 +1380,20 @@ thresholds:
         // A declared protocol plugin makes `<name>_reqs`/`_req_duration`/`_docs`
         // valid threshold targets (no "unknown metric" warning).
         let yaml = r#"
-plugins: [ { name: mongo } ]
+plugins: [ { name: mongo }, { name: my-own } ]
 scenarios:
   s: { executor: constant-vus, vus: 1, duration: 1s, flow: [ { request: { url: "mongodb://h/db", protocol: mongo } } ] }
 thresholds:
   mongo_req_duration: [ "p(95)<300ms" ]
   mongo_docs: [ "count>0" ]
+  my_own_reqs: [ "count>0" ]
 "#;
         let plan = plan_of(yaml);
         let diags = validate(&plan, Some(yaml), &ValidateOptions::default());
         assert!(
             !diags
                 .iter()
-                .any(|d| d.path.contains("mongo_req_duration") || d.path.contains("mongo_docs")),
+                .any(|d| d.path.contains("mongo_") || d.path.contains("my_own_reqs")),
             "plugin-family metrics must not warn: {diags:?}"
         );
     }

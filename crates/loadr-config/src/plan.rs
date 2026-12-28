@@ -69,6 +69,10 @@ pub struct TestPlan {
     /// run timeline. See the `observe` design RFC.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub observe: Vec<ObserveConfig>,
+    /// Faults in the services under test, if they run on Kubernetes. Needs
+    /// `loadr run --allow-chaos`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chaos: Vec<ChaosStep>,
     /// Plugins to load for this test.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginRef>,
@@ -534,6 +538,118 @@ pub enum DropMode {
     BeforeSend,
     /// Send the request, then discard the response and fail it.
     AfterResponse,
+}
+
+/// Something that goes wrong in the cluster during the test: faults in front of a
+/// service for a while, or pods that are killed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct ChaosStep {
+    /// How long after the start of the test (default: at once).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Dur>,
+    /// The service that gets `faults`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faults: Option<ServerFaults>,
+    /// How long the faults last.
+    #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
+    pub lasts: Option<Dur>,
+    /// Pods to kill.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_pods: Option<KillPods>,
+    /// Default: that of the kubeconfig, or of the pod that loadr runs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+/// What goes wrong with requests to a service.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "snake_case", default)]
+pub struct ServerFaults {
+    /// Added to the time of every answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delay: Option<Dur>,
+    /// The delay is this much more or less, at random.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jitter: Option<Dur>,
+    /// Share of requests that get `status` as their answer, from 0 to 1.
+    pub error_rate: f64,
+    /// Default 503. gRPC calls get the code UNAVAILABLE instead.
+    pub status: u16,
+    /// Share of requests whose connection is closed without an answer, from 0 to 1.
+    pub drop_rate: f64,
+    /// Only requests whose path starts with one of these.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
+impl Default for ServerFaults {
+    fn default() -> Self {
+        ServerFaults {
+            delay: None,
+            jitter: None,
+            error_rate: 0.0,
+            status: 503,
+            drop_rate: 0.0,
+            paths: Vec::new(),
+        }
+    }
+}
+
+impl ServerFaults {
+    /// What is wrong with it.
+    pub fn problem(&self) -> Option<&'static str> {
+        let share = |rate: f64| (0.0..=1.0).contains(&rate);
+        if !share(self.error_rate) || !share(self.drop_rate) {
+            return Some("`error_rate` and `drop_rate` are shares from 0 to 1");
+        }
+        if !(200..600).contains(&self.status) {
+            return Some("`status` is a status of HTTP from 200 to 599");
+        }
+        if self.jitter > self.delay {
+            return Some("`jitter` is more than `delay`");
+        }
+        if self.paths.iter().any(|path| !path.starts_with('/')) {
+            return Some("`paths` start with /");
+        }
+        if self.delay.is_none() && self.error_rate == 0.0 && self.drop_rate == 0.0 {
+            return Some("no faults: set `delay`, `error_rate` or `drop_rate`");
+        }
+        None
+    }
+}
+
+/// Pods that are killed, chosen at random among those with a label.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub struct KillPods {
+    /// Such as `app=checkout`.
+    pub selector: String,
+    /// How many (default: 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u32>,
+    /// How many of them, in percent. At least one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
+    /// How long they may take to end, `0s` for a crash (default: what the pod says).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_period: Option<Dur>,
+}
+
+impl KillPods {
+    /// What is wrong with it.
+    pub fn problem(&self) -> Option<&'static str> {
+        if self.selector.trim().is_empty() {
+            return Some("`selector` is empty: it would be all pods");
+        }
+        if self.count.is_some() && self.percent.is_some() {
+            return Some("use `count` or `percent`");
+        }
+        let good = self.percent.is_none_or(|p| p > 0.0 && p <= 100.0) && self.count != Some(0);
+        (!good).then_some("that is no pod at all")
+    }
 }
 
 /// A request-rate ceiling for a scenario (Gatling-style throttle).
@@ -1274,7 +1390,7 @@ pub struct RequestStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Protocol: inferred from the URL scheme when omitted
-    /// (`http(s)` → http, `ws(s)` → websocket, `grpc(s)` → grpc, `tcp`/`udp`).
+    /// (`http(s)` → http, `ws(s)` → websocket, `grpc(s)` → grpc, `tcp`/`udp`/`dns`/`ping`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
     /// HTTP method (default `GET`); ignored by non-HTTP protocols.

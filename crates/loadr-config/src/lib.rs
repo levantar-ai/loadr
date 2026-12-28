@@ -23,7 +23,7 @@ pub use duration::Dur;
 pub use plan::*;
 pub use template::{Part, Template, TemplateError};
 pub use threshold::{parse_agg, Agg, MetricSelector, Op, ThresholdExpr};
-pub use validate::{validate, ValidateOptions, BUILTIN_METRICS};
+pub use validate::{metric_family, validate, ValidateOptions, BUILTIN_METRICS};
 
 /// Errors from loading a test definition.
 #[derive(Debug, Error)]

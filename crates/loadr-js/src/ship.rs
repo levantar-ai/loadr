@@ -138,7 +138,11 @@ fn add(
 /// Where `path` goes in the agent's run directory, which stands in for `base`.
 /// Packages from the `node_modules` of a parent directory move into its own.
 fn shipped_path(base: &Path, path: &Path) -> Option<String> {
-    let relative = path.strip_prefix(base).ok().or_else(|| {
+    // Kubernetes mounts config maps as links into a directory that has a date for a name.
+    let mounted = base.join("..data").canonicalize().ok();
+    let relative = mounted.and_then(|dir| path.strip_prefix(dir).ok());
+    let relative = relative.or_else(|| path.strip_prefix(base).ok());
+    let relative = relative.or_else(|| {
         base.ancestors()
             .skip(1)
             .find(|dir| path.starts_with(dir.join("node_modules")))
@@ -171,6 +175,30 @@ mod tests {
             standalone: false,
             ..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_of_a_config_map_go_where_the_test_sees_them() {
+        use std::os::unix::fs::symlink;
+        let mount = tempfile::tempdir().expect("tempdir");
+        write(
+            mount.path(),
+            &[
+                (
+                    "..2026_01_02/t.js",
+                    "import { a } from './a.js'; export default () => a;",
+                ),
+                ("..2026_01_02/a.js", "export const a = 1;"),
+            ],
+        );
+        symlink("..2026_01_02", mount.path().join("..data")).expect("link");
+        for name in ["t.js", "a.js"] {
+            symlink(format!("..data/{name}"), mount.path().join(name)).expect("link");
+        }
+        let files = imported_files(&config(), mount.path()).expect("files");
+        let names: Vec<_> = files.keys().map(String::as_str).collect();
+        assert_eq!(names, ["a.js"]);
     }
 
     /// The shipped files alone are enough to load the script elsewhere.

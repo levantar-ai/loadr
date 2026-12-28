@@ -372,6 +372,8 @@ const pageLibrary = () => {
   };
 
   return {
+    // For `recorder.js`.
+    parts: { select, implicit, nameOf, clean, visible, toggles },
     find,
     async read(root, steps, options, reader, argument) {
       const el = await find(root, steps, options);
@@ -1840,9 +1842,10 @@ class Page {
       });
     },
     "Runtime.executionContextCreated": ({ context: { id, auxData } }) => {
-      if (!auxData?.isDefault) return;
+      if (!auxData?.frameId) return;
       const frame = this.#frame(auxData.frameId);
       this.#contexts.set(id, frame);
+      if (!auxData.isDefault) return;
       frame.setContext(id);
       frame.contextId = id;
     },
@@ -1855,7 +1858,10 @@ class Page {
       for (const frame of this.#contexts.values()) frame.setContext(undefined);
       this.#contexts.clear();
     },
-    "Runtime.bindingCalled": ({ name, payload }) => {
+    "Runtime.bindingCalled": ({ name, payload, executionContextId }) => {
+      if (name === "__loadr_step") {
+        this.#emit("step", { payload, frame: this.#contexts.get(executionContextId) ?? this.#main });
+      }
       if (name !== "__loadr_vital" || !this.#vitals) return;
       // Any script of the page could have called it.
       const [vital, value] = parseJson(payload) ?? [];
@@ -2640,10 +2646,16 @@ class Browser {
 
 const bundle = {};
 __loadr_bundle("devices", undefined, undefined, bundle);
+const recorder = (...args) => {
+  const module = {};
+  __loadr_bundle("recorder", { pageLibrary }, undefined, module);
+  return module.exports(...args);
+};
 const devices = bundle.exports;
 
 module.exports = {
   browser: new Browser(),
+  recorder,
   chromium: {
     async connectOverCDP(address) {
       if (!/^wss?:\/\//.test(address)) {

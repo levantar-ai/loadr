@@ -1,6 +1,6 @@
 image:
-  repository: loadr/loadr
-  tag: ""            # defaults to chart appVersion
+  repository: ghcr.io/levantar-ai/loadr
+  tag: latest
   pullPolicy: IfNotPresent
 
 controller:

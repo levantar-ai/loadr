@@ -38,6 +38,8 @@ const ALLOWED: &[&str] = &[
     "Browser.resetPermissions",
     "DOM.describeNode",
     "DOM.getContentQuads",
+    "DOM.getFrameOwner",
+    "DOM.resolveNode",
     "Emulation.setCPUThrottlingRate",
     "Emulation.setDefaultBackgroundColorOverride",
     "Emulation.setDeviceMetricsOverride",

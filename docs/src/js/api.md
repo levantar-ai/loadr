@@ -237,6 +237,91 @@ Connections open when they are first needed. Options can also be an object with 
 [loadr.d.ts](https://loadr.io/docs/js/loadr.d.ts) for all commands. The
 [Redis plugin](../plugins/redis.md) does the same for YAML tests.
 
+## Assertions (V8)
+
+```js
+import http from 'loadr/http';
+import { browser } from 'loadr/browser';
+import { expect } from 'loadr/expect';
+
+export default async function () {
+  const res = http.get('https://shop.example.com/api/cart');
+  expect(res.status, 'the cart loads').toBe(200);
+  expect(res.json()).toMatchObject({ currency: 'EUR', items: expect.any(Array) });
+
+  const page = await browser.newPage();
+  await page.goto('https://shop.example.com/');
+  await expect(page.locator('h1')).toHaveText('Welcome');     // waits for it
+  await page.close();
+}
+```
+
+| | `check()` | `expect()` |
+|---|---|---|
+| When it fails | the iteration goes on | it throws, which ends the iteration |
+| The test | passes, unless a threshold on `checks` fails | [does not pass](../reference/exit-codes.md) (exit code 110) |
+| Use it for | how often something holds under load | what must always hold, functional and browser tests |
+
+- **Values:** `toBe`, `toEqual`, `toStrictEqual`, `toMatchObject`, `toBeTruthy`, `toBeFalsy`,
+  `toBeNull`, `toBeUndefined`, `toBeDefined`, `toBeNaN`, `toBeGreaterThan`,
+  `toBeGreaterThanOrEqual`, `toBeLessThan`, `toBeLessThanOrEqual`, `toBeCloseTo`,
+  `toBeInstanceOf`, `toContain`, `toContainEqual`, `toHaveLength`, `toHaveProperty`,
+  `toMatch`, `toThrow`.
+- **Pages and locators:** `toBeVisible`, `toBeHidden`, `toBeEnabled`, `toBeDisabled`,
+  `toBeEditable`, `toBeChecked`, `toBeInViewport`, `toHaveText`, `toContainText`,
+  `toHaveValue`, `toHaveAttribute`, `toHaveCount`, `toHaveTitle`, `toHaveURL`. They retry for
+  5 seconds, so `await` them.
+- **`.not`** turns each around.
+- **Parts of a value:** `expect.any(Number)`, `expect.anything()`, `expect.objectContaining()`,
+  `expect.arrayContaining()`, `expect.stringContaining()`, `expect.stringMatching()`.
+- **`expect.soft(...)`** goes on after a failure; the test still does not pass.
+- **`expect.configure({ timeout: '10s', interval: 50, soft: true })`** returns an `expect`
+  with other settings.
+- The second argument names the assertion, which then shows up among the checks too.
+- An error that the script catches does not count.
+
+## Any protocol (V8)
+
+`request()` reaches everything that has no module of its own: [plugins](../plugins/overview.md)
+such as Kafka, PostgreSQL and MQTT, [TCP and UDP](../protocols/sockets.md),
+[DNS and ping](../protocols/dns-ping.md).
+
+```js
+import { check } from 'loadr';
+import { request } from 'loadr/request';
+
+export const options = {
+  plugins: ['kafka', 'postgres'],          // or { name, config }
+  thresholds: { kafka_req_duration: ['p(95)<100'] },
+};
+
+export default function () {
+  const sent = request('kafka://localhost:9092/orders', {
+    plugin: { operation: 'produce', key: 'o-1', value: JSON.stringify({ id: 1 }) },
+  });
+  check(sent, { stored: (r) => r.error === null });
+
+  const row = request('postgres://app:secret@localhost/shop', {
+    sql: { query: 'SELECT total FROM orders WHERE id = $1', params: ['1'] },
+  });
+  check(row, { 'has a total': (r) => r.details.rows === 1 });
+
+  const echo = request('tcp://localhost:7', { body: 'hi', socket: { readBytes: 2 } });
+}
+```
+
+- `plugin` holds what the plugin's page describes for YAML tests, in the same form. So do
+  `sql` for databases, and `method`, `headers`, `body` and `timeout`.
+- `tags` go on the samples, `name` replaces the address in them. Logins and queries in an
+  address stay out of the metrics.
+- The response has `status`, `statusText`, `headers`, `body` (text), `bytes()`, `json()`,
+  `error` (`null` if there is none), `duration`, `timings`, and `details`: what the
+  protocol reports besides, such as `rows`.
+- A failure is in `error`; only mistakes in the call throw.
+- Metrics are those of YAML tests, such as `kafka_reqs` and `kafka_req_duration`.
+- A plugin has to be installed (`loadr plugin install kafka`), on agents too, or be in
+  the directory that `--plugins-dir` names. A script cannot name a file to load.
+
 ## WebSocket (V8)
 
 ```js

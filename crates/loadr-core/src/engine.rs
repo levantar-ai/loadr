@@ -144,7 +144,8 @@ impl RunHandle {
     }
 
     pub fn pause(&self, paused: bool) {
-        let _ = self.pause.send(paused);
+        // `send` would drop it while nothing listens, before the test runs.
+        self.pause.send_replace(paused);
     }
 
     pub fn is_paused(&self) -> bool {
@@ -407,7 +408,7 @@ impl Engine {
     pub async fn run(mut self) -> Result<RunResult, EngineError> {
         let started_ms = crate::metrics::now_millis();
         let (bus, samples_rx) = MetricsBus::new();
-        let _ = self.status_tx.send(RunStatus::Running);
+        self.status_tx.send_replace(RunStatus::Running);
 
         // Abort channel: threshold failures, abort_test assertions.
         let (abort_tx, mut abort_rx) = mpsc::unbounded_channel::<(Cause, String)>();
@@ -580,10 +581,12 @@ impl Engine {
         drop(loading);
         let _ = loaded.recv().await;
         let mut paused = self.handle.pause.subscribe();
-        tokio::select! {
-            _ = paused.wait_for(|paused| !paused) => {}
-            () = self.handle.soft_stop.cancelled() => {}
-        }
+        // A threshold may already fail because of what setup() has sent.
+        let early = tokio::select! {
+            _ = paused.wait_for(|paused| !paused) => None,
+            () = self.handle.soft_stop.cancelled() => None,
+            reason = abort_rx.recv() => reason,
+        };
         let now = std::time::Instant::now();
         *self.run_ctx.started.write() = now;
         bus.start_clock();
@@ -593,9 +596,15 @@ impl Engine {
         let mut aborted: Option<(Cause, String)> = None;
         let all_done = futures::future::join_all(scenario_tasks);
         tokio::pin!(all_done);
+        let abort = async {
+            match early {
+                Some(reason) => Some(reason),
+                None => abort_rx.recv().await,
+            }
+        };
         tokio::select! {
-            _ = &mut all_done => {}
-            reason = abort_rx.recv() => {
+            biased;
+            reason = abort => {
                 if let Some(reason) = reason {
                     tracing::warn!(reason = %reason.1, "aborting run");
                     aborted = Some(reason.clone());
@@ -611,6 +620,7 @@ impl Engine {
                     (&mut all_done).await;
                 }
             }
+            _ = &mut all_done => {}
             _ = self.handle.soft_stop.cancelled() => {
                 let _ = self.status_tx.send(RunStatus::Stopping);
                 let hard = self.handle.hard_stop.clone();

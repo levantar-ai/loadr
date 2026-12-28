@@ -24,10 +24,13 @@ scenarios:
       - request: { url: /api/orders }
 ```
 
-Faults are injected **in the load generator**, not in your infrastructure —
+These faults are injected **in the load generator**, not in your infrastructure —
 nothing is installed on the target, and turning chaos off is deleting four
 lines of YAML. That makes this the cheap, repeatable end of chaos engineering:
 same plan, same CI job, plus faults.
+
+To make a service or pods in your cluster fail instead, see
+[Faults in Kubernetes](#faults-in-kubernetes).
 
 ## `latency` — jitter
 
@@ -82,3 +85,75 @@ thresholds:
 
 Keep the chaos plan separate from your clean-baseline plan — and never feed a
 chaos run to [`loadr compare`](compare.md) as a baseline.
+
+## Faults in Kubernetes
+
+`chaos:` makes things go wrong behind the front door: a service that is slow or fails,
+and pods that die, at set times during the test.
+
+```yaml
+chaos:
+  - at: 30s                    # after the start of the test (default: at once)
+    for: 1m
+    service: payments
+    namespace: shop            # default: that of your kubeconfig
+    faults:
+      delay: 200ms             # added to every answer
+      jitter: 50ms             # more or less than that, at random
+      error_rate: 0.2          # this share gets `status` as its answer
+      status: 503              # the default; gRPC calls get UNAVAILABLE
+      drop_rate: 0.01          # this share gets no answer at all
+      paths: [ /v1/charge ]    # only these (default: all)
+  - at: 2m
+    kill_pods:
+      selector: app=checkout
+      percent: 33              # or `count`; one pod if there is neither
+      grace_period: 0s         # a crash (default: what the pod says)
+```
+
+A test only does this if whoever runs it agrees:
+
+```bash
+loadr run --allow-chaos test.yaml            # in the current context
+loadr run --allow-chaos --kube-context staging test.yaml
+```
+
+Scripts have the same as `options.chaos`. Without a test, such as next to one that is
+running already:
+
+```bash
+loadr chaos service payments --for 5m --delay 200ms --error-rate 0.2
+loadr chaos kill-pods -l app=checkout --percent 33 --grace-period 0s
+loadr chaos clean                            # undo what a killed loadr has left
+loadr chaos proxy --route 8080=api.test:80 --delay 1s   # anywhere, without Kubernetes
+```
+
+### How it works, and what to look out for
+
+loadr starts a proxy pod and lets the service send its traffic there; the proxy passes it
+on to your pods. Nothing in your pods changes. At the end, after Ctrl-C and after errors,
+the service gets its own selector back. If loadr is killed or loses its connection in
+between, the faults stop by themselves soon after their time, but the proxy stays in the
+way: run `loadr chaos clean`.
+
+- Connections that are open already stay with the pods they go to. Clients that keep them
+  only see the faults on new ones.
+- Your pods see the address of the proxy, not that of the client.
+- Tools that keep a cluster as it is in Git (Argo CD, Flux) may undo the change early.
+- Services with UDP ports or without a selector are refused.
+- The cluster has to be able to pull `ghcr.io/levantar-ai/loadr`, or the image that
+  `--chaos-image` names.
+- Only `loadr run` does this, also with `--controller`; not runs started in the web UI.
+- loadr talks to the cluster through `kubectl proxy`, limited to what it needs. On
+  Windows that opens a port on 127.0.0.1 for as long as it runs, which other users of the
+  same machine could use.
+- After the first Ctrl-C, wait: loadr puts the service back before it ends.
+
+It needs these rights in the namespace:
+
+```yaml
+rules:
+  - { apiGroups: [""], resources: [services], verbs: [get, list, create, patch, delete] }
+  - { apiGroups: [""], resources: [pods], verbs: [get, list, create, delete] }
+  - { apiGroups: [""], resources: [pods/log], verbs: [get] }
+```

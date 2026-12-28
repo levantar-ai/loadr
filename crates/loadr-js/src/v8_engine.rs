@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock, Once, Weak};
 use std::time::{Duration, Instant};
 
 use loadr_core::error::ScriptError;
-use loadr_core::protocol::Timings;
+use loadr_core::protocol::{RequestOptions, SocketRequest, Timings};
 use loadr_core::script::{
     env, read_test_file, shows_env, HostHttpRequest, HostHttpResponse, ScriptHost, VuScript,
 };
@@ -763,6 +763,8 @@ static HTML_BUNDLE: LazyLock<Source> =
 static STDLIB: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("stdlib.js")));
 static DEVICES: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("vendor/devices.js")));
 static BROWSER: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("browser.js")));
+static EXPECT: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("expect.js")));
+static RECORDER: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("recorder.js")));
 static STREAMS: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("streams.js")));
 static WEBCRYPTO: LazyLock<Source> = LazyLock::new(|| Source::new(include_str!("webcrypto.js")));
 
@@ -1308,6 +1310,7 @@ const NATIVES: &[&str] = &[
     "__loadr_vu_info",
     "__loadr_data_row",
     "__loadr_http",
+    "__loadr_request",
     "__loadr_digest",
     "__loadr_hmac",
     "__loadr_random_bytes",
@@ -1519,6 +1522,38 @@ fn native<'s>(
             let response = unlocked(|| cell.with_host(|h| h.http_request(request)));
             return response_object(scope, response.map_err(no_host)?);
         }
+        "__loadr_request" => {
+            let mut call = [args.get(0); 7];
+            for (i, arg) in call.iter_mut().enumerate() {
+                *arg = args.get(i as i32);
+            }
+            let request = http_request(scope, call)?;
+            let protocol = opt_string(scope, args.get(7))?;
+            let mut options = RequestOptions::default();
+            if !args.get(8).is_undefined() {
+                options.plugin = Some(js_to_json(scope, args.get(8))?);
+            }
+            let socket = js_to_json(scope, args.get(9))?;
+            options.socket = Some(SocketRequest {
+                read_bytes: socket["readBytes"].as_u64(),
+                read_until_close: socket["readUntilClose"] == true,
+                ..Default::default()
+            });
+            let result = unlocked(|| {
+                cell.with_host(|h| h.protocol_request(request, protocol.as_deref(), options))
+            });
+            let (mut response, details) = result.map_err(no_host)?.map_err(Thrown::Error)?;
+            let body = std::mem::take(&mut response.body);
+            let object = response_object(scope, response)?;
+            let object = object.to_object(scope).ok_or(Thrown::Pending)?;
+            let store = v8::ArrayBuffer::new_backing_store_from_vec(body).make_shared();
+            let body = v8::ArrayBuffer::with_backing_store(scope, &store).into();
+            for (key, value) in [("body", body), ("details", json_to_js(scope, &details)?)] {
+                let key = string(scope, key)?;
+                object.set(scope, key, value).ok_or(Thrown::Pending)?;
+            }
+            return Ok(object.into());
+        }
         "__loadr_digest" => {
             let algo = to_string(scope, args.get(0))?;
             let digest = globals::digest_bytes(&algo, &to_bytes(scope, args.get(1))?);
@@ -1586,6 +1621,8 @@ fn native<'s>(
                 "stdlib" => &STDLIB,
                 "browser" => &BROWSER,
                 "devices" => &DEVICES,
+                "expect" => &EXPECT,
+                "recorder" => &RECORDER,
                 "webcrypto" => &WEBCRYPTO,
                 "streams" => &STREAMS,
                 _ => return Err(Thrown::Error(format!("unknown bundle {name}"))),

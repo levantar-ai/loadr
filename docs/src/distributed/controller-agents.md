@@ -39,7 +39,12 @@ the internet.
 - **Heartbeats** every 2 s; an agent silent past the liveness window
   (default 6 s) is marked unhealthy.
 - **Reconnection**: agents reconnect with jittered exponential backoff and
-  re-register, resuming their identity.
+  re-register, resuming their identity and their run. Back online, an agent
+  gets the start or stop that it missed, and repeats an outcome that may not
+  have arrived. One that comes back without its run (it was restarted, or never
+  got the assignment) counts as lost at once. Metrics that were on their way
+  when the connection broke are gone, so such a run may count a little less
+  than it sent.
 - **Agent loss during a run** is policy-driven per submission:
   - `continue` (default) — remaining agents keep their share; the lost
     agent's portion of the load simply stops (the summary notes the

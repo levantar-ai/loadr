@@ -1,6 +1,6 @@
 # Multi-stage build: static-ish binary in a distroless image.
 # Build from the repository root:
-#   docker build -f deploy/Dockerfile -t loadr/loadr:latest .
+#   docker build -f deploy/Dockerfile -t ghcr.io/levantar-ai/loadr:latest .
 
 FROM rust:1-bookworm AS builder
 WORKDIR /src
@@ -8,6 +8,7 @@ WORKDIR /src
 # Pre-fetch dependencies for better layer caching.
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY docs/src ./docs/src
 COPY plugins ./plugins
 COPY testsupport ./testsupport
 RUN cargo fetch --locked

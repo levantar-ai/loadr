@@ -140,7 +140,7 @@ pub fn execute(args: ControllerArgs) -> anyhow::Result<i32> {
         }
 
         eprintln!("  Ctrl-C to shut down");
-        let _ = tokio::signal::ctrl_c().await;
+        super::run::asked_to_stop().await;
         eprintln!("\nshutting down...");
         if let Some(t) = prom_task {
             t.abort();

@@ -1,10 +1,5 @@
 # NATS plugin
 
-> **Status:** planned — the design below is settled but `loadr-plugin-nats` is
-> not yet in the [plugin index](installing.md). The URL scheme, `plugin:` block
-> and metric names are documented here so plans can be written against the final
-> shape.
-
 `loadr-plugin-nats` adds **NATS** as a load-test target. It is a **native
 protocol plugin**: NATS support is not built into loadr core. Like the
 [`redis`](redis.md) plugin, it speaks the wire protocol directly — it talks the

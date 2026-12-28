@@ -13,12 +13,14 @@
 //! - [`SseTestServer`] — Server-Sent Events streaming server (`/events`).
 //! - [`GrpcEchoServer`] — tonic gRPC echo service (unary, server-stream,
 //!   client-stream, bidi) with v1 server reflection.
+//! - [`DnsTestServer`] — DNS over UDP and TCP.
 //! - [`TcpEchoServer`] / [`UdpEchoServer`] — raw byte echo.
 //!
 //! Redis moved to the `loadr-plugin-redis` crate, whose integration tests run
 //! against a real Redis (`LOADR_TEST_REDIS_URL`), so no in-process RESP server
 //! is kept here.
 
+mod dns;
 mod error;
 mod grpc;
 mod http_server;
@@ -27,6 +29,7 @@ mod tcp;
 mod udp;
 mod ws;
 
+pub use dns::DnsTestServer;
 pub use error::TestServerError;
 pub use grpc::{pb, GrpcEchoServer, FILE_DESCRIPTOR_SET};
 pub use http_server::HttpTestServer;

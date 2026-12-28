@@ -1,11 +1,5 @@
 # k8s-metrics plugin
 
-> **Status:** planned — this plugin is not in the signed [plugin index](installing.md)
-> yet, and `observe:` plugin sources are a later phase of the
-> [`observe` RFC](https://github.com/levantar-ai/loadr). The shape below describes
-> the intended collector contract; the config keys and metric names may still
-> change before the first release.
-
 `loadr-plugin-k8s-metrics` is a **service plugin** (`kind = "service"`, role:
 *observability collectors*). During a run it polls the Kubernetes
 **`metrics.k8s.io`** aggregated API (falling back to the **kubelet `/stats/summary`**

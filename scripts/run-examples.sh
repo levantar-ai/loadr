@@ -169,6 +169,7 @@ echo "==> running examples"
 for f in "$RUNDIR"/[0-9]*.yaml; do
   case "$(basename "$f")" in
     15-distributed.yaml) continue ;;   # handled below
+    51-chaos-kubernetes.yaml) continue ;;   # needs a cluster: scripts/kubernetes-test.sh
   esac
   run_one "$f"
 done

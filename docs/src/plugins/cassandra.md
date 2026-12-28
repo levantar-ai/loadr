@@ -1,9 +1,5 @@
 # Cassandra / ScyllaDB plugin
 
-> **Status:** planned — not yet shipped in the [plugin index](installing.md).
-> This page documents the intended shape; the scheme, block names and metric
-> names below are the target design and may shift before release.
-
 `loadr-plugin-cassandra` adds **Apache Cassandra** and **ScyllaDB** as a
 load-test target. It is a **native protocol plugin** (`kind: protocol` — a
 *Protocol adapter*): Cassandra support is not built into loadr core. The plugin

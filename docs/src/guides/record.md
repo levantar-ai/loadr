@@ -6,6 +6,9 @@ app, or `curl` at it, do the journey you want to load-test, and on `Ctrl-C` it
 emits a ready-to-run scenario — with dynamic values (tokens, CSRF, ids)
 **auto-correlated** by the same engine behind [`loadr convert har`](../migration/from-har.md).
 
+To record what someone *does* on a page instead of what it requests, see
+[clicks and keys](#clicks-and-keys).
+
 ## Quick start
 
 ```console
@@ -81,10 +84,38 @@ scenarios:
 Static assets (images, CSS, fonts) are dropped automatically so the scenario
 stays focused on the API calls that matter.
 
+## Clicks and keys
+
+```bash
+loadr record --browser https://shop.example.com -o checkout.js
+```
+
+Chrome opens. Click and type through the journey, then close the window: `checkout.js` has it
+as a script for [`loadr/browser`](../protocols/browser.md), which runs as it is.
+
+```js
+await page.goto("https://shop.example.com");
+await page.getByLabel("Password", { exact: true }).fill(__ENV.PASSWORD);
+await Promise.all([
+  page.waitForNavigation(),
+  page.getByRole("button", { name: "Sign in", exact: true }).click(),
+]);
+```
+
+- Elements are found by what people see: test ids first, then role and name, label,
+  placeholder, text. Only if nothing of that fits, by their place in the page.
+- **Passwords are not recorded.** Run the script with `-e PASSWORD=...`.
+- Files that you upload have to be in a directory `uploads` next to the script.
+- Frames, further windows, shadow DOM, back and forward are followed.
+- Not recorded: hovering, drag and drop, right clicks, scrolling, and dialogs, which are
+  dismissed. Add those by hand.
+- Add [`expect()`](../js/api.md#assertions-v8) lines for what has to be on the page.
+
 ## Options
 
 | Flag | Meaning |
 |------|---------|
+| `--browser <url>` | Record clicks and keys in Chrome, as a script |
 | `-l, --listen <addr>` | Proxy listen address (default `127.0.0.1:8888`) |
 | `-o, --output <path>` | Write the result here (default: stdout) |
 | `--har` | Emit the raw HAR document instead of a scenario |

@@ -31,7 +31,7 @@ Two paths, freely mixed:
 | `--out junit` / xk6-output-junit | `--junit` (built in) + [GitHub Action](../ci/github-actions.md) |
 | k6 Cloud / dashboards | built-in web UI + Prometheus/Grafana outputs |
 | `K6_VUS`, `K6_DURATION`, ... | `LOADR_VUS`, `LOADR_DURATION`, ... |
-| xk6 extensions | WASM / native plugins (no rebuild) |
+| xk6 extensions | [plugins](../plugins/overview.md) (no rebuild), called with [`request()`](../js/api.md#any-protocol-v8) |
 
 ## What the converter handles
 

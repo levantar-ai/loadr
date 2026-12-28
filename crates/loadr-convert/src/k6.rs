@@ -267,6 +267,21 @@ impl K6Converter {
                     }
                 }
                 _ if value.is_null() || value == false => {}
+                "chaos" => match serde_json::from_value(value.clone()) {
+                    Ok(chaos) => self.plan.chaos = chaos,
+                    Err(e) => self.warn("options.chaos", e.to_string()),
+                },
+                "plugins" => {
+                    let one = |plugin: &serde_json::Value| match plugin.as_str() {
+                        Some(name) => serde_json::json!({ "name": name }),
+                        None => plugin.clone(),
+                    };
+                    let all = value.as_array().into_iter().flatten().map(one).collect();
+                    match serde_json::from_value(serde_json::Value::Array(all)) {
+                        Ok(plugins) => self.plan.plugins = plugins,
+                        Err(e) => self.warn("options.plugins", e.to_string()),
+                    }
+                }
                 "tags" => {
                     for (name, tag) in value.as_object().into_iter().flatten() {
                         let tag = json_to_plain_string(tag);

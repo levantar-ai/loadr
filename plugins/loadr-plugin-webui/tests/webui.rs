@@ -161,7 +161,9 @@ impl TestServer {
     async fn wait_finished(&self, run_id: &str, timeout: Duration) -> serde_json::Value {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let (status, detail) = self.call("GET", &format!("/api/runs/{run_id}"), None).await;
+            let path = format!("/api/runs/{run_id}");
+            let detail = tokio::time::timeout(timeout, self.call("GET", &path, None)).await;
+            let (status, detail) = detail.expect("run detail in time");
             assert_eq!(status, http::StatusCode::OK, "run detail: {detail}");
             let state = detail["run"]["state"].as_str().unwrap_or("").to_string();
             if state == "finished" || state == "failed" {
@@ -441,10 +443,10 @@ async fn sse_stream_emits_snapshots() {
     assert_eq!(status, http::StatusCode::CREATED, "{created}");
     let run_id = created["run_id"].as_str().expect("run_id").to_string();
 
-    let res = server
-        .client
-        .request(server.request("GET", &format!("/api/runs/{run_id}/stream"), None))
+    let stream = server.request("GET", &format!("/api/runs/{run_id}/stream"), None);
+    let res = tokio::time::timeout(Duration::from_secs(10), server.client.request(stream))
         .await
+        .expect("an answer in time")
         .expect("sse connect");
     assert_eq!(res.status(), http::StatusCode::OK);
     let content_type = res

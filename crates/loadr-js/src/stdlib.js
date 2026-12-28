@@ -1353,6 +1353,43 @@ const listed = (pairs) => {
   return values;
 };
 
+// ----- any protocol -------------------------------------------------------------------
+class ProtocolResponse {
+  #bytes;
+  constructor({ body, status_text, duration_ms, timings, ...rest }) {
+    this.#bytes = body;
+    const parts = Object.entries(timings).map(([part, ms]) => [part.replace("_ms", ""), ms]);
+    Object.assign(this, rest, {
+      statusText: status_text,
+      duration: duration_ms,
+      timings: Object.fromEntries(parts),
+      body: __loadr_utf8_decode(body),
+    });
+  }
+  bytes() {
+    return this.#bytes.slice(0);
+  }
+  json() {
+    return JSON.parse(this.body);
+  }
+}
+const requestOptions = ["method", "headers", "body", "timeout", "tags", "name", "protocol",
+  "plugin", "sql", "socket"];
+const request = (url, options = {}) => {
+  for (const name of Object.keys(options)) {
+    if (!requestOptions.includes(name)) throw new TypeError(`request(): there is no option "${name}"`);
+  }
+  const { method = "GET", headers, body, timeout, tags, protocol, plugin, sql, socket } = options;
+  const name = options.name ?? publicPart(String(url));
+  const text = !defined(body) || typeof body === "string" || isBytes(body);
+  return new ProtocolResponse(
+    __loadr_request(
+      method, String(url), text ? body : JSON.stringify(body), textPairs(headers), tags ?? undefined, name,
+      { timeout: milliseconds(timeout) }, protocol, plugin ?? sql, socket,
+    ),
+  );
+};
+
 // ----- WebSocket ----------------------------------------------------------------------
 // `blobs`: binary messages are Blobs unless the script asks for ArrayBuffers.
 const ws = (blobs) => {
@@ -1949,6 +1986,13 @@ const modules = {
   "/browser": once(() => {
     const module = {};
     __loadr_bundle("browser", { connect: connections().connect, milliseconds, publicPart }, undefined, module);
+    return module.exports;
+  }),
+  "/request": () => ({ request }),
+  "/expect": once(() => {
+    const module = {};
+    const parts = { check: g.check, failTest: __loadr_fail_test, milliseconds };
+    __loadr_bundle("expect", parts, undefined, module);
     return module.exports;
   }),
   "/redis": (alias) => redisClients[alias](),

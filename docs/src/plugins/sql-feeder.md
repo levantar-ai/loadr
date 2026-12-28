@@ -1,9 +1,5 @@
 # SQL feeder plugin
 
-> **Status:** planned — not yet in the signed [plugin index](installing.md). This
-> page documents the intended shape; the config keys and metric names may still
-> change before the first release.
-
 `loadr-plugin-sql-feeder` is a **service** plugin in the *data sources &
 feeders* role. Instead of driving a target, it acts as a **data source**: at the
 start of a run it opens one connection, runs a single `SELECT` via

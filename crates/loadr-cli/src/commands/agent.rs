@@ -106,7 +106,7 @@ pub fn execute(args: AgentArgs) -> anyhow::Result<i32> {
         {
             let shutdown = shutdown.clone();
             tokio::spawn(async move {
-                let _ = tokio::signal::ctrl_c().await;
+                super::run::asked_to_stop().await;
                 eprintln!("\nleaving the fleet...");
                 shutdown.cancel();
             });

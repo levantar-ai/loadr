@@ -15,7 +15,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: loadr/loadr:latest
+    image: ghcr.io/levantar-ai/loadr:latest
     command:
       - controller
       - --bind=0.0.0.0:7625
@@ -31,19 +31,19 @@ services:
       disable: true   # distroless: no shell; Prometheus scraping acts as the health probe
 
   agent-1:
-    image: loadr/loadr:latest
+    image: ghcr.io/levantar-ai/loadr:latest
     depends_on: [controller]
     command: [agent, --join=controller:7625, --name=agent-1]
     restart: unless-stopped
 
   agent-2:
-    image: loadr/loadr:latest
+    image: ghcr.io/levantar-ai/loadr:latest
     depends_on: [controller]
     command: [agent, --join=controller:7625, --name=agent-2]
     restart: unless-stopped
 
   agent-3:
-    image: loadr/loadr:latest
+    image: ghcr.io/levantar-ai/loadr:latest
     depends_on: [controller]
     command: [agent, --join=controller:7625, --name=agent-3]
     restart: unless-stopped

@@ -460,3 +460,27 @@ scenarios:
     let took = result.summary.duration_secs;
     assert!((0.4..10.0).contains(&took), "{took}s");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pause_before_the_test_runs_is_kept() {
+    let handler = Arc::new(RecordingHandler::default());
+    let yaml = "
+scenarios:
+  s: { executor: shared-iterations, vus: 1, iterations: 1, flow: [ { request: { url: 'http://x/' } } ] }
+";
+    let loaded = loadr_config::load_str(yaml, &loadr_config::LoadOptions::new()).expect("parse");
+    let options = EngineOptions {
+        protocols: registry(handler.clone()),
+        ..Default::default()
+    };
+    let engine = Engine::new(loaded.plan, std::path::PathBuf::from("."), options).expect("engine");
+    let handle = engine.handle();
+    handle.pause(true);
+    assert!(handle.is_paused());
+    let run = tokio::spawn(engine.run());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(handler.count.load(Ordering::Relaxed), 0);
+    handle.pause(false);
+    run.await.expect("no panic").expect("run");
+    assert_eq!(handler.count.load(Ordering::Relaxed), 1);
+}

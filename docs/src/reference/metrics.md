@@ -43,6 +43,8 @@ Kinds: **Counter** (sum), **Gauge** (last/min/max), **Rate** (pass fraction),
 | `graphql_reqs` / `graphql_req_duration` | Counter / Trend |
 | `tcp_reqs` / `tcp_req_duration` | Counter / Trend |
 | `udp_reqs` / `udp_req_duration` | Counter / Trend |
+| `dns_reqs` / `dns_req_duration` | Counter / Trend |
+| `ping_reqs` / `ping_req_duration` | Counter / Trend |
 
 ## Standard tags
 

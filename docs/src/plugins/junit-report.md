@@ -14,12 +14,7 @@ binary and no XSLT** — just file writing. It is modelled directly on the shipp
 `start` / `on_snapshot` / `finish` lifecycle, so if you have read that plugin
 this one will feel familiar.
 
-> **Status:** planned. The design is fixed and the implementation is plain Rust
-> file writing, but the plugin is not part of a published release yet. loadr
-> already ships a built-in `--junit <path>` flag (and `loadr report … --format
-> junit`) that covers the common case — see [CI: GitHub
-> Actions](../ci/github-actions.md); this plugin is the same idea expressed
-> through the output-plugin model. Track it before depending on it in CI.
+Install it with `loadr plugin install junit-report`.
 
 ## Build and install
 

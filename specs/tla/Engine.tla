@@ -6,7 +6,8 @@ EXTENDS Naturals, FiniteSets
 
 CONSTANTS VUs,
           Endless,        \* It only ends when it is told to
-          AbortWhileHeld  \* An abort also counts while the test waits to be resumed
+          AbortWhileHeld, \* An abort also counts while the test waits to be resumed
+          StopEndsPause   \* A VU that waits for the end of a pause hears a stop
 
 VARIABLES phase, vu, paused, soft, hard, abort, result, teardowns
 vars == <<phase, vu, paused, soft, hard, abort, result, teardowns>>
@@ -24,8 +25,7 @@ Begin(v) == phase = "on" /\ ~soft /\ Vu(v, "ready", "idle") /\ Rest
 GiveUp(v) == soft /\ Vu(v, "ready", "over") /\ Rest
 Iterate(v) == ~soft /\ ~paused /\ Vu(v, "idle", "busy") /\ Rest
 Finish(v) == Vu(v, "busy", "idle") /\ Rest
-(* A VU that waits for the end of a pause only hears the hard stop. *)
-Leave(v) == ((soft /\ ~paused) \/ hard \/ ~Endless) /\ Vu(v, "idle", "over") /\ Rest
+Leave(v) == ((soft /\ (StopEndsPause \/ ~paused)) \/ hard \/ ~Endless) /\ Vu(v, "idle", "over") /\ Rest
 Cancel(v) == hard /\ Vu(v, "busy", "over") /\ Rest
 
 Engine(from, to) == phase = from /\ phase' = to
@@ -90,6 +90,8 @@ PauseHolds == [][\A v \in VUs : vu[v] = "idle" /\ vu'[v] = "busy" => ~paused]_va
 ResultHonest == [][phase = "on" /\ phase' = "teardown" =>
                      (result' = "finished" <=> ~soft /\ ~abort)]_vars
 StopsWhenTold == soft ~> phase = "over"
+(* Only an iteration that runs may take the time until the deadline. *)
+NobodyIdlesOn == \A v \in VUs : soft /\ vu[v] = "idle" => ENABLED Leave(v)
 AbortsWhenTold == abort ~> phase = "over"
 EndsUnlessHeld == ~Endless => ((<>[]~paused) => <>(phase = "over"))
 =============================================================================

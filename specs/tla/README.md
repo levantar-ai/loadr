@@ -22,7 +22,7 @@ specs/tla/run.sh Coordination  # one
 Each configuration in `broken/` leaves out one part of a design, and `run.sh` insists that
 TLC refutes it. So the properties are known to notice something. Most of these were bugs
 in loadr that the models found or explained: `Coordination.*` (played against the real
-controller and agent in `crates/loadr-agent/tests/reconnect.rs`), `Engine.deaf-while-held`
+controller and agent in `crates/loadr-agent/tests/reconnect.rs`), `Engine.deaf-while-*`
 and `IssuerFetch.lock-later`.
 
 ## What this does not show

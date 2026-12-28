@@ -55,6 +55,52 @@ async fn grpc_script_with_files_and_with_reflection() {
     passes(script, dir.path(), &["-e", &address, "-e", "REFLECT=1"]);
 }
 
+/// Build the example plugin; tests of the plugin crate do the same.
+fn echo_plugin() -> std::path::PathBuf {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let built = Command::new(env!("CARGO"))
+        .args(["build", "-p", "loadr-plugin-example-native-protocol"])
+        .current_dir(&root)
+        .status();
+    assert!(built.expect("run cargo").success());
+    let (before, after) = (std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX);
+    Path::new(env!("CARGO_BIN_EXE_loadr")).with_file_name(format!("{before}native_protocol{after}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn any_protocol_from_a_script() {
+    let tcp = loadr_testserver::TcpEchoServer::spawn().await.expect("tcp");
+    let dns = loadr_testserver::DnsTestServer::spawn().await.expect("dns");
+    let dir = tempfile::tempdir().expect("tmp");
+    let args = [
+        format!("PLUGIN={}", echo_plugin().display()),
+        format!("TCP={}", tcp.addr),
+        format!("DNS={}", dns.addr),
+    ];
+    let args: Vec<_> = args.iter().flat_map(|arg| ["-e", arg]).collect();
+    passes(include_str!("scripts/request.js"), dir.path(), &args);
+}
+
+#[test]
+fn assertions() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let script = include_str!("scripts/expect.js");
+    // Those that fail on purpose are caught in the script.
+    let output = passes(script, dir.path(), &[]);
+    let output = String::from_utf8_lossy(&output.stdout);
+    assert!(output.contains("✓ with a name (1 / 1)"), "{output}");
+
+    let (code, output) = run(script, dir.path(), &["-e", "FAIL=hard"]);
+    assert_eq!(code, Some(110), "{output}");
+    assert!(output.contains("expect(404).toBe(200)"), "{output}");
+    assert!(output.contains("✗ the page exists (0 / 1)"), "{output}");
+    assert!(!output.contains("not reached"), "{output}");
+
+    let (code, output) = run(script, dir.path(), &["-e", "FAIL=soft"]);
+    assert_eq!(code, Some(110), "{output}");
+    assert!(output.contains("went on"), "{output}");
+}
+
 #[test]
 fn library_script() {
     let root = tempfile::tempdir().expect("tmp");
@@ -772,6 +818,138 @@ mod browser {
         passes(script, dir.path(), &["-e", &site, "-e", &other]);
         assert!(logins.lock().expect("lock").len() >= 2, "page and image");
         assert_eq!(*leaked.lock().expect("lock"), Vec::<String>::new());
+    }
+
+    /// Serves the pages that `scripts/record.js` clicks through. Returns its address and
+    /// what the pages asked for because of a click.
+    fn spawn_shop() -> (String, Arc<Mutex<Vec<String>>>) {
+        const SHOP: &str = r#"<title>Shop</title><form action=/done>
+            <label>User name <input name=user></label>
+            <label>Password <input type=password name=pw></label>
+            <select name=size aria-label=Size><option value=s>Small<option value=l>Large</select>
+            <label><input type=checkbox name=ok> I agree</label>
+            <label><input type=checkbox name=fancy style="position:absolute;width:0;height:0;
+              appearance:none;margin:0;border:0">Fancy box</label>
+            <button>Send</button></form>
+            <div contenteditable data-testid=note oninput="hit('note')">-</div>
+            <button onclick="hit('delete1')">Delete</button><button onclick="hit('delete2')">Delete</button>
+            <div id=plain onclick="hit('plain')"><i style="display:block;width:9px;height:9px"></i></div>
+            <p ondblclick="hit('twice')">Twice</p><div id=host></div>
+            <iframe src=/frame title=Pay></iframe><a href=/popup target=_blank>Popup</a>
+            <script>const hit = (what) => fetch('/hit?' + what);
+              host.attachShadow({ mode: 'open' }).innerHTML = '<button>Shadow</button>';
+              host.shadowRoot.firstChild.onclick = () => hit('shadow');</script>"#;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = format!("http://{}/", server.local_addr().expect("address"));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let hits = seen.clone();
+        std::thread::spawn(move || {
+            for mut tcp in server.incoming().flatten() {
+                use std::io::{Read as _, Write as _};
+                let mut request = [0; 8192];
+                let read = tcp.read(&mut request).unwrap_or_default();
+                let request = String::from_utf8_lossy(&request[..read]).to_string();
+                let path = request.split(' ').nth(1).unwrap_or_default();
+                if path.contains('?') {
+                    hits.lock().expect("lock").push(path.to_string());
+                }
+                let page = match path.split('?').next().unwrap_or_default() {
+                    "/" => SHOP,
+                    "/frame" => "<button onclick=\"fetch('/hit?pay')\">Pay now</button>",
+                    "/popup" => "<button onclick=\"fetch('/hit?inside')\">Inside</button>",
+                    _ => "<h1>Thanks</h1>",
+                };
+                let length = page.len();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {length}\r\n\
+                     Connection: close\r\n\r\n{page}"
+                );
+                let _ = tcp.write_all(answer.as_bytes());
+            }
+        });
+        (address, seen)
+    }
+
+    #[test]
+    fn what_someone_does_in_a_browser_becomes_a_script() {
+        let (site, seen) = spawn_shop();
+        let dir = tempfile::tempdir().expect("tmp");
+        let given = format!("SITE={site}");
+        let person = include_str!("scripts/record.js");
+        passes(
+            person,
+            dir.path(),
+            &["-e", &given, "--console-output=steps"],
+        );
+        let steps = std::fs::read_to_string(dir.path().join("steps")).expect("steps");
+        let last = steps.lines().last().expect("a line");
+        let start = last.find('"').expect("a text");
+        let mut values = serde_json::Deserializer::from_str(&last[start..]).into_iter::<String>();
+        let script = values.next().expect("a value").expect("a script");
+        assert!(!script.contains("t0psecret"), "{script}");
+        for line in [
+            r#"await page.getByRole("textbox", { name: "User name", exact: true }).fill("ada \"x\"");"#,
+            r#"await page.getByLabel("Password", { exact: true }).fill(__ENV.PASSWORD);"#,
+            r#"await page.getByTestId("note").fill("#,
+            r#"await page.getByRole("button", { name: "Delete", exact: true }).nth(1).click();"#,
+            r#"await page.getByTitle("Pay", { exact: true }).contentFrame().getByRole("button""#,
+            "const [page2] = await Promise.all([",
+            "await page.goBack();",
+            r#".press("Enter")"#,
+        ] {
+            assert!(script.contains(line), "{line} is not in\n{script}");
+        }
+
+        let first = std::mem::take(&mut *seen.lock().expect("lock"));
+        assert!(first.iter().any(|path| path.contains("pw=t0psecret")));
+        passes(&script, dir.path(), &["-e", "PASSWORD=t0psecret"]);
+        let mut second = seen.lock().expect("lock").clone();
+        // One event for a text instead of one for each letter.
+        let mut first = first;
+        first.dedup();
+        second.dedup();
+        assert_eq!(first, second, "{script}");
+    }
+
+    /// Ctrl-C reaches all programs of a terminal at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_recording_ends_with_its_script() {
+        use rustix::process::{kill_process_group, Pid, Signal};
+        use std::os::unix::process::CommandExt as _;
+        let (site, seen) = spawn_shop();
+        let dir = tempfile::tempdir().expect("tmp");
+        let record = |file: &str| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_loadr"))
+                .args(["record", "--browser", &format!("{site}?start"), "-o", file])
+                .env("LOADR_BROWSER_HEADLESS", "true")
+                .current_dir(dir.path())
+                .stderr(std::process::Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .expect("loadr record")
+        };
+        let recording = record("flow.js");
+        for _ in 0..200 {
+            if !seen.lock().expect("lock").is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let group = Pid::from_child(&recording);
+        kill_process_group(group, Signal::INT).expect("Ctrl-C");
+        let output = recording.wait_with_output().expect("ends");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
+        let script = std::fs::read_to_string(dir.path().join("flow.js")).expect("flow.js");
+        let line = format!("goto(\"{site}?start\")");
+        assert!(script.contains(&line), "{script}\n{text}");
+
+        let output = record("flow.yaml").wait_with_output().expect("ends");
+        let text = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && text.contains(".js"), "{text}");
+        assert!(!dir.path().join("flow.yaml").exists());
     }
 
     /// A site which is also a proxy. Returns its port and the hosts it was asked for.

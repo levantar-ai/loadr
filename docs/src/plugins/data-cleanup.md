@@ -1,9 +1,5 @@
 # Data cleanup plugin
 
-> **Status:** planned — not yet in the signed [plugin index](installing.md). This
-> page documents the intended shape; the config keys and metric names may still
-> change before the first release.
-
 `loadr-plugin-data-cleanup` is a **service plugin** (`kind = "service"`, role:
 *fixtures & lifecycle*). It solves a problem every test against a **shared,
 long-lived environment** eventually hits: the run **creates data** — orders,

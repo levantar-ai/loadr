@@ -1,9 +1,5 @@
 # hmac-signer plugin
 
-> **Status:** planned — this plugin is not in the signed [plugin index](installing.md)
-> yet. The shape below describes the intended signer contract; the config keys and
-> metric names may still change before the first release.
-
 `loadr-plugin-hmac-signer` is a **service plugin** (`kind = "service"`, role: *auth
 & signers*). It is a small in-process **HMAC signer**: for each request it builds a
 **canonical string** from a template you supply, computes an HMAC (SHA-256 or

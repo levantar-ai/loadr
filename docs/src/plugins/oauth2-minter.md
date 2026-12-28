@@ -1,9 +1,5 @@
 # OAuth2 minter plugin
 
-> **Status:** planned — not yet in the signed [plugin index](installing.md). This
-> page documents the intended shape; the config keys and metric names may still
-> change before the first release.
-
 `loadr-plugin-oauth2-minter` is a **service plugin** (`kind = "service"`, role:
 *auth & signers*). It runs an OAuth2 **client-credentials** (or **refresh-token**)
 grant against a token endpoint once, holds the resulting **bearer token** in the

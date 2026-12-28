@@ -1,9 +1,5 @@
 # Testcontainers plugin
 
-> **Status:** planned — not yet in the signed [plugin index](installing.md). This
-> page documents the intended shape; the config keys and metric names may still
-> change before the first release.
-
 `loadr-plugin-testcontainers` is a **native service** plugin in the *fixtures &
 lifecycle* role. It stands the throwaway backing services a test needs — a
 Postgres, a Redis, a mock API — **up before the run and tears them down after**,

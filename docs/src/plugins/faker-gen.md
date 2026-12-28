@@ -1,9 +1,5 @@
 # faker-gen plugin
 
-> **Status:** planned — this plugin is not in the signed index yet. The shape
-> below describes the intended service/feeder contract; treat it as a design
-> note until it ships.
-
 `loadr-plugin-faker-gen` is a **service plugin** (`kind = "service"`, role:
 *data sources & feeders*). It starts a small in-process generator that produces
 fake data rows — emails, UUIDs, names, numbers — for feeders to hand out to VUs.

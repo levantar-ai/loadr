@@ -1,9 +1,5 @@
 # Redis loader plugin
 
-> **Status:** planned — not yet in the signed [plugin index](installing.md). This
-> page documents the intended shape; the config keys and metric name may still
-> change before the first release.
-
 `loadr-plugin-redis-loader` is a **service** plugin in the *data sources &
 feeders* role. Instead of driving a target, it acts as a **data source**: a
 long-running component that connects to Redis and hands each VU a value it pops

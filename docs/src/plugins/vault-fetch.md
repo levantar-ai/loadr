@@ -1,9 +1,5 @@
 # vault-fetch plugin
 
-> **Status:** planned — not yet in the signed [plugin index](installing.md). This
-> page documents the intended shape; the config keys and metric names may still
-> change before the first release.
-
 `loadr-plugin-vault-fetch` is a **service** plugin in the *auth & signers* role.
 Instead of driving a target, it runs once at the start of a test: it
 **authenticates to [HashiCorp Vault](https://www.vaultproject.io/)** (a token or

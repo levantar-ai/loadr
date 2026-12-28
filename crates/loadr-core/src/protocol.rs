@@ -108,7 +108,7 @@ pub struct Timings {
 pub struct PreparedRequest {
     /// Metric name tag for this request.
     pub name: String,
-    /// Resolved protocol: `http`, `ws`, `grpc`, `graphql`, `tcp`, `udp`, or a plugin name.
+    /// Resolved protocol: `http`, `ws`, `grpc`, `graphql`, `tcp`, `udp`, `dns`, `ping`, or a plugin name.
     pub protocol: String,
     pub method: String,
     pub url: String,
@@ -177,7 +177,7 @@ pub struct LastConnection(pub Option<std::sync::Arc<str>>);
 /// The response from a protocol handler.
 #[derive(Debug, Clone, Default)]
 pub struct ProtocolResponse {
-    /// HTTP status, gRPC status code, or 0 when not applicable.
+    /// HTTP status, gRPC status or DNS response code, or 0 when not applicable.
     pub status: i64,
     pub status_text: String,
     pub headers: Vec<(String, String)>,
@@ -207,14 +207,14 @@ impl ProtocolResponse {
         String::from_utf8_lossy(&self.body)
     }
 
-    /// Failed = transport error or status >= 400 (HTTP) / non-zero (gRPC).
+    /// Failed = transport error or status >= 400 (HTTP) / non-zero (gRPC, DNS).
     pub fn failed(&self) -> bool {
         if self.error.is_some() {
             return true;
         }
         match self.protocol_version.as_str() {
             v if v.starts_with("HTTP") => self.status >= 400,
-            "grpc" => self.status != 0,
+            "grpc" | "dns" => self.status != 0,
             _ => false,
         }
     }
@@ -351,6 +351,8 @@ impl ProtocolRegistry {
             "sse" | "sses" => "sse".to_string(),
             "tcp" => "tcp".to_string(),
             "udp" => "udp".to_string(),
+            "dns" => "dns".to_string(),
+            "ping" => "ping".to_string(),
             other => plugin_scheme(other).unwrap_or_else(|| "http".to_string()),
         }
     }

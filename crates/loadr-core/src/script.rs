@@ -8,6 +8,7 @@ use std::sync::OnceLock;
 use parking_lot::Mutex;
 
 use crate::error::ScriptError;
+use crate::protocol::RequestOptions;
 use crate::session::{SessionCommand, SessionEvent};
 
 /// Factory for per-VU script instances plus run-level lifecycle hooks.
@@ -114,6 +115,18 @@ pub trait ScriptHost {
     /// Execute requests in parallel; responses are in the order of `reqs`.
     fn http_batch(&mut self, reqs: Vec<HostHttpRequest>) -> Vec<HostHttpResponse> {
         reqs.into_iter().map(|req| self.http_request(req)).collect()
+    }
+
+    /// Execute a request over any protocol, also a plugin's (`None`: the one of the
+    /// address). `options` are the protocol's own, and what it reports besides the
+    /// response is the second result. An error is a mistake in the script.
+    fn protocol_request(
+        &mut self,
+        _req: HostHttpRequest,
+        _protocol: Option<&str>,
+        _options: RequestOptions,
+    ) -> Result<(HostHttpResponse, serde_json::Value), String> {
+        Err("requests are not available here".to_string())
     }
 
     /// `sleep(seconds)`.

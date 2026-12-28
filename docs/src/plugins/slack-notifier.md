@@ -1,9 +1,5 @@
 # Slack notifier plugin
 
-> **Status:** planned — not yet in the signed [plugin index](installing.md). This
-> page documents the intended shape; the config keys and metric names may still
-> change before the first release.
-
 `loadr-plugin-slack-notifier` is an **output** plugin in the *outputs &
 exporters* role. Unlike a streaming exporter (`prometheus`, `influxdb`,
 `statsd`), it does not care about the sample stream at all: it **ignores every

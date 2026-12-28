@@ -1,9 +1,5 @@
 # DB seeder plugin
 
-> **Status:** planned — not yet in the signed [plugin index](installing.md). This
-> page documents the intended shape; the config keys and metric name may still
-> change before the first release.
-
 `loadr-plugin-db-seeder` is a **service plugin** (`kind = "service"`, role:
 *fixtures & lifecycle*). It does not drive the target and it does not feed VUs:
 it **brackets the run**. In `start()` it opens a connection to your database and

@@ -1235,7 +1235,7 @@ impl FlowRunner {
         };
 
         // 4. Metrics.
-        self.emit_request_metrics(vu, &prepared, &response);
+        emit_request_metrics(&self.builtins, vu, &prepared, &response, &[]);
 
         // 5. Extraction (classic extractors and fused chains).
         let mut chain_flow = RequestFlow::Continue;
@@ -1383,164 +1383,6 @@ impl FlowRunner {
     }
 
     /// Emit the standard metric families for a completed request.
-    fn emit_request_metrics(
-        &self,
-        vu: &mut VuContext,
-        request: &PreparedRequest,
-        response: &ProtocolResponse,
-    ) {
-        let b = &self.builtins;
-        let status = response.status.to_string();
-        // Transport errors get a coarse `error_kind` tag so the UI can group
-        // failures by cause (timeout / connection / dns / tls / ...).
-        let error_kind = response
-            .error
-            .as_deref()
-            .map(classify_transport_error)
-            .unwrap_or("");
-        let mut tag_pairs: Vec<(&str, &str)> = vec![
-            ("name", &request.name),
-            ("method", &request.method),
-            ("status", &status),
-            ("proto", &request.protocol),
-        ];
-        if !error_kind.is_empty() {
-            tag_pairs.push(("error_kind", error_kind));
-        }
-        let connection = vu.extensions.get::<LastConnection>();
-        let connection = connection.and_then(|last| last.0.clone());
-        let more = optional_tags(vu, response, connection.as_deref());
-        tag_pairs.extend(more.iter().map(|(name, value)| (*name, value.as_str())));
-        let tags = vu.sample_tags(&tag_pairs);
-        let m = &vu.metrics;
-        let t = &response.timings;
-
-        if !matches!(request.protocol.as_str(), "http" | "graphql") {
-            m.counter(&b.data_sent, response.bytes_sent as f64, &tags);
-            m.counter(&b.data_received, response.bytes_received as f64, &tags);
-        }
-
-        match request.protocol.as_str() {
-            "http" | "graphql" => {
-                let failed = Some(response.failed());
-                m.request(RequestSamples::new(tags.clone(), response, failed));
-                if request.protocol == "graphql" {
-                    self.emit_named(vu, "graphql_reqs", MetricKind::Counter, 1.0, &tags);
-                    self.emit_named(
-                        vu,
-                        "graphql_req_duration",
-                        MetricKind::Trend,
-                        t.duration_ms,
-                        &tags,
-                    );
-                }
-            }
-            "ws" => {
-                self.emit_named(vu, "ws_connecting", MetricKind::Trend, t.blocked_ms, &tags);
-                self.emit_named(
-                    vu,
-                    "ws_session_duration",
-                    MetricKind::Trend,
-                    t.duration_ms,
-                    &tags,
-                );
-                let sent = response
-                    .extras
-                    .get("msgs_sent")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                let received = response
-                    .extras
-                    .get("msgs_received")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0);
-                self.emit_named(vu, "ws_msgs_sent", MetricKind::Counter, sent, &tags);
-                self.emit_named(vu, "ws_msgs_received", MetricKind::Counter, received, &tags);
-                m.rate(&b.http_req_failed, response.error.is_some(), &tags);
-            }
-            other => {
-                // grpc/tcp/udp built-ins keep their own family name. The
-                // `sse`/`browser` built-ins historically share the generic
-                // `plugin` family — preserve that so existing dashboards and
-                // thresholds keep working. Everything else is a loaded protocol
-                // *plugin*, which gets a family derived from its own protocol
-                // name (so the `mongo` plugin emits `mongo_reqs` /
-                // `mongo_req_duration` / `mongo_docs`, the `postgres` / `mysql`
-                // plugins emit `postgres_reqs` / `mysql_reqs`, and the `redis`
-                // plugin emits `redis_reqs` / `redis_req_duration`).
-                let family = match other {
-                    "grpc" | "tcp" | "udp" => other.to_string(),
-                    "sse" | "browser" => "plugin".to_string(),
-                    name => metric_family(name),
-                };
-                self.emit_named(
-                    vu,
-                    &format!("{family}_reqs"),
-                    MetricKind::Counter,
-                    1.0,
-                    &tags,
-                );
-                self.emit_named(
-                    vu,
-                    &format!("{family}_req_duration"),
-                    MetricKind::Trend,
-                    t.duration_ms,
-                    &tags,
-                );
-                // Plugin protocols may report a count of affected/returned
-                // records: `extras.docs` (e.g. Mongo documents) is surfaced as
-                // `<family>_docs`, `extras.rows` (e.g. SQL rows returned or
-                // affected) as `<family>_rows`, and `extras.msgs` (e.g. Kafka
-                // messages produced or fetched) as `<family>_msgs`.
-                if let Some(docs) = response.extras.get("docs").and_then(|v| v.as_f64()) {
-                    self.emit_named(
-                        vu,
-                        &format!("{family}_docs"),
-                        MetricKind::Counter,
-                        docs,
-                        &tags,
-                    );
-                }
-                if let Some(rows) = response.extras.get("rows").and_then(|v| v.as_f64()) {
-                    self.emit_named(
-                        vu,
-                        &format!("{family}_rows"),
-                        MetricKind::Counter,
-                        rows,
-                        &tags,
-                    );
-                }
-                if let Some(msgs) = response.extras.get("msgs").and_then(|v| v.as_f64()) {
-                    self.emit_named(
-                        vu,
-                        &format!("{family}_msgs"),
-                        MetricKind::Counter,
-                        msgs,
-                        &tags,
-                    );
-                }
-                m.rate(&b.http_req_failed, response.failed(), &tags);
-            }
-        }
-    }
-
-    fn emit_named(
-        &self,
-        vu: &VuContext,
-        name: &str,
-        kind: MetricKind,
-        value: f64,
-        tags: &Arc<Tags>,
-    ) {
-        let metric = vu
-            .run
-            .registry
-            .get(name)
-            .map(|d| d.name)
-            .unwrap_or_else(|| Arc::from(name));
-        vu.metrics.emit_value(&metric, kind, value, tags);
-    }
-
     /// Record an injected chaos fault on the `faults_injected` counter,
     /// split-tagged by `kind` (`latency` or `drop`).
     fn note_fault(&self, vu: &VuContext, kind: &str) {
@@ -1867,6 +1709,162 @@ impl FlowRunner {
     }
 }
 
+/// Record what a request of any protocol measured, with `extra` tags.
+fn emit_request_metrics(
+    b: &BuiltinMetrics,
+    vu: &mut VuContext,
+    request: &PreparedRequest,
+    response: &ProtocolResponse,
+    extra: &[(String, String)],
+) {
+    let status = response.status.to_string();
+    // Transport errors get a coarse `error_kind` tag so the UI can group
+    // failures by cause (timeout / connection / dns / tls / ...).
+    let error_kind = response
+        .error
+        .as_deref()
+        .map(classify_transport_error)
+        .unwrap_or("");
+    let mut tag_pairs: Vec<(&str, &str)> = extra
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    tag_pairs.extend([
+        ("name", request.name.as_str()),
+        ("method", &request.method),
+        ("status", &status),
+        ("proto", &request.protocol),
+    ]);
+    if !error_kind.is_empty() {
+        tag_pairs.push(("error_kind", error_kind));
+    }
+    let connection = vu.extensions.get::<LastConnection>();
+    let connection = connection.and_then(|last| last.0.clone());
+    let more = optional_tags(vu, response, connection.as_deref());
+    tag_pairs.extend(more.iter().map(|(name, value)| (*name, value.as_str())));
+    let tags = vu.sample_tags(&tag_pairs);
+    let m = &vu.metrics;
+    let t = &response.timings;
+
+    if !matches!(request.protocol.as_str(), "http" | "graphql") {
+        m.counter(&b.data_sent, response.bytes_sent as f64, &tags);
+        m.counter(&b.data_received, response.bytes_received as f64, &tags);
+    }
+
+    match request.protocol.as_str() {
+        "http" | "graphql" => {
+            let failed = Some(response.failed());
+            m.request(RequestSamples::new(tags.clone(), response, failed));
+            if request.protocol == "graphql" {
+                emit_named(vu, "graphql_reqs", MetricKind::Counter, 1.0, &tags);
+                emit_named(
+                    vu,
+                    "graphql_req_duration",
+                    MetricKind::Trend,
+                    t.duration_ms,
+                    &tags,
+                );
+            }
+        }
+        "ws" => {
+            emit_named(vu, "ws_connecting", MetricKind::Trend, t.blocked_ms, &tags);
+            emit_named(
+                vu,
+                "ws_session_duration",
+                MetricKind::Trend,
+                t.duration_ms,
+                &tags,
+            );
+            let sent = response
+                .extras
+                .get("msgs_sent")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let received = response
+                .extras
+                .get("msgs_received")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            emit_named(vu, "ws_msgs_sent", MetricKind::Counter, sent, &tags);
+            emit_named(vu, "ws_msgs_received", MetricKind::Counter, received, &tags);
+            m.rate(&b.http_req_failed, response.error.is_some(), &tags);
+        }
+        other => {
+            // grpc/tcp/udp built-ins keep their own family name. The
+            // `sse`/`browser` built-ins historically share the generic
+            // `plugin` family — preserve that so existing dashboards and
+            // thresholds keep working. Everything else is a loaded protocol
+            // *plugin*, which gets a family derived from its own protocol
+            // name (so the `mongo` plugin emits `mongo_reqs` /
+            // `mongo_req_duration` / `mongo_docs`, the `postgres` / `mysql`
+            // plugins emit `postgres_reqs` / `mysql_reqs`, and the `redis`
+            // plugin emits `redis_reqs` / `redis_req_duration`).
+            let family = match other {
+                "grpc" | "tcp" | "udp" => other.to_string(),
+                "sse" | "browser" => "plugin".to_string(),
+                name => loadr_config::metric_family(name),
+            };
+            emit_named(
+                vu,
+                &format!("{family}_reqs"),
+                MetricKind::Counter,
+                1.0,
+                &tags,
+            );
+            emit_named(
+                vu,
+                &format!("{family}_req_duration"),
+                MetricKind::Trend,
+                t.duration_ms,
+                &tags,
+            );
+            // Plugin protocols may report a count of affected/returned
+            // records: `extras.docs` (e.g. Mongo documents) is surfaced as
+            // `<family>_docs`, `extras.rows` (e.g. SQL rows returned or
+            // affected) as `<family>_rows`, and `extras.msgs` (e.g. Kafka
+            // messages produced or fetched) as `<family>_msgs`.
+            if let Some(docs) = response.extras.get("docs").and_then(|v| v.as_f64()) {
+                emit_named(
+                    vu,
+                    &format!("{family}_docs"),
+                    MetricKind::Counter,
+                    docs,
+                    &tags,
+                );
+            }
+            if let Some(rows) = response.extras.get("rows").and_then(|v| v.as_f64()) {
+                emit_named(
+                    vu,
+                    &format!("{family}_rows"),
+                    MetricKind::Counter,
+                    rows,
+                    &tags,
+                );
+            }
+            if let Some(msgs) = response.extras.get("msgs").and_then(|v| v.as_f64()) {
+                emit_named(
+                    vu,
+                    &format!("{family}_msgs"),
+                    MetricKind::Counter,
+                    msgs,
+                    &tags,
+                );
+            }
+            m.rate(&b.http_req_failed, response.failed(), &tags);
+        }
+    }
+}
+
+fn emit_named(vu: &VuContext, name: &str, kind: MetricKind, value: f64, tags: &Arc<Tags>) {
+    let metric = vu
+        .run
+        .registry
+        .get(name)
+        .map(|d| d.name)
+        .unwrap_or_else(|| Arc::from(name));
+    vu.metrics.emit_value(&metric, kind, value, tags);
+}
+
 enum RequestFlow {
     Continue,
     AbortIteration,
@@ -1906,6 +1904,12 @@ pub fn with_host<R>(
     tokio::task::block_in_place(|| {
         let result = f(&mut host);
         host.sessions_close();
+        // An assertion of `loadr/expect` that nobody caught.
+        if let Err(ScriptError::Exception(text)) = &result {
+            if text.starts_with("ExpectationError: ") {
+                host.fail_test(text.lines().next().unwrap_or(text));
+            }
+        }
         let hide = |text: String| host.vu.run.redact(&text).into_owned();
         result.map_err(|e| match e {
             ScriptError::Exception(text) => ScriptError::Exception(hide(text)),
@@ -1913,33 +1917,6 @@ pub fn with_host<R>(
             other => other,
         })
     })
-}
-
-/// Bucket a free-form transport error string into a coarse, stable kind so the
-/// UI can group failures by cause without exploding on volatile detail.
-/// Derive a metric-family prefix from a plugin protocol name. The protocol
-/// name is the plugin handler's `name()` (e.g. `mongo`), used to build metric
-/// names like `mongo_reqs`. We keep `[a-z0-9_]` and lowercase the rest so a
-/// malformed name can never inject odd characters into a metric key; an empty
-/// result falls back to `plugin`.
-fn metric_family(protocol: &str) -> String {
-    let cleaned: String = protocol
-        .chars()
-        .map(|c| {
-            let c = c.to_ascii_lowercase();
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let trimmed = cleaned.trim_matches('_');
-    if trimmed.is_empty() {
-        "plugin".to_string()
-    } else {
-        trimmed.to_string()
-    }
 }
 
 /// Error message for a request dropped by fault injection before sending;
@@ -1973,6 +1950,8 @@ fn fault_drop_decision(rate: f64, rng: &mut impl rand::RngExt) -> bool {
     rate > 0.0 && rng.random_range(0.0..1.0) < rate
 }
 
+/// Bucket a free-form transport error string into a coarse, stable kind so the
+/// UI can group failures by cause without exploding on volatile detail.
 fn classify_transport_error(error: &str) -> &'static str {
     let e = error.to_ascii_lowercase();
     if e.contains("fault injected") {
@@ -2475,22 +2454,7 @@ impl HostBridge<'_> {
         let discard = req
             .discard_body
             .unwrap_or(self.program.standalone && self.program.http.discard_response_bodies);
-        HostHttpResponse {
-            status: response.status,
-            status_text: response.status_text,
-            headers: response.headers,
-            body: if discard {
-                Vec::new()
-            } else {
-                response.body.to_vec()
-            },
-            duration_ms: response.timings.duration_ms,
-            timings: response.timings,
-            error: response.error,
-            url: response.url,
-            protocol_version: response.protocol_version,
-            connection,
-        }
+        script_response(response, discard, connection)
     }
 
     /// Record an event's samples, and forget its connection if it was the last.
@@ -2562,6 +2526,29 @@ impl HostBridge<'_> {
     }
 }
 
+fn script_response(
+    response: ProtocolResponse,
+    discard: bool,
+    connection: Option<Arc<str>>,
+) -> HostHttpResponse {
+    HostHttpResponse {
+        status: response.status,
+        status_text: response.status_text,
+        headers: response.headers,
+        body: if discard {
+            Vec::new()
+        } else {
+            response.body.to_vec()
+        },
+        duration_ms: response.timings.duration_ms,
+        timings: response.timings,
+        error: response.error,
+        url: response.url,
+        protocol_version: response.protocol_version,
+        connection,
+    }
+}
+
 async fn execute_http(
     program: &ScenarioProgram,
     handler: &dyn crate::protocol::ProtocolHandler,
@@ -2615,6 +2602,38 @@ impl ScriptHost for HostBridge<'_> {
         let connection = self.vu.extensions.get::<LastConnection>();
         let connection = connection.and_then(|c| c.0.clone());
         self.finish(&req, &prepared, response, connection)
+    }
+
+    fn protocol_request(
+        &mut self,
+        mut req: HostHttpRequest,
+        protocol: Option<&str>,
+        options: RequestOptions,
+    ) -> Result<(HostHttpResponse, serde_json::Value), String> {
+        let mut prepared = self.prepare(&mut req);
+        prepared.options = options;
+        prepared.protocol = ProtocolRegistry::infer(protocol, &prepared.url);
+        let name = prepared.protocol.as_str();
+        let scheme = prepared.url.split("://").next().unwrap_or_default();
+        if let "ws" | "grpc" | "browser" = name {
+            return Err(format!("use the module `loadr/{name}` for this"));
+        }
+        let unknown = name == "http" && !matches!(scheme, "http" | "https");
+        let handler = self.protocols.get(name).filter(|_| !unknown);
+        let handler = handler.ok_or_else(|| {
+            let name = if unknown { scheme } else { name };
+            format!(
+                "no protocol `{name}`: if it is a plugin's, install that with \
+                 `loadr plugin install {name}` and name it in `options.plugins`"
+            )
+        })?;
+        let runtime = self.runtime();
+        let program = Arc::clone(&self.program);
+        let request = execute_http(&program, &*handler, self.vu, &prepared);
+        let response = runtime.block_on(&self.handle, request);
+        emit_request_metrics(&self.builtins, self.vu, &prepared, &response, &req.tags);
+        let details = response.extras.clone();
+        Ok((script_response(response, false, None), details))
     }
 
     fn http_batch(&mut self, mut reqs: Vec<HostHttpRequest>) -> Vec<HostHttpResponse> {

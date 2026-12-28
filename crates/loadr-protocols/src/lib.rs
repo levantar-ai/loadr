@@ -11,6 +11,7 @@
 //! - [`GrpcHandler`] — dynamic gRPC from `.proto` files (compiled in-process)
 //!   or server reflection; all four call shapes.
 //! - [`TcpHandler`] / [`UdpHandler`] — raw socket round trips.
+//! - [`DnsHandler`] / [`PingHandler`] — lookups at a DNS server, and ICMP echo.
 //! - a Redis client for scripts (`import redis from "loadr/redis"`).
 //!
 //! For YAML tests, Redis, PostgreSQL and MySQL are not built in: each is its own
@@ -24,12 +25,14 @@
 
 mod certs;
 mod deflate;
+mod dns;
 mod graphql;
 mod grpc;
 mod http;
 mod net;
 mod old_tls;
 mod pem;
+mod ping;
 mod proxy;
 mod redis;
 mod socket;
@@ -39,10 +42,12 @@ mod ws;
 
 use std::sync::Arc;
 
+pub use dns::DnsHandler;
 pub use graphql::GraphqlHandler;
 pub use grpc::GrpcHandler;
 pub use http::{HttpHandler, DEFAULT_USER_AGENT};
 pub use net::Network;
+pub use ping::PingHandler;
 pub use socket::{TcpHandler, UdpHandler};
 pub use sse::SseHandler;
 pub use ws::WsHandler;
@@ -52,8 +57,8 @@ use loadr_core::{ProtocolError, ProtocolRegistry};
 /// Build the registry of built-in protocol handlers.
 ///
 /// Registers `http` (alias `https`), `graphql` (sharing the HTTP handler's
-/// transport), `ws` (alias `websocket`), `sse` (alias `sses`), `grpc`, `tcp`
-/// and `udp`. TLS client configuration is built once, here, from
+/// transport), `ws` (alias `websocket`), `sse` (alias `sses`), `grpc`, `tcp`,
+/// `udp`, `dns` and `ping`. TLS client configuration is built once, here, from
 /// `http_defaults.tls`; `base_dir` resolves relative TLS/proto file paths.
 pub fn builtin_registry(
     http_defaults: &loadr_config::HttpDefaults,
@@ -77,6 +82,8 @@ pub fn builtin_registry(
 
     registry.register(Arc::new(TcpHandler::new(http_defaults)?));
     registry.register(Arc::new(UdpHandler::new(http_defaults)?));
+    registry.register(Arc::new(DnsHandler::new(http_defaults)?));
+    registry.register(Arc::new(PingHandler::new(http_defaults)?));
 
     registry.register(Arc::new(redis::RedisHandler::new(http_defaults, base_dir)?));
 
@@ -102,6 +109,8 @@ mod tests {
             "grpc",
             "tcp",
             "udp",
+            "dns",
+            "ping",
         ] {
             assert!(registry.get(name).is_some(), "missing handler `{name}`");
         }

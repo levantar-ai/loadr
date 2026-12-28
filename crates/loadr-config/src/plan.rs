@@ -1274,7 +1274,7 @@ pub struct RequestStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Protocol: inferred from the URL scheme when omitted
-    /// (`http(s)` → http, `ws(s)` → websocket, `grpc(s)` → grpc, `tcp`/`udp`).
+    /// (`http(s)` → http, `ws(s)` → websocket, `grpc(s)` → grpc, `tcp`/`udp`/`dns`/`ping`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
     /// HTTP method (default `GET`); ignored by non-HTTP protocols.

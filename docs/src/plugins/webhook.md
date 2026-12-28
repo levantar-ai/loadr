@@ -17,9 +17,7 @@ It follows the same `start` / `on_snapshot` / `finish` lifecycle as the shipped
 [`native-output` example](native.md), so if you have read that plugin this one
 will feel familiar.
 
-> **Status:** planned. The design is fixed and the transport is pure `hyper`, but
-> the plugin is not part of a published release yet. Track it before depending on
-> it in CI.
+Install it with `loadr plugin install webhook`.
 
 ## Build and install
 

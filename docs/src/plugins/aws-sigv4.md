@@ -1,9 +1,5 @@
 # aws-sigv4 plugin
 
-> **Status:** planned — this plugin is not in the signed [plugin index](installing.md)
-> yet. The shape below describes the intended signer contract; the config keys and
-> metric names may still change before the first release.
-
 `loadr-plugin-aws-sigv4` is a **service plugin** (`kind = "service"`, role: *auth
 & signers*). It is a small in-process **AWS Signature Version 4 signer**: given a
 request, a set of credentials, and a `region` + `service`, it computes the SigV4

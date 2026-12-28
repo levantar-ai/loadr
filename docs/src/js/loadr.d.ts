@@ -417,6 +417,120 @@ declare module "loadr/streams" {
   };
 }
 
+declare module "loadr/expect" {
+  import { Locator, Page } from "loadr/browser";
+  type Text = string | RegExp;
+  interface ValueAssertions {
+    toBe(value: unknown): void;
+    /** Properties that are `undefined` count as missing. */
+    toEqual(value: unknown): void;
+    toStrictEqual(value: unknown): void;
+    /** Objects may have more properties than `value`. */
+    toMatchObject(value: object): void;
+    toBeTruthy(): void;
+    toBeFalsy(): void;
+    toBeNull(): void;
+    toBeUndefined(): void;
+    toBeDefined(): void;
+    toBeNaN(): void;
+    toBeGreaterThan(value: number | bigint): void;
+    toBeGreaterThanOrEqual(value: number | bigint): void;
+    toBeLessThan(value: number | bigint): void;
+    toBeLessThanOrEqual(value: number | bigint): void;
+    toBeCloseTo(value: number, digits?: number): void;
+    toBeInstanceOf(kind: Function): void;
+    toContain(item: unknown): void;
+    toContainEqual(item: unknown): void;
+    toHaveLength(length: number): void;
+    /** `path` is like "user.tags[0]", or a list of names. */
+    toHaveProperty(path: string | (string | number)[], value?: unknown): void;
+    toMatch(text: Text): void;
+    toThrow(error?: Text | Function | Error): void;
+  }
+  /** These retry until they hold or the time is over. */
+  interface LocatorAssertions {
+    toBeVisible(): Promise<void>;
+    toBeHidden(): Promise<void>;
+    toBeEnabled(): Promise<void>;
+    toBeDisabled(): Promise<void>;
+    toBeEditable(): Promise<void>;
+    toBeChecked(): Promise<void>;
+    toBeInViewport(): Promise<void>;
+    /** Spaces and line breaks count as one space. */
+    toHaveText(text: Text): Promise<void>;
+    toContainText(text: Text): Promise<void>;
+    toHaveValue(value: Text): Promise<void>;
+    toHaveAttribute(name: string, value?: Text): Promise<void>;
+    toHaveCount(count: number): Promise<void>;
+  }
+  interface PageAssertions {
+    toHaveTitle(title: Text): Promise<void>;
+    toHaveURL(url: Text): Promise<void>;
+  }
+  type Both<T> = T & { not: T };
+  interface Start {
+    (locator: Locator, name?: string): Both<LocatorAssertions>;
+    (page: Page, name?: string): Both<PageAssertions>;
+    (value: unknown, name?: string): Both<ValueAssertions>;
+  }
+  interface Expect extends Start {
+    /** Goes on after a failure; the test still does not pass. */
+    soft: Start;
+    configure(settings: {
+      /** Milliseconds, or text such as "5s". */
+      timeout?: number | string;
+      interval?: number | string;
+      soft?: boolean;
+    }): Expect;
+    any(kind: Function): any;
+    anything(): any;
+    objectContaining(part: object): any;
+    arrayContaining(items: unknown[]): any;
+    stringContaining(text: string): any;
+    stringMatching(text: Text): any;
+  }
+  export const expect: Expect;
+}
+
+declare module "loadr/request" {
+  interface RequestOptions {
+    method?: string;
+    headers?: Record<string, string>;
+    /** Text and bytes are sent as they are, anything else as JSON. */
+    body?: unknown;
+    /** Milliseconds, or text such as "5s". */
+    timeout?: number | string;
+    tags?: Record<string, string>;
+    /** In the metrics, instead of the address. */
+    name?: string;
+    /** Unless the address says it. */
+    protocol?: string;
+    /** What the plugin of the protocol takes. */
+    plugin?: Record<string, unknown>;
+    sql?: { query: string; params?: string[] };
+    /** How much of an answer to wait for, with TCP and UDP. */
+    socket?: { readBytes?: number; readUntilClose?: boolean };
+  }
+  interface ProtocolResponse {
+    readonly url: string;
+    readonly protocol: string;
+    readonly status: number;
+    readonly statusText: string;
+    readonly headers: Record<string, string>;
+    readonly body: string;
+    readonly error: string | null;
+    /** Milliseconds. */
+    readonly duration: number;
+    readonly timings: Record<string, number>;
+    /** What the protocol reports besides, such as `rows`. */
+    readonly details: any;
+    bytes(): ArrayBuffer;
+    json(): any;
+  }
+  /** Any protocol: plugins, `tcp://`, `udp://`, `dns://server/name?type=A`, `ping://host`. */
+  export function request(url: string, options?: RequestOptions): ProtocolResponse;
+}
+
 declare module "loadr/redis" {
   type Value = string | number | boolean;
   interface Socket {

@@ -39,6 +39,7 @@
 - [GraphQL](protocols/graphql.md)
 - [Browser](protocols/browser.md)
 - [TCP & UDP](protocols/sockets.md)
+- [DNS & ping](protocols/dns-ping.md)
 
 # Distributed testing
 
@@ -117,6 +118,7 @@
 
 # Guides
 
+- [AI agents (loadr mcp)](guides/ai-agents.md)
 - [Recording a session (loadr record)](guides/record.md)
 - [Generating from a contract (loadr gen)](guides/gen.md)
 - [Explaining a run (loadr explain)](guides/explain.md)

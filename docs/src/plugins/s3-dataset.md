@@ -1,9 +1,5 @@
 # S3 dataset plugin
 
-> **Status:** planned — not yet in the signed [plugin index](installing.md). This
-> page documents the intended shape; the config keys and metric names may still
-> change before the first release.
-
 `loadr-plugin-s3-dataset` is a **service** plugin in the *data sources &
 feeders* role. Instead of driving a target, it acts as a **data source**: it
 fetches a single object from Amazon S3 at startup, parses it into rows, and

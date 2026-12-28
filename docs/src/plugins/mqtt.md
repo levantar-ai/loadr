@@ -1,8 +1,5 @@
 # MQTT plugin
 
-> **Status:** planned — this page describes the intended design; the `mqtt`
-> plugin is not yet in the signed [plugin index](installing.md).
-
 `loadr-plugin-mqtt` adds **MQTT** as a load-test target. It is a **native
 protocol plugin**: MQTT support is not built into loadr core — the
 [`rumqttc`](https://github.com/bytebeamio/rumqtt) client ships only inside this

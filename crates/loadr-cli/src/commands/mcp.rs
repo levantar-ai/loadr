@@ -342,7 +342,7 @@ impl Call {
             "run_test" => {
                 let mut command = self.command("run", dir)?;
                 // It ends by itself, and in order, when nobody waits for it any more.
-                command.args(["--stop-with-stdin", "--only-installed-plugins"]);
+                command.args(["--stop-with-stdin", "--confined"]);
                 self.load(&mut command)?;
                 let (code, text) = finish(command).await?;
                 let says = match code {

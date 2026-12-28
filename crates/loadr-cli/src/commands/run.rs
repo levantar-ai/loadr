@@ -185,9 +185,10 @@ pub struct RunArgs {
     /// End the run when stdin closes: whoever started it is gone.
     #[arg(long, hide = true)]
     pub stop_with_stdin: bool,
-    /// Refuse tests that load a plugin from a path of their own
+    /// Refuse tests that load a plugin from a path of their own, or write results
+    /// anywhere but into result files below the working directory
     #[arg(long, hide = true)]
-    pub only_installed_plugins: bool,
+    pub confined: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -595,7 +596,7 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
         }
         (None, None) => None,
     };
-    if args.only_installed_plugins {
+    if args.confined {
         let own = plan.plugins.iter().find(|plugin| plugin.path.is_some());
         if let Some(plugin) = own {
             let e = anyhow::anyhow!(
@@ -603,6 +604,17 @@ async fn run_local(args: RunArgs, quiet: bool) -> anyhow::Result<i32> {
                 plugin.name
             );
             return Err(because(Cause::Config)(e));
+        }
+        for output in &mut plan.outputs {
+            use loadr_config::OutputConfig::{Csv, Json};
+            let (Json { path } | Csv { path }) = output else {
+                continue;
+            };
+            let kinds = [".json", ".jsonl", ".ndjson", ".csv"];
+            let roots = [Path::new("."), &loaded.base_dir];
+            *path = loadr_core::script::output_file(&path.to_string_lossy(), roots, &kinds)
+                .map_err(|e| anyhow::anyhow!("outputs: cannot write {}: {e}", path.display()))
+                .map_err(because(Cause::Config))?;
         }
     }
     let chaos = planned_chaos(&args, &plan).await?;

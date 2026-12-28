@@ -42,8 +42,11 @@ The docs are part of the program: they fit the installed version and need no int
   switched on, unless it only reaches test systems.
 - Only tests below the directory that it was started in can be checked and run. `--dir DIR`
   sets another one. A test itself can still do all that `loadr run` lets it do, except for
-  loading plugins that are not installed. That includes reading the variables of the
-  environment and sending them somewhere: start `loadr mcp` without those that matter.
+  loading plugins that are not installed and writing results (`outputs`) anywhere but into
+  `.json`, `.jsonl`, `.ndjson` and `.csv` files below that directory. So it can read the
+  variables of the environment, and a YAML test also files elsewhere, and send them
+  somewhere: start `loadr mcp` without variables that matter, and as a user or in a
+  container that cannot read what the agent must not see.
 - What the agent passes as `env` is for the test alone; it does not change how loadr works.
 - `loadr mcp` opens no port: it talks to the program that started it, and to no one else.
 - When the agent cancels a run or goes away, the run stops.

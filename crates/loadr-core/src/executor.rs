@@ -150,7 +150,7 @@ impl ExecEnv {
     async fn wait_unpaused(&self, cancel: &CancellationToken) -> bool {
         let mut pause = self.pause.clone();
         loop {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || self.soft_stop.is_cancelled() {
                 return false;
             }
             if !*pause.borrow() {
@@ -158,6 +158,7 @@ impl ExecEnv {
             }
             tokio::select! {
                 _ = cancel.cancelled() => return false,
+                _ = self.soft_stop.cancelled() => return false,
                 r = pause.changed() => {
                     if r.is_err() {
                         return true;

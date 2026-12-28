@@ -484,3 +484,30 @@ scenarios:
     run.await.expect("no panic").expect("run");
     assert_eq!(handler.count.load(Ordering::Relaxed), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paused_test_stops_at_once() {
+    let yaml = "
+defaults: { http: { base_url: 'http://x' } }
+scenarios:
+  constant: { executor: constant-vus, vus: 1, duration: 5m, flow: [ { request: { url: / } }, { think_time: { type: constant, duration: 1ms } } ] }
+  ramping: { executor: ramping-vus, start_vus: 1, stages: [ { duration: 5m, target: 1 } ], flow: [ { request: { url: / } }, { think_time: { type: constant, duration: 1ms } } ] }
+  iterations: { executor: per-vu-iterations, vus: 1, iterations: 1000000, flow: [ { request: { url: / } }, { think_time: { type: constant, duration: 1ms } } ] }
+";
+    let loaded = loadr_config::load_str(yaml, &loadr_config::LoadOptions::new()).expect("parse");
+    let options = EngineOptions {
+        protocols: registry(Arc::new(RecordingHandler::default())),
+        ..Default::default()
+    };
+    let engine = Engine::new(loaded.plan, std::path::PathBuf::from("."), options).expect("engine");
+    let handle = engine.handle();
+    let run = tokio::spawn(engine.run());
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    handle.pause(true);
+    // Until each VU waits.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    handle.stop("enough");
+    // Not after `graceful_stop`, 30 s: no iteration is running.
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), run).await;
+    ended.expect("it ends").expect("no panic").expect("run");
+}

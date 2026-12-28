@@ -202,7 +202,11 @@ scenarios:
         "../{}/secret.yaml",
         outside.path().file_name().expect("name").to_string_lossy()
     );
-    let mut files = vec![secret.display().to_string(), up, "--help".to_string()];
+    let mut files = vec![
+        secret.display().to_string(),
+        up.clone(),
+        "--help".to_string(),
+    ];
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(&secret, dir.path().join("link.yaml")).expect("link");
@@ -228,6 +232,25 @@ scenarios:
     }
     let (text, _) = client.call("run_test", json!({ "file": "plugin.yaml" }));
     assert!(text.contains("only installed plugins"), "{text}");
+    // Results only go into result files, and only in here.
+    let write = |to: &str| {
+        let outputs = format!("outputs: [{{ type: json, path: '{to}' }}]");
+        let test = plugin.replace("plugins: [{ name: x, path: ./x.so }]", &outputs);
+        std::fs::write(dir.path().join("out.yaml"), test).expect("write");
+    };
+    let planted = outside.path().join("planted.json");
+    let up = up.replace("secret.yaml", "planted.json");
+    for to in [&planted.display().to_string(), &up, "ok.js", ".hidden.json"] {
+        write(to);
+        let (text, error) = client.call("run_test", json!({ "file": "out.yaml" }));
+        assert!(error && text.contains("cannot write"), "{to}: {text}");
+    }
+    assert!(!planted.exists() && !dir.path().join(".hidden.json").exists());
+    let script = std::fs::read_to_string(dir.path().join("ok.js")).expect("read");
+    assert_eq!(script, "export default function () {}");
+    write("results.json");
+    client.call("run_test", json!({ "file": "out.yaml" }));
+    assert!(dir.path().join("results.json").exists());
     // Variables are for the test, not for loadr.
     let run = json!({ "file": "missing.js", "env": { "LOADR_PLUGINS_DIR": "/planted" } });
     let (text, error) = client.call("run_test", run);
